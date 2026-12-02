@@ -676,6 +676,12 @@ function createConsoleServer({
         const body = await readJson(req, 384 * 1024);
         return sendJson(res, 200, { ok: true, ...await service.chat(body?.messages) });
       }
+      if (pathname === '/api/commands/preview' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '安全预检');
+        const body = await readJson(req, commandBodyLimit);
+        applyUserToCommand(req, body);
+        return sendJson(res, 200, service.previewCommand(body));
+      }
       if (pathname === '/api/commands' && method === 'POST') {
         if (commandRateLimited(req)) {
           throw new ConsoleError('RATE_LIMITED', `任务次数已达上限：每账号每小时最多 ${commandLimitPerHour} 次`, 429);

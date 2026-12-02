@@ -13,6 +13,7 @@ const { totpCode } = require('../src/totp.cjs');
 const { DocumentStore } = require('../src/ingest.cjs');
 const { FakeMailer } = require('../src/mailer.cjs');
 const { HttpLLM } = require('../src/llm.cjs');
+const { normalizePolicy } = require('../src/approval-policy.cjs');
 
 async function boot(t) {
   const started = await startServer({ port: 0 });
@@ -204,7 +205,7 @@ test('健康检查与版本', async (t) => {
   const { res, data } = await json(`${url}/api/health`);
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.version, '0.68.0');
+  assert.equal(data.version, '0.70.0');
 });
 
 test('静态首页与资源', async (t) => {
@@ -1360,4 +1361,46 @@ test('案卷报告 API：JSON / 文本导出与非法编号', async (t) => {
   assert.equal(missing.status, 404);
   const invalid = await fetch(`${started.url}/api/cases/${encodeURIComponent('含 空格')}/report`, { headers: { Cookie: cookie } });
   assert.equal(invalid.status, 400);
+});
+
+test('安全预检 API：返回策略与闸状态，不产生操作', async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const policy = normalizePolicy({
+    id: 'POL-API-EXT', name: 'API 对外邮件', department: '市场部', levels: ['内部'],
+    action: 'sendExternalEmail', approvers: ['reviewer'], mode: 'any',
+    escalationApprover: null, slaMinutes: 10, priority: 10,
+  });
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', department: '市场部', salt, hash },
+    { username: 'reviewer', role: '管理员', salt, hash },
+  ] });
+  const started = await startServer({
+    port: 0, auth, mailApprover: 'reviewer', mailApprovers: ['reviewer'], approvalPolicies: [policy],
+  });
+  t.after(() => started.close());
+  const login = await post(`${started.url}/api/login`, { username: 'author', password: 'password123' });
+  const cookie = String(login.res.headers.get('set-cookie')).split(';')[0];
+
+  const unauth = await fetch(`${started.url}/api/commands/preview`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+  });
+  assert.equal(unauth.status, 401);
+
+  const preview = await json(`${started.url}/api/commands/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      command: '把项目周例会纪要发给外部参会方 partner@partner-example.com',
+      tools: ['readDoc', 'sendExternalEmail'],
+      documentIds: ['M2'],
+      domains: ['partner-example.com'],
+    }),
+  });
+  assert.equal(preview.res.status, 200);
+  assert.equal(preview.data.previewOnly, true);
+  assert.equal(preview.data.approval.policyId, 'POL-API-EXT');
+  assert.equal(preview.data.gates.length, 5);
+  assert.equal(preview.data.gates.find((gate) => gate.key === 'gate4').status, 'confirm');
+  assert.equal(started.service.store.listOperations().length, 0, '预检不得创建操作');
+  assert.ok(started.service.audit.entries.some((entry) => entry.kind === '安全预检'));
 });

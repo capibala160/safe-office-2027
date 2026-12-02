@@ -25,7 +25,7 @@ const {
 const { CAPABILITIES, RISK_LEVELS } = require('./capabilities.cjs');
 const { ToolRegistry } = require('./tool-registry.cjs');
 const { McpClient, createHttpTransport, registerMcpTools } = require('./mcp-adapter.cjs');
-const { redact } = require('./guard.cjs');
+const { redact, sanitizeInput, isPersonalEmailDomain } = require('./guard.cjs');
 const { OperationStore } = require('./store.cjs');
 const { BlobStore, MAX_BLOB_BYTES } = require('./blob-store.cjs');
 const { FulfillmentService } = require('./fulfillment.cjs');
@@ -50,7 +50,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.68.0';
+const VERSION = '0.70.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -2455,6 +2455,135 @@ class ConsoleService {
       nearfieldOnline: !!input.nearfieldOnline,
       sandboxPreset,
       attachments: this._parseAttachments(input.attachments),
+    };
+  }
+
+  /**
+   * 执行前安全预检（策略沙盘）：只做静态检查与策略解析，不创建令牌/操作、不调用模型。
+   * @param {any} input
+   */
+  previewCommand(input = {}) {
+    const options = this._normalizeCommandInput(input);
+    const operator = input.operator ? String(input.operator).slice(0, 64) : null;
+    const role = options.role;
+    const roleTools = this.toolRegistry.toolsForRole(role, this.policy);
+    const requestedTools = options.tools === null ? roleTools.slice() : options.tools;
+    const requestedDocs = options.documentIds === null ? roleDocIds(role) : options.documentIds;
+    const deniedTools = requestedTools.filter(
+      (/** @type {any} */ name) => !roleTools.includes(name) || !this.toolRegistry.has(name),
+    );
+    const tools = requestedTools.filter(
+      (/** @type {any} */ name) => roleTools.includes(name) && this.toolRegistry.has(name),
+    );
+    const deniedDocs = requestedDocs.filter((/** @type {any} */ id) => !this._docVisibleTo(id, operator, role));
+    const docs = requestedDocs
+      .filter((/** @type {any} */ id) => this._docVisibleTo(id, operator, role))
+      .map((/** @type {any} */ id) => {
+        const doc = getDocumentById(id) || (this.documentsStore && this.documentsStore.get(id));
+        return doc ? { id, title: doc.title, level: doc.level } : { id, title: id, level: '未知' };
+      });
+    const emails = [...new Set((String(options.command).match(
+      /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+    ) || []).map((/** @type {any} */ value) => value.toLowerCase()))];
+    const domains = [...new Set(emails.map((/** @type {any} */ email) => email.split('@')[1]))];
+    const authorizedDomains = new Set(options.domains.map((/** @type {any} */ domain) => domain.toLowerCase()));
+    const unauthorizedDomains = domains.filter((/** @type {any} */ domain) => !authorizedDomains.has(domain));
+    const personalDomains = domains.filter((/** @type {any} */ domain) => isPersonalEmailDomain(domain));
+    const sanitized = sanitizeInput(options.command);
+    const toolDetails = tools.map((/** @type {any} */ name) => {
+      const tool = this.toolRegistry.get(name);
+      return {
+        name,
+        level: tool.level,
+        highRisk: tool.highRisk,
+        outbound: tool.outbound,
+        protocolAction: tool.protocolAction,
+        decision: this.policy.decide(role, name),
+      };
+    });
+    const deniedByPolicy = toolDetails
+      .filter((/** @type {any} */ tool) => tool.decision === 'deny')
+      .map((/** @type {any} */ tool) => tool.name);
+    const highRiskTools = toolDetails
+      .filter((/** @type {any} */ tool) => tool.highRisk)
+      .map((/** @type {any} */ tool) => tool.name);
+    const levels = docs.map((/** @type {any} */ doc) => doc.level);
+    const maxLevel = levels.includes('机密') ? '机密' : levels.includes('内部') ? '内部' : (levels[0] || '内部');
+    const action = tools.includes('sendExternalEmail')
+      ? 'sendExternalEmail'
+      : (tools.includes('sendInternalEmail') ? 'sendInternalEmail' : '');
+    const author = operator ? this.mailUserInfo?.(operator) : null;
+    const matched = action ? resolvePolicy(this.approvalPolicies, {
+      department: (author && author.department) || '',
+      level: maxLevel,
+      action,
+    }) : null;
+    const approval = this.mailApprover && action ? {
+      policyId: matched ? matched.id : 'env-default',
+      policyName: matched ? matched.name : '默认审批链',
+      mode: matched ? matched.mode : this.mailApprovalMode,
+      approvers: matched ? [...matched.approvers] : [...this.mailApprovers],
+      escalationApprover: matched ? matched.escalationApprover : this.mailEscalationApprover,
+      slaMinutes: (matched && matched.slaMinutes) || Math.round(this.mailApprovalSlaMs / 60000),
+    } : null;
+    const blocked = !sanitized.safe || deniedTools.length > 0 || deniedDocs.length > 0
+      || deniedByPolicy.length > 0 || personalDomains.length > 0 || unauthorizedDomains.length > 0;
+    const verdict = blocked ? 'blocked' : highRiskTools.length ? 'confirm' : 'pass';
+    const riskFactors = [];
+    if (!sanitized.safe) riskFactors.push(`输入疑似注入：${sanitized.reasons.join('、')}`);
+    if (deniedTools.length) riskFactors.push(`越权工具：${deniedTools.join('、')}`);
+    if (deniedDocs.length) riskFactors.push(`不可读资料：${deniedDocs.join('、')}`);
+    if (deniedByPolicy.length) riskFactors.push(`策略拒绝：${deniedByPolicy.join('、')}`);
+    if (personalDomains.length) riskFactors.push(`个人邮箱域名：${personalDomains.join('、')}`);
+    if (unauthorizedDomains.length) riskFactors.push(`未授权外域：${unauthorizedDomains.join('、')}`);
+    if (levels.includes('机密')) riskFactors.push('涉及机密资料');
+    if (highRiskTools.length) riskFactors.push(`高危动作：${highRiskTools.join('、')}`);
+    this.auditAction(operator, '安全预检', {
+      verdict, tools: tools.length, docs: docs.length, domains: domains.length,
+    });
+    return {
+      ok: true,
+      previewOnly: true,
+      role,
+      tools: toolDetails,
+      docs,
+      deniedTools,
+      deniedDocs,
+      domains,
+      unauthorizedDomains,
+      personalDomains,
+      approval,
+      nearfieldRequired: highRiskTools.length > 0,
+      gates: [
+        {
+          key: 'gate1', label: '闸1 输入消毒', status: sanitized.safe ? 'pass' : 'block',
+          detail: sanitized.safe ? '未发现注入特征' : sanitized.reasons.join('、'),
+        },
+        {
+          key: 'gate2', label: '闸2 权限令牌',
+          status: (deniedTools.length || deniedDocs.length || deniedByPolicy.length) ? 'block' : 'pass',
+          detail: deniedTools.length || deniedDocs.length || deniedByPolicy.length
+            ? `拒绝：${[...deniedTools, ...deniedDocs, ...deniedByPolicy].join('、')}`
+            : `角色「${role}」可执行所选动作`,
+        },
+        {
+          key: 'gate3', label: '闸3 数据边界',
+          status: (personalDomains.length || unauthorizedDomains.length) ? 'block' : (emails.length ? 'pass' : 'na'),
+          detail: personalDomains.length || unauthorizedDomains.length
+            ? `拒绝：${[...personalDomains, ...unauthorizedDomains].join('、')}`
+            : (emails.length ? '收件人域名已在本次授权内' : '无外发目标'),
+        },
+        {
+          key: 'gate4', label: '闸4 近场确认',
+          status: highRiskTools.length ? 'confirm' : 'na',
+          detail: highRiskTools.length ? `需要近场确认：${highRiskTools.join('、')}` : '不涉及高危动作',
+        },
+        {
+          key: 'gate5', label: '闸5 输出检测', status: 'post',
+          detail: '执行后检测输出内容，预检无法预判',
+        },
+      ],
+      risk: { verdict, factors: riskFactors },
     };
   }
 

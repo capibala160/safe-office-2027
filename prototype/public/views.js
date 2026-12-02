@@ -269,6 +269,39 @@
     )).join('')}</div>`;
   }
 
+  function renderCommandPreview(res) {
+    const verdict = res.risk && res.risk.verdict === 'blocked'
+      ? ['预计拦截', 'block']
+      : res.risk && res.risk.verdict === 'confirm' ? ['预计需要确认', 'warn'] : ['预计通过', 'pass'];
+    const gateLabel = { pass: '通过', block: '拦截', confirm: '需确认', na: '不涉及', post: '执行后' };
+    const toolBadge = (decision) => (decision === 'deny' ? 'block' : decision === 'confirm' ? 'warn' : 'info');
+    const approval = res.approval
+      ? `<div class="sub-text">审批策略</div><div><strong>${esc(res.approval.policyName)}</strong> <span class="mono">${esc(res.approval.policyId)}</span></div>
+        <div class="sub-text mt8">${esc(res.approval.mode)} · ${esc(res.approval.approvers.join(' → '))}${res.approval.escalationApprover ? ` · 升级 ${esc(res.approval.escalationApprover)}` : ''} · SLA ${esc(res.approval.slaMinutes)} 分钟</div>`
+      : '<div class="sub-text">本次没有企业外发审批链（或未启用企业审批）</div>';
+    return `<section class="card studio-preview" aria-live="polite">
+      <div class="card-head"><h2>安全预检</h2><span class="badge ${verdict[1]}">${verdict[0]}</span></div>
+      <div class="notice info">预检只做静态检查与策略解析：<strong>不创建令牌、不冻结操作、不调用模型、不执行动作</strong>。</div>
+      <div class="studio-preview-gates">${(res.gates || []).map((gate) => `<div class="studio-preview-gate ${esc(gate.status)}">
+        <strong>${esc(gate.label)}</strong><span>${esc(gateLabel[gate.status] || gate.status)}</span><small>${esc(gate.detail)}</small>
+      </div>`).join('')}</div>
+      <div class="grid-2 mt12">
+        <div>
+          <div class="sub-text">动作与资料</div>
+          <ul class="studio-preview-list">${(res.tools || []).map((tool) => `<li><span class="mono">${esc(tool.name)}</span><span class="badge ${toolBadge(tool.decision)}">${esc(tool.decision)}</span><small>${esc(tool.level)}${tool.highRisk ? ' · 高危' : ''}</small></li>`).join('') || '<li class="sub-text">无工具</li>'}</ul>
+          <ul class="studio-preview-list">${(res.docs || []).map((doc) => `<li><span>${esc(doc.title)}</span><span class="badge">${esc(doc.level)}</span></li>`).join('') || '<li class="sub-text">无资料</li>'}</ul>
+          ${(res.deniedTools || []).length || (res.deniedDocs || []).length ? `<div class="notice block mt8">会被权限拦截：${esc([...(res.deniedTools || []), ...(res.deniedDocs || [])].join('、'))}</div>` : ''}
+        </div>
+        <div>
+          ${approval}
+          <div class="sub-text mt12">风险因素</div>
+          <div>${(res.risk && res.risk.factors && res.risk.factors.length) ? res.risk.factors.map((f) => `<div class="sub-text">· ${esc(f)}</div>`).join('') : '<div class="sub-text">未发现明显风险</div>'}</div>
+          <div class="sub-text mt8">近场确认：${res.nearfieldRequired ? '需要' : '不需要'}</div>
+        </div>
+      </div>
+    </section>`;
+  }
+
   function renderRun(run, original = null) {
     const operations = run.operations || [];
     const actionable = operations.filter((operation) => operation.state === 'frozen').length;
@@ -1072,7 +1105,8 @@
           <div class="sub-text mt8">外发、删除、打印和设备动作会转交确认；内网邮件按策略自动确认。这里的勾选只是本次授权，服务端策略始终优先。</div>
         </details>
         ${replacement ? `<div class="mt12" id="cmd-comparison" aria-live="polite">${renderMailComparison(replacement, { recipient: replacement.nextRecipient })}</div>` : ''}
-        <div class="btn-row mt12"><button class="btn" id="cmd-run">${calendarTemplate ? '创建日程' : minutesTemplate ? '生成归档稿' : replacement ? '生成新草稿' : '执行'}</button><button class="btn ghost" id="cmd-clear" ${structuredTemplate ? 'hidden' : ''}>清空</button>${calendarTemplate ? '<a class="btn ghost" href="#/calendar">查看日历</a>' : minutesTemplate ? '<a class="btn ghost" href="#/minutes">纪要中心</a>' : ''}</div>
+        <div class="btn-row mt12"><button class="btn ghost" id="cmd-preview" type="button">安全预检</button><button class="btn" id="cmd-run">${calendarTemplate ? '创建日程' : minutesTemplate ? '生成归档稿' : replacement ? '生成新草稿' : '执行'}</button><button class="btn ghost" id="cmd-clear" ${structuredTemplate ? 'hidden' : ''}>清空</button>${calendarTemplate ? '<a class="btn ghost" href="#/calendar">查看日历</a>' : minutesTemplate ? '<a class="btn ghost" href="#/minutes">纪要中心</a>' : ''}</div>
+        <div id="cmd-preview-result"></div>
         <div class="hr" ${structuredTemplate ? 'hidden' : ''}></div>
         ${structuredTemplate ? '' : `<div class="sub-text mb8">样例（点击填入表单）：</div><div class="sample-grid">${b.samples.map((s) => `<button class="sample" data-cmd-sample="${esc(s.id)}"><strong>${esc(s.name)}</strong><small>${esc(s.expect)}</small></button>`).join('')}</div>`}
       </section>
@@ -1107,6 +1141,20 @@
       modelLocation: c.store.modelLocation,
       nearfieldOnline: c.store.nearfieldOnline,
       sandboxPreset: root.querySelector('#cmd-sandbox').value,
+    });
+
+    const previewButton = root.querySelector('#cmd-preview');
+    previewButton?.addEventListener('click', async () => {
+      const box = root.querySelector('#cmd-preview-result');
+      previewButton.disabled = true;
+      try {
+        const res = await API.post('/api/commands/preview', collect());
+        box.innerHTML = renderCommandPreview(res);
+      } catch (err) {
+        box.innerHTML = `<div class="notice block">${esc(c.errorText(err))}</div>`;
+      } finally {
+        previewButton.disabled = false;
+      }
     });
 
     // —— 任务进度：排队 → 规划 → 执行 i/n → 待确认/完成 ——

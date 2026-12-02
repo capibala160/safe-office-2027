@@ -1235,3 +1235,21 @@ test('UI 案卷：按案卷汇总操作并可跳转审批', { timeout: 45000 }, 
   await page.waitForURL(/#\/approvals/);
   assert.equal(await page.inputValue('#case-filter'), 'CASE-E2E-1');
 });
+
+test('UI 安全预检：命令台预览五道闸与审批链，不产生操作', { timeout: 45000 }, async (t) => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  await page.goto(`${started.url}/#/command`);
+  await page.waitForSelector('#cmd-preview');
+  await page.click('#cmd-preview');
+  await page.waitForSelector('.studio-preview');
+  const text = await page.locator('.studio-preview').innerText();
+  assert.match(text, /安全预检/);
+  assert.match(text, /闸1 输入消毒/);
+  assert.match(text, /闸5 输出检测/);
+  assert.match(text, /不创建令牌、不冻结操作/);
+  assert.equal(started.service.store.listOperations().length, 0, '预检不得产生操作');
+  assert.equal(started.service.runs.length, 0, '预检不得产生运行');
+});
