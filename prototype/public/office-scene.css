@@ -12,7 +12,9 @@
   display: flex;
   flex: 1 0 auto;
   flex-direction: column;
-  background: radial-gradient(ellipse at 48% 44%, #344c6a 0%, #202f48 52%, #152139 100%);
+  background:
+    radial-gradient(ellipse at 49% 45%, #48697c 0%, #273d50 47%, transparent 77%),
+    linear-gradient(155deg, #1e3547, #102032);
 }
 
 .office-security-layer {
@@ -60,7 +62,7 @@
   display: block;
   width: 100%;
   flex: 1 0 auto;
-  height: clamp(310px, 45vh, 480px);
+  height: clamp(340px, 52vh, 550px);
   cursor: grab;
   touch-action: pan-y;
 }
@@ -73,9 +75,12 @@
 .office-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 18px;
-  margin: 0;
-  padding: 0 16px 16px;
+  gap: 8px 16px;
+  margin: 0 14px 14px;
+  padding: 10px 12px;
+  border: 1px solid #ffffff22;
+  border-radius: 10px;
+  background: #142638ab;
   list-style: none;
   color: #e1eaf6;
   font-size: 13px;
@@ -86,6 +91,7 @@
 .office-legend li:nth-child(2)::before { background: #d6efed; }
 .office-legend li:nth-child(3)::before { background: #ede6f5; }
 .office-legend li:nth-child(4)::before { background: #f7ead9; }
+.office-legend li:nth-child(5)::before { background: #d9e7ef; }
 
 .office-roster {
   padding: 16px 18px;

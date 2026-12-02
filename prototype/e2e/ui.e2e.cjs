@@ -141,8 +141,34 @@ test('UI 三维办公：安全态势摘要遵循当前账号的操作可见范�
   await employeePage.goto(`${started.url}/#/office`);
   await employeePage.waitForFunction(() => document.querySelector('[data-security-approvals]')?.textContent === '0');
   assert.equal(await employeePage.locator('.office-security-layer a[href="#/approvals"]').count(), 1);
+  await employeePage.locator('[data-office="play"]').click();
+  const canvas = employeePage.locator('.office-stage canvas');
+  const frame = () => canvas.evaluate((element) => element.toDataURL());
+  const workingFrame = await frame();
+  await employeePage.locator('select[data-office-employee="0"]').selectOption('meal');
+  assert.match(await employeePage.locator('.office-employee').first().innerText(), /用餐桌/);
+  const mealFrame = await frame();
+  assert.ok(mealFrame !== workingFrame, '暂停时切换状态也应更新人物画面');
+  await employeePage.locator('[data-office="play"]').click();
+  await employeePage.waitForFunction((pausedFrame) =>
+    document.querySelector('.office-stage canvas').toDataURL() !== pausedFrame, mealFrame);
+  await employeePage.locator('[data-office="play"]').click();
   await employeePage.locator('select[data-office-employee="0"]').selectOption('away');
   assert.equal(await employeePage.locator('.office-employee').first().locator('.office-status').textContent(), '暂离');
+  await employeePage.getByRole('list', { name: '办公区域' }).getByText('卫生间').waitFor();
+  const awayFrame = await frame();
+  await employeePage.locator('select[data-office-employee="0"]').selectOption('restroom');
+  assert.match(await employeePage.locator('.office-employee').first().locator('.office-status').textContent(), /^暂离$/);
+  assert.ok(await frame() !== awayFrame, '卫生间动线应先绘制虚拟人物');
+  await employeePage.locator('[data-office="play"]').click();
+  await employeePage.waitForFunction(() => {
+    const canvas = document.querySelector('.office-stage canvas');
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index] === 0x49 && pixels[index + 1] === 0x79 && pixels[index + 2] === 0xef && pixels[index + 3] === 255) return false;
+    }
+    return true;
+  });
 
   const adminPage = await browser.newPage();
   await adminPage.goto(started.url);
