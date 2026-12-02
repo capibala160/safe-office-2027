@@ -205,7 +205,7 @@ test('健康检查与版本', async (t) => {
   const { res, data } = await json(`${url}/api/health`);
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.version, '0.70.0');
+  assert.equal(data.version, '0.71.0');
 });
 
 test('静态首页与资源', async (t) => {
@@ -1403,4 +1403,28 @@ test('安全预检 API：返回策略与闸状态，不产生操作', async (t) 
   assert.equal(preview.data.gates.find((gate) => gate.key === 'gate4').status, 'confirm');
   assert.equal(started.service.store.listOperations().length, 0, '预检不得创建操作');
   assert.ok(started.service.audit.entries.some((entry) => entry.kind === '安全预检'));
+});
+
+test('产品模式：隐藏样例与演示入口数据，禁止全自动和重置', async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [{ username: 'admin', role: '管理员', salt, hash }] });
+  const started = await startServer({ port: 0, auth, productMode: true });
+  t.after(() => started.close());
+  const login = await post(`${started.url}/api/login`, { username: 'admin', password: 'password123' });
+  const cookie = String(login.res.headers.get('set-cookie')).split(';')[0];
+
+  const boot = await (await fetch(`${started.url}/api/bootstrap`, { headers: { Cookie: cookie } })).json();
+  assert.equal(boot.state.productMode, true);
+  assert.deepEqual(boot.samples, [], '产品模式不返回演示样例');
+  assert.equal(boot.autoModes.some((mode) => mode.id === 'auto-full'), false, '产品模式不提供全自动演示');
+  assert.equal(boot.documents.some((doc) => ['M1', 'M2', 'M3'].includes(doc.id)), false, '产品模式不展示样例文档');
+
+  const mode = await json(`${started.url}/api/mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ mode: 'auto-full' }),
+  });
+  assert.equal(mode.res.status, 403);
+  const reset = await fetch(`${started.url}/api/reset`, { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(reset.status, 403);
 });

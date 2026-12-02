@@ -321,6 +321,7 @@ function createConsoleServer({
   devices = [],
   deviceState = null,
   inboxReader = null,
+  productMode = false,
 } = {}) {
   const AUTH_PUBLIC = new Set([
     '/login.html', '/login.css', '/login.js', '/api/login', '/api/logout', '/api/me', '/api/health',
@@ -1217,10 +1218,14 @@ function createConsoleServer({
       if (pathname === '/api/mode' && method === 'POST') {
         requireRole(req, ROLE_ADMIN, '修改自动模式');
         const body = await readJson(req);
+        if (productMode && body.mode === 'auto-full') {
+          throw new ConsoleError('FORBIDDEN', '产品模式不允许全自动演示模式', 403);
+        }
         return sendJson(res, 200, service.setAutoMode(body.mode));
       }
       if (pathname === '/api/reset' && method === 'POST') {
         requireRole(req, ROLE_ADMIN, '重置工作区');
+        if (productMode) throw new ConsoleError('FORBIDDEN', '产品模式不允许重置工作区', 403);
         return sendJson(res, 200, { ok: true, state: service.reset() });
       }
       if (pathname === '/api/attachments/prune' && method === 'POST') {
@@ -1291,6 +1296,7 @@ async function startServer({
   mailApprovalSlaMs = 30 * 60 * 1000,
   approvalPolicies = null,
   approvalPoliciesFile = null,
+  productMode = false,
   operationTtlMs = 5 * 60 * 1000,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
@@ -1391,6 +1397,7 @@ async function startServer({
         mailApprovalSlaMs,
         approvalPolicies,
         approvalPoliciesFile,
+        productMode,
         operationTtlMs,
         mailUserInfo: auth ? (username) => auth.userInfo(username) : null,
       });
@@ -1408,6 +1415,7 @@ async function startServer({
         mailApprovalSlaMs,
         approvalPolicies,
         approvalPoliciesFile,
+        productMode,
         operationTtlMs,
         mailUserInfo: auth ? (username) => auth.userInfo(username) : null,
         nearfieldTransportFactory,
@@ -1477,7 +1485,7 @@ async function startServer({
   const server = createConsoleServer({
     service: instance, publicDir, commandBodyLimit, commandLimitPerHour, auth, allowVirtualConfirm,
     nearfieldSerial: Boolean(nearfieldPort), inboxReader,
-    devices: deviceTable, deviceState,
+    devices: deviceTable, deviceState, productMode,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -1548,6 +1556,11 @@ if (require.main === module) {
     process.exit(1);
   }
   const enterpriseMode = process.env.SAFE_OFFICE_MODE === 'enterprise';
+  const productMode = enterpriseMode || process.env.SAFE_OFFICE_PRODUCT === '1';
+  if (productMode && !(process.env.SAFE_OFFICE_LLM_ENDPOINT && process.env.SAFE_OFFICE_LLM_KEY)) {
+    console.error('✗ 产品模式要求真实模型：请配置 SAFE_OFFICE_LLM_ENDPOINT / SAFE_OFFICE_LLM_KEY');
+    process.exit(1);
+  }
   const mailApprovers = enterpriseMode
     ? [...new Set(String(process.env.SAFE_OFFICE_MAIL_APPROVERS || process.env.SAFE_OFFICE_MAIL_APPROVER || '')
       .split(',').map((name) => name.trim()).filter(Boolean))]
@@ -1613,7 +1626,7 @@ if (require.main === module) {
   }
   let smtpMailer = null;
   try {
-    smtpMailer = createMailerPoolFromEnv(process.env, { required: enterpriseMode });
+    smtpMailer = createMailerPoolFromEnv(process.env, { required: enterpriseMode || productMode });
   } catch (errRaw) { const err = /** @type {any} */ (errRaw);
     if (enterpriseMode) {
       console.error('✗ 企业模式 SMTP 配置不完整或无效，拒绝启动；请检查 SMTP 账号与收件人白名单');
@@ -1628,7 +1641,7 @@ if (require.main === module) {
     console.warn(`⚠ IMAP 收件箱配置不完整：${err.message}；收件箱同步不可用`);
   }
   // 启用真实动作（SMTP / 真实打印机）时默认关闭虚拟设备批准入口
-  const allowVirtualConfirm = !enterpriseMode && (process.env.SAFE_OFFICE_ALLOW_VIRTUAL_CONFIRM === '1'
+  const allowVirtualConfirm = !productMode && (process.env.SAFE_OFFICE_ALLOW_VIRTUAL_CONFIRM === '1'
     || !(smtpMailer || process.env.SAFE_OFFICE_PRINTER));
   let documentsStore = null;
   try {
@@ -1669,10 +1682,12 @@ if (require.main === module) {
     mailApprovalSlaMs,
     approvalPolicies,
     approvalPoliciesFile,
+    productMode,
     operationTtlMs,
   }).then(({ url, phoneUrls, pairingCode: code, service }) => {
     console.log(`安全智慧办公 · 办公套件控制台 v${VERSION}`);
     if (enterpriseMode) console.log('  运行模式：企业试点');
+    if (productMode) console.log('  产品模式：已隐藏演示入口与样例');
     console.log(`  ${url}`);
     const model = service.getState().model;
     console.log(`  模型：${model.mode}${model.model ? ` / ${model.model}` : ''}`);
@@ -1745,7 +1760,11 @@ if (require.main === module) {
     } else {
       console.log(`  仅本机演示：无登录；业务动作模拟；确认端为${serialPort ? ` WS63 真板 ${serialDevice} @ ${serialPort}` : '虚拟设备'}`);
     }
-    console.log('  业务动作全部模拟；SFC1 为对称密钥，不构成"证明本人在场"');
+    if (smtpMailer) console.log('  业务动作：邮件真实发送；打印/设备按实际适配器执行');
+    else if (!productMode) console.log('  业务动作全部模拟；SFC1 为对称密钥，不构成"证明本人在场"');
+    if (productMode && String(process.env.SAFE_OFFICE_SMTP_ACCOUNTS || '').includes('smtp-sink')) {
+      console.warn('⚠ 邮件仍指向本地 smtp-sink（非真实外发）；请配置真实 SMTP 账号');
+    }
     console.log('  Ctrl+C 停止');
   }).catch((err) => {
     console.error('控制台启动失败：', err.message);

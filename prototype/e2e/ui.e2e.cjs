@@ -1253,3 +1253,19 @@ test('UI 安全预检：命令台预览五道闸与审批链，不产生操作',
   assert.equal(started.service.store.listOperations().length, 0, '预检不得产生操作');
   assert.equal(started.service.runs.length, 0, '预检不得产生运行');
 });
+
+test('UI 产品模式：隐藏演示场景/快捷模板/重置，命令台无样例', { timeout: 45000 }, async (t) => {
+  const started = await startServer({ port: 0, productMode: true });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  await page.goto(started.url);
+  await page.waitForSelector('#nav-capability');
+  assert.equal(await page.locator('#nav-capability').getByText('演示场景').count(), 0);
+  assert.equal(await page.locator('#btn-reset').isHidden(), true, '产品模式不显示重置演示');
+  assert.equal(await page.locator('.dashboard-templates').count(), 0, '产品模式不显示演示快捷模板');
+  await page.goto(`${started.url}/#/command`);
+  await page.waitForSelector('#cmd-preview');
+  assert.equal(await page.locator('.sample-grid').count(), 0, '产品模式不显示攻击样例');
+  assert.equal(await page.inputValue('#cmd-text'), '', '产品模式命令输入默认为空');
+});

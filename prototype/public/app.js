@@ -172,6 +172,13 @@
     errorText,
   };
 
+  function isProductMode() {
+    return Boolean(
+      (store.state && store.state.productMode)
+      || (store.bootstrap && store.bootstrap.state && store.bootstrap.state.productMode),
+    );
+  }
+
   function navHtml(items) {
     return items.map((p) => (p.assistant
       ? `<button class="nav-item" type="button" data-open-assistant><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></button>`
@@ -183,7 +190,11 @@
     const primary = document.getElementById('nav-primary');
     if (primary) primary.innerHTML = navHtml(PRIMARY_PAGES);
     const capability = document.getElementById('nav-capability');
-    if (capability) capability.innerHTML = navHtml(CAPABILITY_PAGES);
+    if (capability) {
+      capability.innerHTML = navHtml(CAPABILITY_PAGES.filter(
+        (page) => !(isProductMode() && page.route === 'demo'),
+      ));
+    }
     document.querySelectorAll('[data-open-assistant]').forEach((btn) => {
       btn.addEventListener('click', () => openAssistant());
     });
@@ -314,10 +325,23 @@
       const role = (state && state.authUser && state.authUser.role)
         || (store.bootstrap && store.bootstrap.authUser && store.bootstrap.authUser.role)
         || null;
-      resetBtn.hidden = Boolean(role) && role !== '管理员';
+      resetBtn.hidden = isProductMode() || (Boolean(role) && role !== '管理员');
     }
     const modeSelect = document.getElementById('auto-mode');
-    if (modeSelect) modeSelect.value = store.autoMode;
+    if (modeSelect) {
+      if (isProductMode()) {
+        const full = [...modeSelect.options].find((option) => option.value === 'auto-full');
+        if (full) full.remove();
+        if (store.autoMode === 'auto-full') store.autoMode = 'manual';
+      }
+      modeSelect.value = store.autoMode;
+    }
+    const foot = document.querySelector('.studio-foot-note');
+    if (foot) {
+      foot.textContent = isProductMode()
+        ? '企业版 · 邮件真实发送 · 打印/设备按实际适配器执行 · WS63 支持真板（SFC1/HMAC）· 默认仅本机监听 · 不提供距离证明 / 本人身份认证 / 防中继保证'
+        : '演示级最小套件：业务动作按配置真实/模拟（SMTP/打印/日历/屏幕共享可真实，录音转写按凭据配置真实/模拟）· WS63 支持虚拟设备与真板（SFC1/HMAC）· 默认监听 127.0.0.1 · 可启用登录（scrypt 会话） · 不提供距离证明 / 本人身份认证 / 防中继保证';
+    }
     // 真实模型部署时，顶栏不再显示“本地 Mock / 云端（演示）”这个演示开关
     const modelSelect = document.getElementById('model-select');
     if (modelSelect) modelSelect.closest('label').hidden = Boolean(state && state.model && state.model.location === 'cloud');
@@ -349,6 +373,7 @@
           `<span class="pill ${state.audit && state.audit.verified ? 'ok' : 'block'}">审计链 ${state.audit && state.audit.verified ? '✓' : '异常'} · ${esc(state.counts ? state.counts.audit : 0)}</span>`,
           `<span class="pill ${state.counts && state.counts.pendingOperations ? 'warn' : 'info'}">待确认 ${esc(state.counts ? state.counts.pendingOperations : 0)}</span>`,
           `<span class="pill info" title="${esc(state.model ? state.model.mode : '')}">模型 ${esc(modelLabel(state.model))}</span>`,
+          state.mailMock ? '<span class="pill block">邮件本地收件端</span>' : '',
           store.offline ? '<span class="pill block">连接中断</span>' : '',
         ].join('');
       }

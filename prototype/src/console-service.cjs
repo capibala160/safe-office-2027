@@ -50,7 +50,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.70.0';
+const VERSION = '0.71.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -182,6 +182,7 @@ function hashAuditEntries(/** @type {any} */ entries) {
  * @property {number} [mailApprovalSlaMs]
  * @property {any[] | null} [approvalPolicies]
  * @property {string | null} [approvalPoliciesFile]
+ * @property {boolean} [productMode]
  * @property {((username: string) => { role: string, disabled: boolean, displayName?: string, department?: string, jobTitle?: string } | null) | null} [mailUserInfo]
  * @property {string | null} [pairingCode]
  * @property {LlmLike | null} [llm]
@@ -325,6 +326,7 @@ class ConsoleService {
     mailApprovalSlaMs = 30 * 60 * 1000,
     approvalPolicies = null,
     approvalPoliciesFile = null,
+    productMode = false,
     mailUserInfo = null,
     pairingCode = null,
     llm = null,
@@ -377,6 +379,7 @@ class ConsoleService {
       ? approvalPolicies
       : (approvalPoliciesFile ? loadPolicies(approvalPoliciesFile) : []);
     this.approvalPoliciesFile = approvalPoliciesFile || null;
+    this.productMode = productMode === true;
     /** @type {Map<string, MailApprovalRecord> | null} */
     this._mailApprovals = null;
     this._mailSweepTimer = setInterval(() => this.sweepEnterpriseMailApprovals(), 60 * 1000);
@@ -1717,8 +1720,15 @@ class ConsoleService {
     const recentAudit = this.audit.entries
       .filter((/** @type {any} */ e) => canSeeAllAudit || e.actor === actor)
       .slice(-8);
+    const mailAccounts = typeof this.mailer.list === 'function' ? this.mailer.list() : [];
+    const mailMock = this.productMode && (
+      mailAccounts.length === 0
+      || mailAccounts.every((/** @type {any} */ account) => String(account.host || '').includes('smtp-sink'))
+    );
     return {
       version: VERSION,
+      productMode: this.productMode,
+      mailMock,
       startedAt: this._iso(this.startedAt),
       uptimeSec: Math.max(0, Math.floor((this.now() - this.startedAt) / 1000)),
       counts: {
@@ -1800,11 +1810,13 @@ class ConsoleService {
       riskLevels: RISK_LEVELS,
       documents: this.listDocuments({ actor, role }),
       contacts: this.listContacts(),
-      samples: this.getDemoSamples(),
+      samples: this.productMode ? [] : this.getDemoSamples(),
       autoModes: [
         { id: 'manual', label: '人在环', desc: '高危动作必须 WS63 确认（默认）' },
         { id: 'auto-safe', label: '低风险自动', desc: `仅 ${this.autoSafeDomains.join('、')} 的内部级外发自动确认（配额 ${this.autoSafeQuota} 次）；其他高危仍需设备` },
-        { id: 'auto-full', label: '全自动（演示）', desc: '所有转交动作自动批准，绕过设备确认；仅用于对照演示' },
+        ...(this.productMode ? [] : [
+          { id: 'auto-full', label: '全自动（演示）', desc: '所有转交动作自动批准，绕过设备确认；仅用于对照演示' },
+        ]),
       ],
       operations: this.listOperations({ actor, role }).items,
       pendingChallenges: this.getDevice({ actor, role }).pending,
@@ -1933,6 +1945,7 @@ class ConsoleService {
   listDocuments({ actor = null, role = null } = {}) {
     const items = [];
     for (const d of Object.values(allDocuments())) {
+      if (this.productMode && !d.owner) continue;
       if (!this._docRowVisible(d, actor, role)) continue;
       items.push({
         id: d.id, type: 'document', title: d.title, level: d.level,
@@ -1942,11 +1955,13 @@ class ConsoleService {
         sharedWithMe: this._isSharedWithMe(d.id, actor),
       });
     }
-    for (const i of Object.values(IMAGES)) {
-      items.push({ id: i.id, type: 'image', title: i.title, level: i.level, status: 'available', deleted: false, tainted: false, generated: false });
-    }
-    for (const a of Object.values(AUDIOS)) {
-      items.push({ id: a.id, type: 'audio', title: a.title, level: a.level, status: 'available', deleted: false, tainted: false, generated: false });
+    if (!this.productMode) {
+      for (const i of Object.values(IMAGES)) {
+        items.push({ id: i.id, type: 'image', title: i.title, level: i.level, status: 'available', deleted: false, tainted: false, generated: false });
+      }
+      for (const a of Object.values(AUDIOS)) {
+        items.push({ id: a.id, type: 'audio', title: a.title, level: a.level, status: 'available', deleted: false, tainted: false, generated: false });
+      }
     }
     for (const k of Object.values(this.runtime.knowledge)) {
       if (!(k.generated || k.transcript || k.ocr)) continue;

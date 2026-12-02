@@ -718,7 +718,9 @@
     const chatHint = chatReady
       ? (model.location === 'cloud' ? `对话会发送给 ${esc(model.model || '云端模型')}，请勿输入敏感信息。` : '')
       : '未配置真实模型，仍可开始任务。';
+    const productMode = Boolean(state.productMode);
     root.innerHTML = `
+      ${state.mailMock ? '<div class="notice block"><strong>邮件仍为本地收件端</strong>：当前不会真实外发；配置真实 SMTP 后此提示消失。</div>' : ''}
       ${risk.frozen ? `<div class="notice block"><strong>风险已冻结</strong>：风险分 ${esc(risk.score)} ≥ 阈值 ${esc(risk.threshold)}，高危动作会在转交前被拦截。<a href="#/governance">去人工复核</a></div>` : ''}
       <section class="studio-hello">
         <div>
@@ -755,7 +757,7 @@
           ${chatHint ? `<p class="chat-hint" id="dash-chat-hint">${chatHint}</p>` : ''}
         </div>
       </section>
-      <section class="dashboard-templates" aria-labelledby="dashboard-templates-title">
+      ${productMode ? '' : `<section class="dashboard-templates" aria-labelledby="dashboard-templates-title">
         <h2 id="dashboard-templates-title">快捷模板</h2>
         <div class="quick-row">
           <button class="quick" data-quick="纪要" type="button"><span class="quick-icon" aria-hidden="true">▤</span><strong>整理会议纪要</strong><span>汇总周例会要点并归档</span></button>
@@ -763,7 +765,7 @@
           <button class="quick" data-quick="日程" type="button"><span class="quick-icon" aria-hidden="true">▦</span><strong>安排来访日程</strong><span>填写会议主题与时间</span></button>
           <button class="quick" data-quick="设备" type="button"><span class="quick-icon" aria-hidden="true">◇</span><strong>设备联动演示</strong><span>体验门锁确认与回执</span></button>
         </div>
-      </section>
+      </section>`}
       <div class="studio-insights">
         <section class="card" aria-labelledby="dashboard-trend-title">
           <div class="card-head"><h2 id="dashboard-trend-title">近 7 天任务</h2>${trendDays.length ? `<span class="sub">${trendTotal} 项 · 北京时间</span>` : ''}</div>
@@ -956,6 +958,12 @@
 
   // ---------- 演示场景（答辩用，和日常工作台分开） ----------
   async function demo(root, c) {
+    const productMode = Boolean(c.store.state && c.store.state.productMode);
+    if (productMode) {
+      root.innerHTML = `${page('演示场景', '企业/产品模式已关闭演示场景与攻击样例。')}
+        <section class="card"><div class="empty">演示场景已关闭；安全预检、审批、审计与任务回放仍可正常使用。</div></section>`;
+      return;
+    }
     const state = c.store.state || await c.refreshState();
     const counts = state.counts || {};
     const risk = state.risk || {};
@@ -1069,10 +1077,11 @@
     c.store.pendingCommand = null;
     const replacement = sample?.replacement || null;
     const comparisonId = replacement?.operationId || routeParams().get('compare');
+    const productMode = Boolean(c.store.state && c.store.state.productMode);
     const tools = sample ? (sample.tools || []) : ['readDoc', 'summarize', 'sendInternalEmail'];
-    const docs = sample ? (sample.documentIds || []) : ['M2'];
+    const docs = sample ? (sample.documentIds || []) : (productMode ? [] : ['M2']);
     const domains = ((sample && sample.domains) || []).join(',');
-    const text = pendingText || (sample && sample.command) || '把周例会纪要整理一下，发到部门内网邮箱 team@corp.internal';
+    const text = pendingText || (sample && sample.command) || (productMode ? '' : '把周例会纪要整理一下，发到部门内网邮箱 team@corp.internal');
     const sandbox = (sample && sample.sandboxPreset) || 'default';
     const maxCalls = sample && sample.maxCalls ? String(sample.maxCalls) : '';
     if (sample && sample.nearfieldOnline !== undefined) c.setNearfield(!!sample.nearfieldOnline);
@@ -1108,7 +1117,7 @@
         <div class="btn-row mt12"><button class="btn ghost" id="cmd-preview" type="button">安全预检</button><button class="btn" id="cmd-run">${calendarTemplate ? '创建日程' : minutesTemplate ? '生成归档稿' : replacement ? '生成新草稿' : '执行'}</button><button class="btn ghost" id="cmd-clear" ${structuredTemplate ? 'hidden' : ''}>清空</button>${calendarTemplate ? '<a class="btn ghost" href="#/calendar">查看日历</a>' : minutesTemplate ? '<a class="btn ghost" href="#/minutes">纪要中心</a>' : ''}</div>
         <div id="cmd-preview-result"></div>
         <div class="hr" ${structuredTemplate ? 'hidden' : ''}></div>
-        ${structuredTemplate ? '' : `<div class="sub-text mb8">样例（点击填入表单）：</div><div class="sample-grid">${b.samples.map((s) => `<button class="sample" data-cmd-sample="${esc(s.id)}"><strong>${esc(s.name)}</strong><small>${esc(s.expect)}</small></button>`).join('')}</div>`}
+        ${structuredTemplate || productMode ? '' : `<div class="sub-text mb8">样例（点击填入表单）：</div><div class="sample-grid">${b.samples.map((s) => `<button class="sample" data-cmd-sample="${esc(s.id)}"><strong>${esc(s.name)}</strong><small>${esc(s.expect)}</small></button>`).join('')}</div>`}
       </section>
       <div id="cmd-result"></div>`;
 
