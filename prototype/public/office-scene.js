@@ -20,8 +20,12 @@
     ['卫生间', 1.23, 3.44, 1.6, '#6e8da1'],
   ];
 
-  function box(xPos, zPos, bottom, width, length, height, sides) {
-    return { xPos, zPos, bottom, width, length, height, sides };
+  function box(xPos, zPos, bottom, width, length, height, sides, corner = 0) {
+    return { xPos, zPos, bottom, width, length, height, sides, corner };
+  }
+
+  function taperedPrism(from, to, fromRadius, toRadius, sides) {
+    return { from, to, fromRadius, toRadius, sides };
   }
 
   const white = ['#ffffff', '#dbe5f0', '#bdccdf'];
@@ -42,6 +46,8 @@
     [-5.8, 1.22, -3.24, 3.28, '#c7bad8'],
     [-3.05, 1.9, -1.27, 3.37, '#d2c4df'],
     [2.59, 1.57, 4.76, 2.86, '#d5baa3'],
+    [3.01, 2.94, 5.05, 3.81, '#dfc6ae'],
+    [0.23, -2.93, 1.33, -1.35, '#b7d5ca'],
     [-1.15, -3.68, -0.4, 3.65, '#f0f4f7'],
     [0.05, -0.72, 5.72, 0.47, '#e8efee'],
     [0.8, 0.51, 1.66, 2.65, '#e8eef2'],
@@ -60,29 +66,61 @@
     box(5.89, -0.22, 0, 0.12, 7.4, 0.28, metal),
     box(-5.6, -1.73, 0, 0.4, 1.55, 0.62, white),
     box(-5.6, -1.73, 0.62, 0.43, 1.6, 0.045, wood),
+    box(-4.69, 0.16, 0, 1.7, 0.48, 0.45, white),
+    box(-4.69, 0.16, 0.45, 1.75, 0.54, 0.05, wood),
+    box(-5.05, 0.15, 0.50, 0.27, 0.30, 0.19, teal),
+    box(-4.67, 0.16, 0.50, 0.30, 0.30, 0.22, partition),
+    box(-4.30, 0.16, 0.50, 0.25, 0.29, 0.14, teal),
+    box(-1.54, -0.49, 0, 0.56, 0.51, 0.59, white),
+    box(-1.54, -0.49, 0.59, 0.59, 0.54, 0.16, steel),
+    box(-1.54, -0.54, 0.75, 0.43, 0.34, 0.05, white),
+    box(-1.54, -0.26, 0.40, 0.45, 0.09, 0.06, partition),
     box(3.25, -2.35, 0, 0.36, 0.72, 0.69, steel),
-    box(3.25, -2.35, 0.69, 2.45, 1.05, 0.13, white),
+    box(3.25, -2.35, 0.69, 2.45, 1.05, 0.13, white, 0.14),
     box(5.64, -2.1, 0, 0.12, 1.7, 1.05, glass),
     box(3.2, -3.78, 0, 2.45, 0.12, 1.12, glass),
     box(3.2, -3.65, 0.58, 1.55, 0.12, 0.42, screen),
     box(3.25, -2.35, 0.82, 1.54, 0.31, 0.025, teal),
     box(3.25, -2.42, 0.85, 0.37, 0.24, 0.035, steel),
     box(3.25, -2.53, 0.885, 0.37, 0.045, 0.23, screen),
-    box(-4.56, 2.7, 0, 2.15, 0.74, 0.37, upholstery),
-    box(-4.56, 3.02, 0.37, 2.15, 0.18, 0.32, upholstery),
+    box(0.63, -2.26, 0, 0.55, 1.34, 0.48, teal),
+    box(0.63, -2.26, 0.48, 0.59, 1.39, 0.06, white),
+    box(0.63, -2.63, 0.54, 0.28, 0.27, 0.13, partition),
+    box(0.63, -2.27, 0.54, 0.16, 0.18, 0.10, steel),
+    box(0.63, -1.99, 0.54, 0.13, 0.16, 0.10, white),
+    box(1.27, -3.40, 0, 0.9, 0.16, 0.11, metal),
+    box(1.27, -3.40, 0.1, 0.096, 0.12, 1.08, metal),
+    box(1.27, -3.40, 0.60, 1.05, 0.13, 0.62, metal),
+    box(1.27, -3.31, 0.65, 0.96, 0.06, 0.52, white),
+    box(1.15, -3.27, 0.85, 0.41, 0.018, 0.026, teal),
+    box(1.07, -3.27, 0.75, 0.24, 0.018, 0.026, teal),
+    box(-4.56, 2.7, 0, 2.15, 0.74, 0.37, upholstery, 0.10),
+    box(-4.56, 3.02, 0.37, 2.15, 0.18, 0.32, upholstery, 0.05),
     box(-5.59, 2.72, 0.35, 0.15, 0.64, 0.2, upholstery),
     box(-3.54, 2.72, 0.35, 0.15, 0.64, 0.2, upholstery),
-    box(-4.48, 1.6, 0, 1.15, 0.47, 0.36, white),
+    box(-4.48, 1.6, 0.30, 1.15, 0.47, 0.06, white, 0.12),
+    box(-4.87, 1.6, 0, 0.09, 0.26, 0.30, metal),
+    box(-4.09, 1.6, 0, 0.09, 0.26, 0.30, metal),
     box(-4.67, 1.6, 0.36, 0.32, 0.21, 0.035, teal),
     box(-4.23, 1.62, 0.36, 0.11, 0.12, 0.11, white),
+    box(-2.34, 0.96, 0, 1.52, 0.53, 0.63, upholstery),
+    box(-2.34, 0.96, 0.63, 1.6, 0.57, 0.07, white),
+    box(-2.83, 0.95, 0.7, 0.32, 0.31, 0.28, steel),
+    box(-2.83, 0.92, 0.98, 0.24, 0.24, 0.07, partition),
+    box(-2.42, 0.95, 0.7, 0.18, 0.16, 0.16, teal),
+    box(-2.16, 0.95, 0.7, 0.16, 0.15, 0.13, white),
+    box(-1.87, 0.96, 0.7, 0.25, 0.26, 0.11, wood),
     box(3.6, 2.2, 0, 2.15, 0.66, 0.95, teal),
     box(3.6, 2.55, 0.12, 1.96, 0.06, 0.67, wood),
     box(3.6, 2.59, 0.79, 1.96, 0.045, 0.043, white),
-    box(3.6, 2.2, 0.95, 2.25, 0.72, 0.11, white),
+    box(3.6, 2.2, 0.95, 2.25, 0.72, 0.11, white, 0.07),
     box(3.75, 2.24, 1.06, 0.48, 0.14, 0.29, screen),
     box(2.93, 2.23, 1.06, 0.29, 0.2, 0.03, teal),
+    box(4.78, 3.43, 0, 0.39, 0.36, 0.37, wood),
+    box(4.78, 3.43, 0.37, 0.44, 0.41, 0.059, white),
+    box(4.78, 3.43, 0.43, 0.25, 0.21, 0.029, teal),
     box(-2.16, 2.65, 0, 0.28, 0.54, 0.61, steel),
-    box(-2.16, 2.65, 0.61, 1.66, 1.05, 0.12, wood),
+    box(-2.16, 2.65, 0.61, 1.66, 1.05, 0.12, wood, 0.12),
     box(0.18, 3.25, 0, 0.12, 1.1, 1.45, partition),
     box(2.28, 3.25, 0, 0.12, 1.1, 1.45, partition),
     box(1.23, 3.77, 0, 2.22, 0.12, 1.45, partition),
@@ -97,6 +135,16 @@
     box(1.72, 3.25, 0.12, 0.57, 0.08, 1.06, teal),
     box(1.91, 3.2, 0.66, 0.08, 0.055, 0.035, metal),
   ];
+
+  for (const xPos of [3.43, 4.13]) {
+    furniture.push(
+      box(xPos, 3.47, 0, 0.46, 0.42, 0.28, wood),
+      box(xPos, 3.47, 0.28, 0.58, 0.53, 0.14, teal, 0.07),
+      box(xPos, 3.70, 0.42, 0.58, 0.12, 0.31, teal, 0.04),
+      box(xPos - 0.25, 3.47, 0.42, 0.08, 0.41, 0.15, teal),
+      box(xPos + 0.25, 3.47, 0.42, 0.08, 0.41, 0.15, teal),
+    );
+  }
 
   for (const xPos of [-4.65, -2.75, -0.85, 1.05, 2.95, 4.85]) {
     furniture.push(
@@ -116,13 +164,13 @@
       furniture.push(
         box(deskX - 0.46, deskZ, 0, 0.12, 0.6, 0.68, steel),
         box(deskX + 0.46, deskZ, 0, 0.12, 0.6, 0.68, steel),
-        box(deskX, deskZ, 0.68, 1.16, 0.76, 0.12, wood),
+        box(deskX, deskZ, 0.68, 1.16, 0.76, 0.12, wood, 0.06),
         box(deskX, deskZ - 0.23, 0.8, 0.51, 0.12, 0.31, screen),
         box(deskX, deskZ + 0.17, 0.8, 0.35, 0.18, 0.028, steel),
         box(deskX + 0.43, deskZ + 0.03, 0.8, 0.11, 0.17, 0.045, white),
         box(deskX, deskZ + 0.65, 0, 0.32, 0.32, 0.33, steel),
-        box(deskX, deskZ + 0.65, 0.33, 0.44, 0.42, 0.12, teal),
-        box(deskX, deskZ + 0.84, 0.45, 0.43, 0.085, 0.29, teal),
+        box(deskX, deskZ + 0.65, 0.33, 0.44, 0.42, 0.12, teal, 0.08),
+        box(deskX, deskZ + 0.84, 0.45, 0.43, 0.085, 0.29, teal, 0.03),
       );
     }
   }
@@ -136,11 +184,13 @@
 
   for (const [plantX, plantZ] of [[-5.52, -3.45], [-5.42, 3.56], [5.33, 3.4], [5.3, -3.47], [-0.37, 3.56]]) {
     furniture.push(
-      box(plantX, plantZ, 0, 0.34, 0.34, 0.37, white),
-      box(plantX, plantZ, 0.37, 0.14, 0.14, 0.38, wood),
-      box(plantX, plantZ, 0.57, 0.35, 0.36, 0.3, greenery),
-      box(plantX - 0.1, plantZ + 0.07, 0.69, 0.28, 0.25, 0.22, greenery),
-      box(plantX + 0.07, plantZ - 0.055, 0.82, 0.26, 0.27, 0.24, greenery),
+      taperedPrism([plantX, 0, plantZ], [plantX, 0.34, plantZ], 0.12, 0.18, white),
+      taperedPrism([plantX, 0.34, plantZ], [plantX, 0.37, plantZ], 0.18, 0.18, white),
+      taperedPrism([plantX, 0.37, plantZ], [plantX, 0.78, plantZ], 0.041, 0.028, wood),
+      taperedPrism([plantX, 0.61, plantZ], [plantX, 0.81, plantZ], 0.13, 0.22, greenery),
+      taperedPrism([plantX, 0.81, plantZ], [plantX, 1.10, plantZ], 0.22, 0.045, greenery),
+      taperedPrism([plantX - 0.07, 0.68, plantZ], [plantX - 0.26, 0.89, plantZ + 0.1], 0.10, 0.028, greenery),
+      taperedPrism([plantX + 0.06, 0.70, plantZ], [plantX + 0.25, 0.91, plantZ - 0.08], 0.11, 0.027, greenery),
     );
   }
 
@@ -173,16 +223,19 @@
     const skin = ['#ffdfc0', '#edb78e', '#cc9779'];
     const hair = ['#6b514d', '#533c42', '#403138'];
     const parts = [
-      box(xPos, zPos, 0.58 + bob, 0.30, 0.27, 0.37, person.colors),
-      box(xPos, zPos, 0.95 + bob, 0.25, 0.23, 0.23, skin),
-      box(xPos, zPos - 0.03, 1.13 + bob, 0.25, 0.24, 0.08, hair),
+      box(xPos, zPos, 0.58 + bob, 0.30, 0.27, 0.37, person.colors, 0.04),
+      box(xPos, zPos, 0.95 + bob, 0.23, 0.22, 0.22, skin, 0.055),
+      box(xPos, zPos - 0.025, 1.12 + bob, 0.24, 0.23, 0.08, hair, 0.048),
     ];
     for (const side of [-1, 1]) {
-      const armZ = zPos - side * stride * 0.7;
+      const shoulderX = xPos + side * 0.17;
+      const armZ = zPos - side * stride * 0.85;
+      const ankle = [xPos + side * 0.08, 0.08 + Math.max(0, side * Math.cos(phase)) * 0.09, zPos + side * stride];
       parts.push(
-        box(xPos + side * 0.08, zPos + side * stride, Math.max(0, side * Math.cos(phase)) * 0.09, 0.12, 0.12, 0.59, steel),
-        box(xPos + side * 0.19, armZ, 0.63 + bob, 0.10, 0.11, 0.25, person.colors),
-        box(xPos + side * 0.19, armZ, 0.55 + bob, 0.10, 0.11, 0.08, skin),
+        taperedPrism([ankle[0], 0.63 + bob, zPos], ankle, 0.069, 0.048, steel),
+        box(ankle[0], ankle[2] + 0.04, ankle[1] - 0.08, 0.115, 0.19, 0.08, steel, 0.025),
+        taperedPrism([shoulderX, 0.88 + bob, zPos], [shoulderX, 0.61 + bob, armZ], 0.063, 0.042, person.colors),
+        box(shoulderX, armZ, 0.545 + bob, 0.082, 0.089, 0.09, skin, 0.023),
       );
     }
     return parts;
@@ -212,17 +265,21 @@
     const skin = ['#ffdfc0', '#edb78e', '#cc9779'];
     const hair = ['#6b514d', '#533c42', '#403138'];
     const parts = [];
-    function part(x, forward, bottom, width, length, height, colors) {
-      parts.push(box(xPos + x, zPos + forward * direction, bottom, width, length, height, colors));
+    function part(x, forward, bottom, width, length, height, colors, corner = 0) {
+      parts.push(box(xPos + x, zPos + forward * direction, bottom, width, length, height, colors, corner));
+    }
+    function joint(x, elevation, forward) {
+      return [xPos + x, elevation, zPos + forward * direction];
     }
     const lean = resting ? -0.07 : 0;
-    part(0, lean, seat + bob, 0.3, 0.25, 0.35, person.colors);
-    part(0, lean, seat + 0.35 + bob, 0.25, 0.23, 0.23, skin);
-    part(0, lean - 0.025, seat + 0.53 + bob, 0.25, 0.24, 0.08, hair);
+    part(0, lean, seat + bob, 0.3, 0.25, 0.35, person.colors, 0.05);
+    part(0, lean, seat + 0.33 + bob, 0.11, 0.11, 0.075, skin, 0.025);
+    part(0, lean, seat + 0.37 + bob, 0.23, 0.22, 0.21, skin, 0.055);
+    part(0, lean - 0.025, seat + 0.53 + bob, 0.24, 0.23, 0.08, hair, 0.048);
     for (const side of [-1, 1]) {
       part(side * 0.08, 0.13, seat - 0.08, 0.12, 0.32, 0.12, steel);
       part(side * 0.08, 0.25, 0.05, 0.12, 0.12, seat - 0.04, steel);
-      part(side * 0.08, 0.29, 0, 0.12, 0.19, 0.085, steel);
+      part(side * 0.08, 0.29, 0, 0.12, 0.19, 0.085, steel, 0.026);
       let handX = side * 0.12;
       let reach = 0.35;
       let handY = 0.84;
@@ -244,13 +301,12 @@
         reach = 0.14;
         handY = seat + 0.09 + bob;
       }
-      const elbowY = seat + 0.14 + bob;
-      part(side * 0.195, lean + 0.03, elbowY, 0.095, 0.105, 0.18, person.colors);
-      for (const fraction of [0.25, 0.5, 0.75, 1]) {
-        part(side * 0.195 + (handX - side * 0.195) * fraction,
-          lean + 0.03 + (reach - lean - 0.03) * fraction, elbowY + (handY - elbowY) * fraction,
-          0.09, 0.12, 0.09, fraction === 1 ? skin : person.colors);
-      }
+      const elbow = joint(side * 0.185, seat + 0.16 + bob, lean + 0.085);
+      parts.push(
+        taperedPrism(joint(side * 0.14, seat + 0.29 + bob, lean), elbow, 0.062, 0.055, person.colors),
+        taperedPrism(elbow, joint(handX, handY + 0.032, reach - 0.045), 0.055, 0.038, person.colors),
+      );
+      part(handX, reach, handY, 0.087, 0.104, 0.066, skin, 0.021);
     }
     if (person.status === 'meal') {
       part(0, 0.47, 0.73, 0.24, 0.24, 0.03, white);
@@ -286,24 +342,81 @@
       [left, elevation, back], [right, elevation, back], [right, elevation, front], [left, elevation, front],
     ];
     const faces = [];
+    function face(points, color) {
+      const depth = points.reduce((sum, point) => sum + point[2], 0) / points.length;
+      faces.push({ points, color, depth });
+    }
+    function addRings(lower, upper, sides) {
+      const low = lower.map(project);
+      const high = upper.map(project);
+      function visible(points, color) {
+        let area = 0;
+        points.forEach(([x, y], index) => {
+          const [nextX, nextY] = points[(index + 1) % points.length];
+          area += x * nextY - y * nextX;
+        });
+        if (area > 0.0001) face(points, color);
+      }
+      for (let index = 0; index < low.length; index += 1) {
+        const next = (index + 1) % low.length;
+        const dx = lower[next][0] - lower[index][0];
+        const dz = lower[next][2] - lower[index][2];
+        visible([low[index], low[next], high[next], high[index]], Math.abs(dx) >= Math.abs(dz) ? sides[1] : sides[2]);
+      }
+      visible(high, sides[0]);
+      visible(low.slice().reverse(), sides[2]);
+    }
+
     function addBox(object) {
-      const { xPos, zPos, width: boxWidth, length, bottom, height: boxHeight, sides } = object;
+      const { xPos, zPos, width: boxWidth, length, bottom, height: boxHeight, sides, corner } = object;
       const left = xPos - boxWidth / 2;
       const right = xPos + boxWidth / 2;
       const back = zPos - length / 2;
       const front = zPos + length / 2;
+      if (corner) {
+        const c = Math.min(corner, boxWidth * 0.45, length * 0.45);
+        const ring = (y) => [
+          [left + c, y, back], [right - c, y, back], [right, y, back + c], [right, y, front - c],
+          [right - c, y, front], [left + c, y, front], [left, y, front - c], [left, y, back + c],
+        ];
+        addRings(ring(bottom), ring(bottom + boxHeight), sides);
+        return;
+      }
       const lower = quad(left, back, right, front, bottom).map(project);
       const upper = quad(left, back, right, front, bottom + boxHeight).map(project);
-      function face(points, color) {
-        const depth = points.reduce((sum, point) => sum + point[2], 0) / points.length;
-        faces.push({ points, color, depth });
-      }
       const zSide = cosine >= 0 ? [2, 3] : [0, 1];
       const xSide = sine >= 0 ? [1, 2] : [3, 0];
       for (const [[start, end], color] of [[zSide, sides[1]], [xSide, sides[2]]]) {
         face([lower[start], lower[end], upper[end], upper[start]], color);
       }
       face(upper, sides[0]);
+    }
+
+    function addModelPart(part) {
+      if (!part.from) {
+        addBox(part);
+        return;
+      }
+      const { from, to, fromRadius, toRadius, sides } = part;
+      const dx = to[0] - from[0];
+      const dy = to[1] - from[1];
+      const dz = to[2] - from[2];
+      const length = Math.hypot(dx, dy, dz);
+      const horizontal = Math.hypot(dx, dz);
+      const ux = horizontal > 0.0001 ? dz / horizontal : 1;
+      const uz = horizontal > 0.0001 ? -dx / horizontal : 0;
+      const vx = -uz * dy / length;
+      const vy = (uz * dx - ux * dz) / length;
+      const vz = ux * dy / length;
+      function ring([x, y, z], radius) {
+        return Array.from({ length: 8 }, (_, index) => {
+          const turn = (index + 0.5) * Math.PI / 4;
+          const a = radius * Math.cos(turn);
+          const b = radius * Math.sin(turn);
+          return [x + ux * a + vx * b, y + vy * b, z + uz * a + vz * b];
+        });
+      }
+      addRings(ring(from, fromRadius), ring(to, toRadius), sides);
     }
 
     context.clearRect(0, 0, width, height);
@@ -325,7 +438,16 @@
       paint(quad(left, back, right, front).map(project), color);
     }
     const figures = people.map((person) => figureAt(person, elapsed)).filter(Boolean);
-    const shadows = figures.concat(furniture.filter(({ bottom }) => bottom === 0));
+    const groundFurniture = furniture.flatMap((part) => {
+      if (part.bottom === 0) return [part];
+      if (part.from?.[1] === 0) {
+        const [xPos, , zPos] = part.from;
+        const size = part.toRadius * 2;
+        return [{ xPos, zPos, width: size, length: size }];
+      }
+      return [];
+    });
+    const shadows = figures.concat(groundFurniture);
     for (const shadow of shadows) {
       const sizeX = (shadow.width || 0.44) / 2 + 0.07;
       const sizeZ = (shadow.length || 0.44) / 2 + 0.06;
@@ -335,10 +457,10 @@
       });
       paint(points, '#28405e1a');
     }
-    furniture.forEach(addBox);
+    furniture.forEach(addModelPart);
     for (const figure of figures) {
       const build = figure.person.status === 'restroom' ? walkingBoxes : personBoxes;
-      build(figure.person, figure, elapsed).forEach(addBox);
+      build(figure.person, figure, elapsed).forEach(addModelPart);
     }
     faces.sort((first, second) => first.depth - second.depth);
     faces.forEach(({ points, color }) => paint(points, color));
