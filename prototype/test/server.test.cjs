@@ -204,7 +204,7 @@ test('健康检查与版本', async (t) => {
   const { res, data } = await json(`${url}/api/health`);
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.version, '0.61.1');
+  assert.equal(data.version, '0.63.0');
 });
 
 test('静态首页与资源', async (t) => {
@@ -543,7 +543,9 @@ test('登录：未登录 401 / 未登录页面 302 / 登录后可访问 / 角色
   const authed = await fetch(`${started.url}/api/bootstrap`, { headers: { Cookie: cookie } });
   assert.equal(authed.status, 200);
   const bootData = await authed.json();
-  assert.deepEqual(bootData.authUser, { username: 'alice', role: '员工' });
+  assert.deepEqual(bootData.authUser, {
+    username: 'alice', role: '员工', displayName: '', department: '', jobTitle: '',
+  });
 
   const mismatch = await fetch(`${started.url}/api/commands`, {
     method: 'POST',
@@ -557,6 +559,53 @@ test('登录：未登录 401 / 未登录页面 302 / 登录后可访问 / 角色
   assert.equal(logout.status, 200);
   const after = await fetch(`${started.url}/api/me`, { headers: { Cookie: cookie } });
   assert.equal(after.status, 401);
+});
+
+test('用户资料：/api/me、bootstrap.directory 与新增用户都带显示名/部门/岗位', async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({
+    users: [
+      {
+        username: 'admin', role: '管理员', salt, hash,
+        displayName: '王总', department: '总经理办公室', jobTitle: '总经理',
+      },
+      {
+        username: 'alice', role: '员工', salt, hash,
+        displayName: '张伟', department: '市场部', jobTitle: '市场专员',
+      },
+    ],
+  });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const login = await post(`${started.url}/api/login`, { username: 'admin', password: 'password123' });
+  const cookie = String(login.res.headers.get('set-cookie')).split(';')[0];
+
+  const me = await (await fetch(`${started.url}/api/me`, { headers: { Cookie: cookie } })).json();
+  assert.equal(me.user.displayName, '王总');
+  assert.equal(me.user.department, '总经理办公室');
+  assert.equal(me.user.jobTitle, '总经理');
+
+  const boot = await (await fetch(`${started.url}/api/bootstrap`, { headers: { Cookie: cookie } })).json();
+  assert.equal(boot.authUser.displayName, '王总');
+  const alice = boot.directory.find((item) => item.username === 'alice');
+  assert.equal(alice.displayName, '张伟');
+  assert.equal(alice.department, '市场部');
+  assert.equal(alice.jobTitle, '市场专员');
+
+  const created = await json(`${started.url}/api/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      username: 'bob', role: '管理员', password: 'password123',
+      displayName: '李娜', department: '财务部', jobTitle: '会计',
+    }),
+  });
+  assert.equal(created.res.status, 200);
+  assert.equal(created.data.displayName, '李娜');
+  const list = await (await fetch(`${started.url}/api/users`, { headers: { Cookie: cookie } })).json();
+  const bob = list.items.find((item) => item.username === 'bob');
+  assert.equal(bob.department, '财务部');
+  assert.equal(bob.jobTitle, '会计');
 });
 
 test('接口权限：访客不能审批/改模式/复核/重置；员工可发起，设备助手可批准，管理员可改模式', async (t) => {
@@ -979,7 +1028,9 @@ test('用户管理：管理员可新增账号，非管理员 403，参数校验'
   assert.equal((await create('bob', '员工', 'password123', 'alice')).status, 403, '非管理员不能新增');
   const ok = await create('bob', '员工', 'password123');
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { ok: true, username: 'bob', role: '员工' });
+  assert.deepEqual(await ok.json(), {
+    ok: true, username: 'bob', role: '员工', displayName: '', department: '', jobTitle: '',
+  });
   // 账号即建即用
   assert.equal((await post(`${started.url}/api/login`, { username: 'bob', password: 'password123' })).res.status, 200);
   // 重复用户名 → 409
@@ -1003,7 +1054,9 @@ test('用户管理：管理员可新增账号，非管理员 403，参数校验'
   assert.equal(audit.ok, true);
   assert.deepEqual(audit.items.map((e) => e.detail.action), ['create', 'reset-password', 'disable']);
   assert.ok(audit.items.every((e) => e.kind === '用户管理' && e.actor === 'admin'));
-  assert.deepEqual(audit.items[0].detail, { action: 'create', target: 'bob', role: '员工' });
+  assert.deepEqual(audit.items[0].detail, {
+    action: 'create', target: 'bob', role: '员工', displayName: '', department: '', jobTitle: '',
+  });
   assert.ok(!JSON.stringify(audit.items).includes('password123'), '审计不含密码');
 });
 

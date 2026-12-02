@@ -46,8 +46,11 @@ const {
 const { createBoardHumanConfirm } = require('./board-human-confirm.cjs');
 const { verifyOperation, PROTOCOL_ACTIONS, sha256Hex, sealOperation } = require('./operation.cjs');
 const { buildReport } = require('./report.cjs');
+const {
+  loadPolicies, resolvePolicy, policyHash, snapshotPolicy, envFallbackPolicy,
+} = require('./approval-policy.cjs');
 
-const VERSION = '0.61.1';
+const VERSION = '0.63.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -174,10 +177,12 @@ function hashAuditEntries(/** @type {any} */ entries) {
  * @property {any} [autoReplyPolicy]
  * @property {string | null} [mailApprover]
  * @property {string[] | null} [mailApprovers]
- * @property {'any' | 'all'} [mailApprovalMode]
+ * @property {'any' | 'all' | 'sequential'} [mailApprovalMode]
  * @property {string | null} [mailEscalationApprover]
  * @property {number} [mailApprovalSlaMs]
- * @property {((username: string) => { role: string, disabled: boolean } | null) | null} [mailUserInfo]
+ * @property {any[] | null} [approvalPolicies]
+ * @property {string | null} [approvalPoliciesFile]
+ * @property {((username: string) => { role: string, disabled: boolean, displayName?: string, department?: string, jobTitle?: string } | null) | null} [mailUserInfo]
  * @property {string | null} [pairingCode]
  * @property {LlmLike | null} [llm]
  * @property {string} [storeFile]
@@ -210,7 +215,7 @@ function hashAuditEntries(/** @type {any} */ entries) {
 /**
  * 企业邮件审批记录（持久化到 console_state）。
  * @typedef {object} MailApprovalRecord
- * @property {'any' | 'all'} mode
+ * @property {'any' | 'all' | 'sequential'} mode
  * @property {string[]} required
  * @property {{ actor: string, at: string, operationHash: unknown }[]} approved
  * @property {{ from: string, to: string, at: string, by: string }[]} transfers
@@ -220,6 +225,11 @@ function hashAuditEntries(/** @type {any} */ entries) {
  * @property {boolean} overdueAudited
  * @property {boolean} [disabledAudited]
  * @property {string | null} escalatedAt
+ * @property {string} [policyId]
+ * @property {string} [policyName]
+ * @property {string} [policyHash]
+ * @property {string | null} [escalationApprover]
+ * @property {number} [slaMs]
  */
 
 class ConsoleService {
@@ -313,6 +323,8 @@ class ConsoleService {
     mailApprovalMode = 'any',
     mailEscalationApprover = null,
     mailApprovalSlaMs = 30 * 60 * 1000,
+    approvalPolicies = null,
+    approvalPoliciesFile = null,
     mailUserInfo = null,
     pairingCode = null,
     llm = null,
@@ -353,12 +365,18 @@ class ConsoleService {
     ).map((name) => name.trim()))];
     // mailApprover 保留为主审批人/启用标志，兼容既有调用与测试
     this.mailApprover = this.mailApprovers[0] || null;
-    /** @type {'any' | 'all'} */
-    this.mailApprovalMode = mailApprovalMode === 'all' ? 'all' : 'any';
+    /** @type {'any' | 'all' | 'sequential'} */
+    this.mailApprovalMode = ['any', 'all', 'sequential'].includes(mailApprovalMode)
+      ? mailApprovalMode
+      : 'any';
     this.mailEscalationApprover = mailEscalationApprover || null;
     this.mailApprovalSlaMs = Number.isFinite(mailApprovalSlaMs) && mailApprovalSlaMs > 0
       ? mailApprovalSlaMs
       : 30 * 60 * 1000;
+    this.approvalPolicies = Array.isArray(approvalPolicies)
+      ? approvalPolicies
+      : (approvalPoliciesFile ? loadPolicies(approvalPoliciesFile) : []);
+    this.approvalPoliciesFile = approvalPoliciesFile || null;
     /** @type {Map<string, MailApprovalRecord> | null} */
     this._mailApprovals = null;
     this._mailSweepTimer = setInterval(() => this.sweepEnterpriseMailApprovals(), 60 * 1000);
@@ -2197,6 +2215,8 @@ class ConsoleService {
       operator: input.operator ? String(input.operator).slice(0, 64) : null,
       command: String(input.command || ''),
       role: input.role || '员工',
+      caseId: input.caseId ? String(input.caseId).slice(0, 64) : '',
+      caseTitle: input.caseTitle ? String(input.caseTitle).slice(0, 120) : '',
       stage: '排队',
       status: 'running',
       started: false,
@@ -2395,6 +2415,11 @@ class ConsoleService {
     if (mailAccount && !/^[A-Za-z0-9._-]{1,64}$/.test(mailAccount)) {
       throw new ConsoleError('BAD_REQUEST', 'mailAccount 只能包含字母/数字/._-');
     }
+    const caseId = input.caseId ? String(input.caseId).trim().slice(0, 64) : '';
+    if (caseId && !/^[A-Za-z0-9._-]{1,64}$/.test(caseId)) {
+      throw new ConsoleError('BAD_REQUEST', 'caseId 只能包含字母/数字/._-');
+    }
+    const caseTitle = input.caseTitle ? String(input.caseTitle).trim().slice(0, 120) : '';
     const accounts = typeof this.mailer.list === 'function' ? this.mailer.list() : [];
     if (mailAccount && accounts.length > 0 && !accounts.some((/** @type {any} */ a) => a.name === mailAccount)) {
       throw new ConsoleError('BAD_REQUEST', `未知发件账号：${mailAccount}`);
@@ -2423,6 +2448,8 @@ class ConsoleService {
       maxCalls,
       mailAccount,
       mailAlias,
+      caseId,
+      caseTitle,
       modelLocation,
       commandLevel: input.commandLevel || '内部',
       nearfieldOnline: !!input.nearfieldOnline,
@@ -2676,6 +2703,8 @@ class ConsoleService {
         reason: 'RESET_DURING_RUN',
         runId,
         command: options.command,
+        caseId: options.caseId || '',
+        caseTitle: options.caseTitle || '',
         lines: ['〔丢弃〕运行期间工作区已重置，本次结果作废'],
         operations: [],
       };
@@ -2685,6 +2714,7 @@ class ConsoleService {
     for (const descriptor of deferred) {
       const operation = this._freezeDeferred(
         runId, descriptor, auditStart, options.attachments, operator, options.mailAccount, options.mailAlias,
+        options.caseId, options.caseTitle,
       );
       const autoMode = this._autoDecision(descriptor.action, operation);
       if (autoMode) {
@@ -2753,6 +2783,8 @@ class ConsoleService {
       runId,
       operator,
       command: options.command,
+      caseId: options.caseId || '',
+      caseTitle: options.caseTitle || '',
       role: agent.role,
       tools: token.tools,
       documentIds: token.documentIds,
@@ -2791,7 +2823,7 @@ class ConsoleService {
    * @param {any} [mailAccount]
    * @param {any} [mailAlias]
    */
-  _freezeDeferred(runId, d, auditStart, attachments = [], operator = null, mailAccount = '', mailAlias = '') {
+  _freezeDeferred(runId, d, auditStart, attachments = [], operator = null, mailAccount = '', mailAlias = '', caseId = '', caseTitle = '') {
     const action = d.action;
     const protocolAction = this.toolRegistry.protocolAction(action);
     if (!protocolAction) {
@@ -2855,6 +2887,25 @@ class ConsoleService {
     if (isEmail) this._checkAttachmentProvenance(attachments, action);
     // 只有邮件动作才把附件落库；非邮件动作一个字节都不存（避免静默丢弃 + 孤儿）
     const storedAttachments = isEmail ? this._storeAttachments(attachments) : [];
+    // 审批策略在冻结时解析并快照进操作哈希；策略文件后续改动不影响已冻结记录。
+    let policyId = '';
+    let policyHashValue = '';
+    if (isEmail) {
+      const author = operator ? this.mailUserInfo?.(operator) : null;
+      const matched = resolvePolicy(this.approvalPolicies, {
+        department: (author && author.department) || '',
+        level: d.docLevel || '内部',
+        action,
+      });
+      const policy = matched || envFallbackPolicy({
+        mode: this.mailApprovalMode,
+        approvers: this.mailApprovers,
+        escalationApprover: this.mailEscalationApprover,
+        slaMinutes: Math.round(this.mailApprovalSlaMs / 60000),
+      });
+      policyId = policy.id;
+      policyHashValue = policyHash(policy);
+    }
     let operation;
     try {
       operation = this.fulfillment.prepare({
@@ -2875,6 +2926,7 @@ class ConsoleService {
         modelId: this._modelInfo().model || this._modelInfo().name,
         planHash: sha256Hex(`${runId}|${d.stepNumber}|${action}`),
         createdBy: operator || '',
+        ...(isEmail ? { policyId, policyHash: policyHashValue } : {}),
       });
     } catch (errRaw) { const err = /** @type {any} */ (errRaw);
       // 冻结失败：刚写进去的附件内容没有操作引用，回滚掉（共用内容不动）
@@ -2890,12 +2942,16 @@ class ConsoleService {
       args: d.args,
       docId: d.docId,
       docTitle: d.docTitle,
+      caseId: caseId || '',
+      caseTitle: caseTitle || '',
       requiresNearfield: action !== 'sendInternalEmail',
       auditFrom: auditStart,
       auditTo: null,
     };
     this.operationMeta.set(operation.operationId, meta);
     this.store.saveOperationMeta(operation.operationId, meta);
+    // 邮件操作在冻结时就固化审批链，避免策略文件之后被改动影响已冻结记录
+    if (isEmail && this.mailApprover) this._mailApprovalRecord(operation);
     return operation;
   }
 
@@ -2992,9 +3048,15 @@ class ConsoleService {
   /**
    * @param {any} [options]
    */
-  listOperations({ state = null, actor = null, role = null } = {}) {
+  listOperations({ state = null, caseId = null, actor = null, role = null } = {}) {
     const all = this.store.listOperations().filter((/** @type {any} */ o) => this._operationVisible(o, actor, role));
-    const filtered = state ? all.filter((/** @type {any} */ o) => o.state === state) : all;
+    let filtered = state ? all.filter((/** @type {any} */ o) => o.state === state) : all;
+    if (caseId) {
+      filtered = filtered.filter((/** @type {any} */ o) => {
+        const meta = this.operationMeta.get(o.operationId) || {};
+        return meta.caseId === caseId;
+      });
+    }
     /** @type {Record<string, number>} */
     const counts = {};
     for (const o of all) counts[o.state] = (counts[o.state] || 0) + 1;
@@ -3083,6 +3145,8 @@ class ConsoleService {
       modelId: current.modelId,
       planHash: current.planHash,
       createdBy: current.createdBy,
+      policyId: current.policyId,
+      policyHash: current.policyHash,
     });
     this.store.updateFrozenOperation(next);
 
@@ -3167,7 +3231,8 @@ class ConsoleService {
       operation: { ...this._operationView(operation), body: operation.body, attachments: operation.attachments },
       meta,
       events,
-      auditTrail: this.audit.entries.slice(auditFrom, auditTo),
+      auditTrail: this.audit.entries.slice(auditFrom, auditTo)
+        .map((/** @type {any} */ entry) => this._auditEntryView(entry)),
     };
   }
 
@@ -3187,6 +3252,8 @@ class ConsoleService {
       protocolAction: operation.protocolAction,
       protocolLabel: PROTOCOL_ACTIONS[operation.protocolAction] || '未知',
       createdBy: operation.createdBy || '',
+      policyId: operation.policyId || '',
+      policyHash: operation.policyHash || '',
       ...(this.mailApprover && operation.protocolAction === 1 ? {
         mailApprover: this.mailApprover,
         mailApproval: this._mailApprovalView(operation),
@@ -3225,6 +3292,8 @@ class ConsoleService {
       autoConfirmed: ['auto-safe', 'auto-full'].includes(operation.confirmationId),
       docTitle: meta.docTitle || '',
       command: meta.command || '',
+      caseId: meta.caseId || '',
+      caseTitle: meta.caseTitle || '',
       stepNumber: meta.stepNumber || null,
       runId: meta.runId || '',
       args: meta.args || null,
@@ -3319,10 +3388,22 @@ class ConsoleService {
     const map = this._loadMailApprovals();
     const existing = map.get(operation.operationId);
     if (existing) return existing;
+    const author = operation.createdBy ? this.mailUserInfo?.(operation.createdBy) : null;
+    const matched = resolvePolicy(this.approvalPolicies, {
+      department: (author && author.department) || '',
+      level: operation.level,
+      action: operation.action,
+    });
+    const policy = matched || envFallbackPolicy({
+      mode: this.mailApprovalMode,
+      approvers: this.mailApprovers,
+      escalationApprover: this.mailEscalationApprover,
+      slaMinutes: Math.round(this.mailApprovalSlaMs / 60000),
+    });
     /** @type {MailApprovalRecord} */
     const record = {
-      mode: this.mailApprovalMode,
-      required: [...this.mailApprovers],
+      mode: policy.mode,
+      required: [...policy.approvers],
       approved: [],
       transfers: [],
       readBy: {},
@@ -3330,6 +3411,11 @@ class ConsoleService {
       remindedAt: null,
       overdueAudited: false,
       escalatedAt: null,
+      policyId: policy.id,
+      policyName: policy.name,
+      policyHash: policyHash(policy),
+      escalationApprover: matched ? (policy.escalationApprover || null) : this.mailEscalationApprover,
+      slaMs: policy.slaMinutes ? policy.slaMinutes * 60 * 1000 : this.mailApprovalSlaMs,
     };
     map.set(operation.operationId, record);
     this._persistMailApprovals();
@@ -3353,13 +3439,17 @@ class ConsoleService {
     if (operation.state !== 'frozen') return false;
     if (Date.parse(operation.expiresAt) <= this.now()) return false;
     const elapsed = this.now() - Date.parse(operation.createdAt);
+    const slaMs = record.slaMs || this.mailApprovalSlaMs;
+    const escalationApprover = record.escalationApprover !== undefined
+      ? record.escalationApprover
+      : this.mailEscalationApprover;
     let changed = false;
     // 离职/停用撤权：待审批人已停用时，把这一票转给升级审批人
     for (const name of [...record.required]) {
       if (record.approved.some((entry) => entry.actor === name)) continue;
       const info = this.mailUserInfo?.(name);
       if (!info || !info.disabled) continue;
-      const escalation = this.mailEscalationApprover;
+      const escalation = escalationApprover;
       if (escalation && !record.required.includes(escalation)) {
         record.required = record.required.map((item) => (item === name ? escalation : item));
         this.auditAction('系统', '企业邮件审批人停用转交', {
@@ -3375,23 +3465,40 @@ class ConsoleService {
       }
     }
     const pendingBy = record.required.filter((name) => !record.approved.some((a) => a.actor === name));
-    if (elapsed >= this.mailApprovalSlaMs / 2 && !record.remindedAt) {
+    if (elapsed >= slaMs / 2 && !record.remindedAt) {
       record.remindedAt = this._iso();
       this.auditAction('系统', '企业邮件审批催办', {
         operationId: operation.operationId, pendingBy, waitedMinutes: Math.floor(elapsed / 60000),
       });
       changed = true;
     }
-    if (elapsed >= this.mailApprovalSlaMs && !record.escalatedAt) {
-      if (this.mailEscalationApprover && !record.required.includes(this.mailEscalationApprover)) {
-        record.required.push(this.mailEscalationApprover);
-        record.escalatedAt = this._iso();
-        this.auditAction('系统', '企业邮件审批超时升级', {
-          operationId: operation.operationId, escalationApprover: this.mailEscalationApprover,
-          pendingBy, waitedMinutes: Math.floor(elapsed / 60000),
-        });
-        changed = true;
-      } else if (!this.mailEscalationApprover && !record.overdueAudited) {
+    if (elapsed >= slaMs && !record.escalatedAt) {
+      if (escalationApprover && !record.required.includes(escalationApprover)) {
+        if (record.mode === 'sequential') {
+          // 串行审批：超时把当前这一级换成升级审批人，保持审批顺序不变
+          const currentIndex = record.required.findIndex(
+            (name) => !record.approved.some((entry) => entry.actor === name),
+          );
+          if (currentIndex >= 0) {
+            const from = record.required[currentIndex];
+            record.required[currentIndex] = escalationApprover;
+            record.escalatedAt = this._iso();
+            this.auditAction('系统', '企业邮件审批超时升级', {
+              operationId: operation.operationId, escalationApprover,
+              replaced: from, pendingBy, waitedMinutes: Math.floor(elapsed / 60000),
+            });
+            changed = true;
+          }
+        } else {
+          record.required.push(escalationApprover);
+          record.escalatedAt = this._iso();
+          this.auditAction('系统', '企业邮件审批超时升级', {
+            operationId: operation.operationId, escalationApprover,
+            pendingBy, waitedMinutes: Math.floor(elapsed / 60000),
+          });
+          changed = true;
+        }
+      } else if (!escalationApprover && !record.overdueAudited) {
         record.overdueAudited = true;
         this.auditAction('系统', '企业邮件审批超时', {
           operationId: operation.operationId, pendingBy, waitedMinutes: Math.floor(elapsed / 60000),
@@ -3420,7 +3527,21 @@ class ConsoleService {
     const record = this._mailApprovalRecord(operation);
     const approvedBy = record.approved.map((entry) => entry.actor);
     const pendingBy = record.required.filter((name) => !approvedBy.includes(name));
-    const due = this.now() >= Date.parse(operation.createdAt) + this.mailApprovalSlaMs;
+    const currentApprover = record.mode === 'sequential' ? (pendingBy[0] || null) : null;
+    const approverProfiles = record.required.map((name) => {
+      const info = /** @type {any} */ (this.mailUserInfo?.(name) || {});
+      return {
+        username: name,
+        displayName: info.displayName || '',
+        department: info.department || '',
+        jobTitle: info.jobTitle || '',
+      };
+    });
+    const slaMs = record.slaMs || this.mailApprovalSlaMs;
+    const escalationApprover = record.escalationApprover !== undefined
+      ? record.escalationApprover
+      : this.mailEscalationApprover;
+    const due = this.now() >= Date.parse(operation.createdAt) + slaMs;
     const outbox = this.store.getOutboxByOperation(operation.operationId);
     let status;
     if (operation.state === 'rejected') status = 'rejected';
@@ -3437,11 +3558,20 @@ class ConsoleService {
       required: record.required,
       approvedBy,
       pendingBy,
+      currentApprover,
+      currentLevel: record.mode === 'sequential'
+        ? Math.min(approvedBy.length + 1, record.required.length)
+        : null,
+      total: record.required.length,
+      approverProfiles,
+      policyId: record.policyId || 'env-default',
+      policyName: record.policyName || '默认审批链',
+      policyHash: record.policyHash || '',
       readBy: record.readBy || {},
       remindedAt: record.remindedAt,
       escalatedAt: record.escalatedAt,
-      escalationApprover: this.mailEscalationApprover,
-      slaMinutes: Math.round(this.mailApprovalSlaMs / 60000),
+      escalationApprover,
+      slaMinutes: Math.round(slaMs / 60000),
       waitingMinutes: Math.max(0, Math.floor((this.now() - Date.parse(operation.createdAt)) / 60000)),
       due,
       status,
@@ -3499,6 +3629,12 @@ class ConsoleService {
     if (record.approved.some((entry) => entry.actor === actor)) {
       throw new ConsoleError('CONFLICT', '你已批准该邮件，等待其他审批人', 409);
     }
+    if (record.mode === 'sequential') {
+      const current = record.required.find((name) => !record.approved.some((entry) => entry.actor === name));
+      if (current !== actor) {
+        throw new ConsoleError('CONFLICT', `尚未轮到该审批人（当前：${current || '无'}）`, 409);
+      }
+    }
     for (const sourceId of operation.sourceDocIds) {
       const source = getDocumentById(sourceId);
       if (!source || this.business.deletedDocIds.has(sourceId) || !this._docRowVisible(source, operation.createdBy, author.role)) {
@@ -3512,9 +3648,13 @@ class ConsoleService {
     const approvalDetail = {
       operationId: id, operationHash, approver: actor, createdBy: operation.createdBy,
       mode: record.mode, approvedBy: record.approved.map((entry) => entry.actor), required: record.required,
+      policyId: record.policyId || 'env-default',
+      policyName: record.policyName || '默认审批链',
+      policyHash: record.policyHash || '',
     };
-    if (record.mode === 'all' && record.approved.length < record.required.length) {
-      this.auditAction(actor, '企业邮件会签批准', approvalDetail);
+    if ((record.mode === 'all' || record.mode === 'sequential')
+      && record.approved.length < record.required.length) {
+      this.auditAction(actor, record.mode === 'sequential' ? '企业邮件串行审批' : '企业邮件会签批准', approvalDetail);
       return { ok: true, pending: true, operation: this._operationView(this.store.getOperation(id)) };
     }
     const confirmationId = crypto.randomUUID();
@@ -3541,6 +3681,12 @@ class ConsoleService {
     const approvedBy = record.approved.map((entry) => entry.actor);
     if (!record.required.includes(actor) || approvedBy.includes(actor)) {
       throw new ConsoleError('FORBIDDEN', '只有待审批的审批人可以转交', 403);
+    }
+    if (record.mode === 'sequential') {
+      const current = record.required.find((name) => !approvedBy.includes(name));
+      if (current !== actor) {
+        throw new ConsoleError('CONFLICT', `尚未轮到该审批人（当前：${current || '无'}）`, 409);
+      }
     }
     const targetName = typeof to === 'string' ? to.trim() : '';
     if (targetName === operation.createdBy) throw new ConsoleError('FORBIDDEN', '不能转交给邮件发起人', 403);
@@ -4315,6 +4461,38 @@ class ConsoleService {
     };
   }
 
+  listApprovalPolicies() {
+    /** @type {any[]} */
+    const items = this.approvalPolicies.length
+      ? this.approvalPolicies
+      : [envFallbackPolicy({
+        mode: this.mailApprovalMode,
+        approvers: this.mailApprovers,
+        escalationApprover: this.mailEscalationApprover,
+        slaMinutes: Math.round(this.mailApprovalSlaMs / 60000),
+      })];
+    return {
+      ok: true,
+      source: this.approvalPoliciesFile || (this.approvalPolicies.length ? 'config' : 'env'),
+      items: items.map((policy) => ({ ...policy, hash: policyHash(policy) })),
+    };
+  }
+
+  /** @param {any} entry */
+  _auditEntryView(entry) {
+    if (!entry || !entry.actor || !this.mailUserInfo) return entry;
+    const info = this.mailUserInfo(entry.actor);
+    if (!info) return entry;
+    return {
+      ...entry,
+      actorProfile: {
+        displayName: info.displayName || '',
+        department: info.department || '',
+        jobTitle: info.jobTitle || '',
+      },
+    };
+  }
+
   /**
    * @param {any} [options]
    */
@@ -4323,7 +4501,8 @@ class ConsoleService {
     const max = Math.min(500, Math.max(1, Number(limit) || 100));
     const items = this.audit.entries
       .filter((/** @type {any} */ e) => e.seq > cursor && (!kind || e.kind === kind))
-      .slice(0, max);
+      .slice(0, max)
+      .map((/** @type {any} */ entry) => this._auditEntryView(entry));
     return {
       ok: true,
       items,

@@ -46,6 +46,14 @@ function hashToken(/** @type {any} */ token) {
   return crypto.createHash('sha256').update(String(token || '')).digest('hex');
 }
 
+function profileString(/** @type {any} */ value, /** @type {string} */ name) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new Error(`${name} 必须是字符串`);
+  const trimmed = value.trim();
+  if (trimmed.length > 32) throw new Error(`${name} 超过 32 字符`);
+  return trimmed;
+}
+
 function normalizeUser(/** @type {any} */ raw) {
   if (!raw || typeof raw !== 'object') throw new Error('用户记录必须是对象');
   const username = String(raw.username || '').trim();
@@ -59,7 +67,18 @@ function normalizeUser(/** @type {any} */ raw) {
   if (totpSecret) {
     try { base32Decode(totpSecret); } catch { throw new Error(`用户「${username}」两步验证密钥非法`); }
   }
-  return { username, role: raw.role, salt: raw.salt, hash: raw.hash, totpSecret, totpEnabled, disabled: raw.disabled === true };
+  return {
+    username,
+    role: raw.role,
+    displayName: profileString(raw.displayName, `用户「${username}」displayName`),
+    department: profileString(raw.department, `用户「${username}」department`),
+    jobTitle: profileString(raw.jobTitle, `用户「${username}」jobTitle`),
+    salt: raw.salt,
+    hash: raw.hash,
+    totpSecret,
+    totpEnabled,
+    disabled: raw.disabled === true,
+  };
 }
 
 function loadUsers(/** @type {any} */ file) {
@@ -162,7 +181,17 @@ class AuthService {
     const expiresAt = this.now() + this.ttlMs;
     this.sessions.set(hashToken(token), { username: user.username, role: user.role, expiresAt });
     this._saveSessions();
-    return { token, expiresAt, user: { username: user.username, role: user.role } };
+    return {
+      token,
+      expiresAt,
+      user: {
+        username: user.username,
+        role: user.role,
+        displayName: user.displayName || '',
+        department: user.department || '',
+        jobTitle: user.jobTitle || '',
+      },
+    };
   }
 
   /**
@@ -210,6 +239,9 @@ class AuthService {
     if (!user) return null;
     return {
       username: user.username, role: user.role,
+      displayName: user.displayName || '',
+      department: user.department || '',
+      jobTitle: user.jobTitle || '',
       totpEnabled: !!user.totpEnabled, disabled: !!user.disabled,
     };
   }
@@ -218,6 +250,9 @@ class AuthService {
     return [...this.users.values()]
       .map((user) => ({
         username: user.username, role: user.role,
+        displayName: user.displayName || '',
+        department: user.department || '',
+        jobTitle: user.jobTitle || '',
         totpEnabled: !!user.totpEnabled, disabled: !!user.disabled,
       }))
       .sort((a, b) => a.username.localeCompare(b.username));
@@ -306,8 +341,9 @@ class AuthService {
    * @param {any} username
    * @param {any} role
    * @param {any} password
+   * @param {{ displayName?: string, department?: string, jobTitle?: string }} [profile]
    */
-  adminCreateUser(username, role, password) {
+  adminCreateUser(username, role, password, profile = {}) {
     const name = String(username || '').trim();
     if (!/^[A-Za-z0-9_.@-]{2,32}$/.test(name)) {
       throw authError('用户名需 2–32 位字母/数字/_.@-', 'BAD_USERNAME');
@@ -321,12 +357,23 @@ class AuthService {
     if (typeof password !== 'string' || password.length < 8) {
       throw authError('密码至少 8 位', 'BAD_PASSWORD');
     }
+    let displayName = '';
+    let department = '';
+    let jobTitle = '';
+    try {
+      displayName = profileString(profile.displayName, '显示名');
+      department = profileString(profile.department, '部门');
+      jobTitle = profileString(profile.jobTitle, '岗位');
+    } catch (errRaw) { const err = /** @type {any} */ (errRaw);
+      throw authError(err.message, 'BAD_PROFILE');
+    }
     const next = hashPassword(password);
     this._persistUser({
-      username: name, role, salt: next.salt, hash: next.hash,
+      username: name, role, displayName, department, jobTitle,
+      salt: next.salt, hash: next.hash,
       totpSecret: '', totpEnabled: false, disabled: false,
     });
-    return { username: name, role };
+    return { username: name, role, displayName, department, jobTitle };
   }
 
   // 管理员禁用/启用：禁用立即注销该用户全部会话；最后一个可用管理员不能被禁用。

@@ -531,7 +531,10 @@
       if (data && data.user) {
         store.authUser = data.user;
         const label = document.getElementById('current-user');
-        label.textContent = `${data.user.username}（${data.user.role}）`;
+        const who = data.user.displayName || data.user.username;
+        const meta = [data.user.department, data.user.jobTitle].filter(Boolean).join(' · ');
+        label.textContent = meta ? `${who}（${meta}）` : `${who}（${data.user.role}）`;
+        label.title = `${data.user.username} · ${data.user.role}`;
         label.hidden = false;
         document.getElementById('btn-logout').hidden = false;
         document.getElementById('btn-password').hidden = false;

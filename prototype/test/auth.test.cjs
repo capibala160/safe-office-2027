@@ -264,3 +264,38 @@ test('账号禁用/删除：登录拒绝、会话失效、最后一个管理员�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('用户资料：显示名/部门/岗位入库、返回且旧用户兼容', () => {
+  const { salt, hash } = hashPassword('password123');
+  const user = normalizeUser({
+    username: 'a', role: '管理员', displayName: ' 张伟 ', department: '市场部', jobTitle: '经理', salt, hash,
+  });
+  assert.equal(user.displayName, '张伟');
+  assert.equal(user.department, '市场部');
+  assert.equal(user.jobTitle, '经理');
+
+  const legacy = normalizeUser({ username: 'old', role: '员工', salt, hash });
+  assert.equal(legacy.displayName, '');
+  assert.equal(legacy.department, '');
+  assert.equal(legacy.jobTitle, '');
+
+  const auth = new AuthService({ users: [user, legacy] });
+  assert.equal(auth.userInfo('a').displayName, '张伟');
+  const login = auth.login('a', 'password123');
+  assert.equal(login.user.displayName, '张伟');
+  assert.equal(login.user.department, '市场部');
+  assert.equal(login.user.jobTitle, '经理');
+
+  auth.adminCreateUser('bob', '管理员', 'password123', {
+    displayName: '李娜', department: '财务部', jobTitle: '会计',
+  });
+  const b = auth.listUsers().find((u) => u.username === 'bob');
+  assert.equal(b.displayName, '李娜');
+  assert.equal(b.department, '财务部');
+  assert.equal(b.jobTitle, '会计');
+
+  assert.throws(
+    () => auth.adminCreateUser('carol', '管理员', 'password123', { displayName: 'x'.repeat(33) }),
+    /超过 32 字符/,
+  );
+});

@@ -64,6 +64,60 @@ test('UI 企业邮件：已读状态、来源任务与转交审批', { timeout: 
   assert.equal(started.service.mailer.calls.length, 0);
 });
 
+test('UI 企业邮件：串行模式按级别逐级批准', { timeout: 60000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const users = [['author', '员工'], ['reviewer', '管理员'], ['second', '管理员']];
+  const auth = new AuthService({ users: users.map(([username, role]) => ({ username, role, salt, hash })) });
+  const started = await startServer({
+    port: 0, auth, mailApprovers: ['reviewer', 'second'], mailApprovalMode: 'sequential', allowVirtualConfirm: false,
+  });
+  t.after(() => started.close());
+  const sample = started.service.getDemoSamples().find((entry) => entry.id === 'external-confirm');
+  const run = await started.service.runCommand({ ...sample, operator: 'author' });
+  const operationId = run.operations[0].operationId;
+
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  await page.goto(started.url);
+  await page.fill('#username', 'reviewer');
+  await page.fill('#password', 'password123');
+  await page.click('#submit');
+  await page.waitForSelector('#current-user:not([hidden])');
+  await page.goto(`${started.url}/#/approvals`);
+  await page.locator(`[data-op-action="detail"][data-id="${operationId}"]`).click();
+  await page.waitForSelector('#operation-detail');
+  const firstDetail = page.locator('#operation-detail');
+  assert.match(await firstDetail.innerText(), /串行审批/);
+  assert.match(await firstDetail.innerText(), /当前：reviewer/);
+  assert.match(await firstDetail.innerText(), /批准本级（0\/2）/);
+  await page.check('#mail-review-ack');
+  await page.click('#mail-review-submit');
+  await page.waitForFunction(() => document.querySelector('#operation-detail')?.innerText.includes('当前：second'));
+  let view = started.service.getOperation(operationId, { actor: 'reviewer', role: '管理员' }).operation;
+  assert.equal(view.mailApproval.status, 'partial');
+  assert.equal(view.mailApproval.currentApprover, 'second');
+  assert.equal(started.service.mailer.calls.length, 0, '第一级批准后不发送');
+
+  await page.click('#btn-logout');
+  await page.waitForURL(/\/login\.html/);
+  await page.fill('#username', 'second');
+  await page.fill('#password', 'password123');
+  await page.click('#submit');
+  await page.waitForSelector('#current-user:not([hidden])');
+  await page.goto(`${started.url}/#/approvals`);
+  await page.locator(`[data-op-action="detail"][data-id="${operationId}"]`).click();
+  await page.waitForSelector('#operation-detail');
+  const secondDetail = page.locator('#operation-detail');
+  assert.match(await secondDetail.innerText(), /当前：second/);
+  assert.match(await secondDetail.innerText(), /批准本级（1\/2）/);
+  await page.check('#mail-review-ack');
+  await page.click('#mail-review-submit');
+  await page.waitForFunction(() => document.querySelector('#operation-detail')?.innerText.includes('已发送'));
+  view = started.service.getOperation(operationId, { actor: 'second', role: '管理员' }).operation;
+  assert.equal(view.mailApproval.status, 'sent');
+  assert.equal(started.service.mailer.calls.length, 1);
+});
+
 test('UI：企业邮件停发、刷新与恢复', { timeout: 30000 }, async (t) => {
   const { salt, hash } = hashPassword('password123');
   const auth = new AuthService({ users: [{ username: 'reviewer', role: '管理员', salt, hash }] });

@@ -18,14 +18,15 @@
 2. **目标环境验收**：接企业测试账号、测试资料源和受控邮箱。分别用发起人、另一位员工、审批人和审计员操作，记录任务、审批人、附件版本、投递结果及审计位置；完成停发与恢复演练。
 3. **限量真实试用**：所有阻断项关闭后，再由企业负责人批准。出现越权、重复投递、无法解释的发送状态或审计缺失，立即暂停新增外发并保留证据。
 
-## 审批流（v0.61）
+## 审批流（v0.62）
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `SAFE_OFFICE_MAIL_APPROVERS` | 空（回退 `SAFE_OFFICE_MAIL_APPROVER`） | 逗号分隔的审批人，必须都是启用的管理员 |
-| `SAFE_OFFICE_MAIL_APPROVAL_MODE` | `any` | `any` 或签（任一批准即发送）；`all` 会签（全部批准后发送，至少两人） |
-| `SAFE_OFFICE_MAIL_ESCALATION_APPROVER` | 空 | 超过 SLA 后自动加入的审批人（必须是启用的管理员） |
+| `SAFE_OFFICE_MAIL_APPROVERS` | 空（回退 `SAFE_OFFICE_MAIL_APPROVER`） | 逗号分隔的审批人，必须都是启用的管理员；**串行模式下顺序即审批级别顺序** |
+| `SAFE_OFFICE_MAIL_APPROVAL_MODE` | `any` | `any` 或签（任一批准即发送）；`all` 会签（全部批准后发送，至少两人）；`sequential` 串行逐级（至少两人，只有当前级别可批准/转交） |
+| `SAFE_OFFICE_MAIL_ESCALATION_APPROVER` | 空 | 超过 SLA 的升级审批人（必须是启用的管理员）；串行模式下**原位替换当前级别**，或签/会签追加 |
 | `SAFE_OFFICE_MAIL_APPROVAL_SLA_MIN` | 30 | 审批 SLA（分钟）；过半催办、超时升级；后台每分钟检查 |
+| `SAFE_OFFICE_APPROVAL_POLICIES_FILE` | `data/approval-policies.json` | 审批策略文件；按部门/密级/动作/优先级解析审批链，无匹配回退环境变量链 |
 | `SAFE_OFFICE_OPERATION_TTL_MIN` | 企业模式 1440，其他 5 | 冻结操作有效期；企业模式保证长于 SLA |
 
 行为：
@@ -33,7 +34,9 @@
 - 审批人打开详情即记「已读」（写审计，重复打开不重复记）；
 - 审批卡展示等待时长、SLA、审批人状态与模式；详情包含来源任务、发起人、资料/附件数量和任务回放链接；
 - 会签未全部批准时不投递，只写「企业邮件会签批准」审计；
-- 待审批人可将本人那一票转交给其他启用管理员（不能转给发起人）；转交后原审批人失去批准权；
+- 有策略文件时，审批链按「部门 + 密级 + 动作 + 优先级」解析；冻结时把策略 ID 与链快照哈希写进 `operationHash`，之后改策略文件不影响已冻结记录；
+- 串行模式按 `SAFE_OFFICE_MAIL_APPROVERS` 顺序逐级流转：只有当前级别可批准/转交，跳级返回 409；每级批准后写「企业邮件串行审批」，最后一级批准后发送；
+- 待审批人可将本人那一票转交给其他启用管理员（不能转给发起人）；转交后原审批人失去批准权；串行模式下只有当前级别可转交；
 - 待审批账号被停用（离职/撤权）时，后台检查会把这一票自动转给升级审批人并写审计；未配置升级审批人时只记「审批阻塞」，不会投递；
 - 停发与升级互不影响：停发期间仍可审批，但不会产生投递。
 
@@ -56,14 +59,19 @@
 | 地址 | `https://101.132.160.81.nip.io/`（与主站同一张证书，nginx 单独 server 块） |
 | 容器 | `safe-office-enterprise`（`127.0.0.1:7813`）+ `safe-office-smtp-sink`（本地收件端） |
 | 数据 | `./prototype/data-enterprise`（独立用户表/审计/操作库，不碰主站数据） |
-| 审批 | `approver1` + `approver2` 会签；`approver3` 为超时升级与转交目标；`demo` 为发起人 |
+| 组织 | 虚构公司「星海科技」：`zhangwei`（张伟，市场部专员/发起人）、`liuyang`（刘洋，市场部经理/第 1 级）、`zhaomin`（赵敏，法务合规/第 2 级）、`wangzong`（王总，总经理/升级）、`admin`（系统管理员）、`auditor`（审计员） |
+| 审批 | `liuyang` → `zhaomin` **串行逐级**；`wangzong` 为超时升级与转交目标；`zhangwei` 为发起人；策略 `POL-MKT-EXT` 命中市场部内部级外发 |
 | 邮件 | 只投递到 `smtp-sink:2525`，落盘 `./smtp-sink/mail/*.eml`，**不转发外网** |
 | 配置 | `docker-compose.enterprise.yml` + 同目录 `enterprise.env`（SMTP 账号，600 权限，不入库） |
 | 操作 | `docker compose -f docker-compose.enterprise.yml up -d --build` / `down`；日志 `docker logs safe-office-enterprise`、`safe-office-smtp-sink` |
 
-演示路径：`demo` 登录 → 命令台跑「外发待确认」样例 → 冻结 → `approver1` 打开详情（记已读）→ 批准会签 1/2 → `approver2` 批准 → 发送成功；可在 `approver1` 详情里「转交审批」给 `approver3`，或等待 SLA 触发升级。收件结果在 `smtp-sink/mail` 下查看 `.eml`。账号密码通过安全渠道交付，不写入仓库。
+演示路径：`zhangwei` 登录 → 用真实纪要 `IMP-79f26825` 发起外发 → 冻结 → `liuyang` 打开详情（记已读）→ 批准第 1 级 → `zhaomin` 批准第 2 级 → 发送成功；超时可升级给 `wangzong`，当前级别也可转交给其他启用管理员。收件结果在 `smtp-sink/mail` 下查看 `.eml`。账号密码通过安全渠道交付，不写入仓库。
 
 **2026-12-02 公网复验与演示态重置**：会签、转交、SLA 超时升级三条路径均通过，邮件落盘 4 封且未外发，主站未受影响；复验后已重置为干净演示态（保留 4 个账号）并接入 DeepSeek 真实模型。重置后又跑一条会签冒烟并再次清空，确认审批/投递链路不变；随后导入真实会议纪要 `IMP-79f26825` 并用它完成一次会签发送，实例不再只依赖内置样例；会签记录与邮件已归档清空，实例只保留该资料。详见 [企业隔离实例公网复验](../docs/107-企业隔离实例公网复验-2026-12-02.md)。
+
+**2026-12-02 v0.62.0**：原 `demo`/`approver1-3` 演示账号已由上述公司化组织替代，审批模式改为 `sequential`（`liuyang` → `zhaomin`）。原 11/28 复验记录保留在 [docs/107](../docs/107-企业隔离实例公网复验-2026-12-02.md)；串行审批设计与边界见 [docs/108](../docs/108-串行多级审批与公司化组织-2026-12-02.md)。
+
+**2026-12-02 v0.63.0**：账号补齐姓名/部门/岗位；审批链改由 `data-enterprise/approval-policies.json` 解析（`POL-MKT-EXT` 市场部内部级外发 + `POL-DEFAULT-EXT` 通配），策略 ID 与链快照哈希进入 `operationHash`；命令支持案卷 `caseId/caseTitle`，审批页可按案卷筛选。详见 [组织化三项](../docs/110-组织化三项-用户资料-审批策略-案卷-2026-12-02.md)。策略文件修改后需重启容器，不提供在线改链。
 
 ## 本地回归基线
 
@@ -79,4 +87,4 @@
 node --test test/auth.test.cjs test/server.test.cjs test/share.test.cjs test/delegation-narrowing.test.cjs test/smtp-mailer.test.cjs test/smtp-loopback.test.cjs test/persistence.test.cjs test/backup.test.cjs test/task-replay.test.cjs test/supersede-receipt.test.cjs test/enterprise-approval.test.cjs
 ```
 
-本轮 110 项通过，0 失败或跳过。结果不等同于企业身份、真实邮箱投递或生产恢复验收。
+本轮 113 项通过，0 失败或跳过。结果不等同于企业身份、真实邮箱投递或生产恢复验收。

@@ -1,5 +1,5 @@
 'use strict';
-// 企业邮件审批（v0.61）：已读回执 / 会签与或签 / 转交 / 超时升级。
+// 企业邮件审批（v0.61+）：已读回执 / 或签与会签 / 串行多级 / 转交 / 超时升级。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ConsoleService } = require('../src/console-service.cjs');
@@ -182,6 +182,101 @@ test('企业邮件：超过 SLA 催办并升级给备用审批人', async (t) =>
 
   const hash = service.store.getOperation(op.operationId).operationHash;
   const sent = await service.approveEnterpriseMail(op.operationId, { actor: 'backup', role: '管理员', operationHash: hash });
+  assert.equal(sent.send.state, 'sent');
+  assert.equal(service.mailer.calls.length, 1);
+});
+
+test('企业邮件：串行模式必须按顺序批准，跳级被拒绝', async (t) => {
+  const { service } = setup(t, { mailApprovers: ['reviewer', 'second'], mailApprovalMode: 'sequential' });
+  const op = await draft(service);
+  const hash = service.store.getOperation(op.operationId).operationHash;
+
+  await assert.rejects(
+    service.approveEnterpriseMail(op.operationId, { actor: 'second', role: '管理员', operationHash: hash }),
+    /尚未轮到/,
+    '第二级不能越过第一级',
+  );
+  assert.equal(service.mailer.calls.length, 0);
+
+  const first = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'reviewer', role: '管理员', operationHash: hash,
+  });
+  assert.equal(first.pending, true);
+  assert.equal(first.operation.state, 'frozen');
+  assert.equal(first.operation.mailApproval.status, 'partial');
+  assert.equal(first.operation.mailApproval.currentApprover, 'second');
+  assert.equal(first.operation.mailApproval.currentLevel, 2);
+  assert.deepEqual(first.operation.mailApproval.approvedBy, ['reviewer']);
+  assert.equal(service.mailer.calls.length, 0, '串行未走完不发送');
+
+  const second = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'second', role: '管理员', operationHash: hash,
+  });
+  assert.equal(second.send.state, 'sent');
+  assert.deepEqual(second.operation.mailApproval.approvedBy, ['reviewer', 'second']);
+  assert.equal(service.mailer.calls.length, 1);
+});
+
+test('企业邮件：串行模式只有当前级别可转交', async (t) => {
+  const { service } = setup(t, { mailApprovers: ['reviewer', 'second'], mailApprovalMode: 'sequential' });
+  const op = await draft(service);
+  const hash = service.store.getOperation(op.operationId).operationHash;
+
+  assert.throws(() => service.transferEnterpriseMail(op.operationId, {
+    actor: 'second', role: '管理员', to: 'backup', operationHash: hash,
+  }), /尚未轮到/, '第二级不能提前转交');
+
+  const transferred = service.transferEnterpriseMail(op.operationId, {
+    actor: 'reviewer', role: '管理员', to: 'backup', operationHash: hash,
+  });
+  assert.deepEqual(transferred.operation.mailApproval.required, ['backup', 'second']);
+  assert.deepEqual(transferred.operation.mailApproval.pendingBy, ['backup', 'second']);
+  assert.equal(transferred.operation.mailApproval.currentApprover, 'backup');
+
+  const first = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'backup', role: '管理员', operationHash: hash,
+  });
+  assert.equal(first.pending, true);
+  assert.equal(first.operation.mailApproval.currentApprover, 'second');
+  const sent = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'second', role: '管理员', operationHash: hash,
+  });
+  assert.equal(sent.send.state, 'sent');
+  assert.equal(service.mailer.calls.length, 1);
+});
+
+test('企业邮件：串行模式超时把当前级别升级给备用审批人', async (t) => {
+  const { service, advance } = setup(t, {
+    mailApprovers: ['reviewer', 'second'],
+    mailApprovalMode: 'sequential',
+    mailApprovalSlaMs: 10 * 60 * 1000,
+    mailEscalationApprover: 'backup',
+  });
+  const op = await draft(service);
+  advance(11 * 60 * 1000);
+  service.sweepEnterpriseMailApprovals();
+
+  const view = service.getOperation(op.operationId, { actor: 'backup', role: '管理员' }).operation;
+  assert.deepEqual(view.mailApproval.required, ['backup', 'second'], '当前级别应被升级审批人替换');
+  assert.equal(view.mailApproval.currentApprover, 'backup');
+  assert.ok(view.mailApproval.escalatedAt);
+  assert.ok(service.audit.entries.some(
+    (entry) => entry.kind === '企业邮件审批超时升级' && entry.detail.replaced === 'reviewer',
+  ));
+
+  const hash = service.store.getOperation(op.operationId).operationHash;
+  await assert.rejects(
+    service.approveEnterpriseMail(op.operationId, { actor: 'reviewer', role: '管理员', operationHash: hash }),
+    /指定审批人/,
+    '被替换的审批人不能再批',
+  );
+  const first = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'backup', role: '管理员', operationHash: hash,
+  });
+  assert.equal(first.pending, true);
+  const sent = await service.approveEnterpriseMail(op.operationId, {
+    actor: 'second', role: '管理员', operationHash: hash,
+  });
   assert.equal(sent.send.state, 'sent');
   assert.equal(service.mailer.calls.length, 1);
 });

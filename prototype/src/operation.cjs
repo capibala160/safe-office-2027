@@ -33,6 +33,8 @@ const crypto = require('node:crypto');
  * @property {string} modelId
  * @property {string} planHash
  * @property {string} [createdBy]
+ * @property {string} [policyId]
+ * @property {string} [policyHash]
  * @property {string} [operationHash]
  * @property {string} state
  * @property {string} [updatedAt]
@@ -58,6 +60,8 @@ const crypto = require('node:crypto');
  * @property {string} [modelId]
  * @property {string} [planHash]
  * @property {string} [createdBy]
+ * @property {string} [policyId]
+ * @property {string} [policyHash]
  */
 
 /** @type {Record<number, string>} */
@@ -149,6 +153,9 @@ function canonicalRecord(record) {
   if (record.mailAccount) canonical.mailAccount = record.mailAccount;
   // v0.45：发件别名（地址）同样绑进哈希；空值不写入，兼容旧记录。
   if (record.mailAlias) canonical.mailAlias = record.mailAlias;
+  // v0.63：审批策略快照（ID + 链/模式哈希）绑进操作哈希；空值不写入，兼容旧记录。
+  if (record.policyId) canonical.policyId = record.policyId;
+  if (record.policyHash) canonical.policyHash = record.policyHash;
   return JSON.stringify(canonical);
 }
 
@@ -198,8 +205,13 @@ function sealOperation(input = {}) {
     modelId: input.modelId || '',
     planHash: input.planHash || '',
     createdBy: input.createdBy ? String(input.createdBy).slice(0, 64) : '',
+    policyId: input.policyId ? String(input.policyId).slice(0, 64) : '',
+    policyHash: input.policyHash ? String(input.policyHash).toLowerCase() : '',
     state: 'frozen',
   };
+  if (base.policyHash && !/^[0-9a-f]{64}$/.test(base.policyHash)) {
+    throw new TypeError('policyHash 必须是 64 位十六进制');
+  }
   base.operationHash = computeOperationHash(base);
   return deepFreeze(base);
 }

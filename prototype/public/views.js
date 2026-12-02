@@ -337,21 +337,25 @@
     const approval = op.mailApproval;
     if (!approval) return '';
     const labels = {
-      pending: '待审批', read: '已读待批', partial: '会签中', overdue: '超时未处理',
+      pending: '待审批', read: '已读待批',
+      partial: approval.mode === 'sequential' ? '串行审批中' : '会签中',
+      overdue: '超时未处理',
       sent: '已发送', unknown: '结果未知', failed: '发送失败', rejected: '已拒绝',
       expired: '已过期', sending: '发送中',
     };
     const tone = ['sent'].includes(approval.status) ? 'pass'
       : ['failed', 'overdue', 'rejected', 'expired'].includes(approval.status) ? 'block'
         : ['partial', 'read'].includes(approval.status) ? 'warn' : 'info';
-    const progress = approval.mode === 'all' ? ` ${approval.approvedBy.length}/${approval.required.length}` : '';
+    const progress = (approval.mode === 'all' || approval.mode === 'sequential')
+      ? ` ${approval.approvedBy.length}/${approval.required.length}` : '';
     return `<span class="badge ${tone}">${esc(labels[approval.status] || approval.status)}${progress}</span>`;
   }
 
   function confirmationLabel(op) {
     if (op.mailApprover) {
       const approval = op.mailApproval || {};
-      const mode = approval.mode === 'all' ? '会签' : '独立审批';
+      const mode = approval.mode === 'all' ? '会签'
+        : (approval.mode === 'sequential' ? '串行审批' : '独立审批');
       const waiting = Number.isFinite(approval.waitingMinutes) ? ` · 已等待 ${approval.waitingMinutes} 分钟` : '';
       return `企业${mode} ${mailApprovalBadge(op)}${waiting}`;
     }
@@ -381,7 +385,7 @@
   function operationCard(op) {
     return `<article class="op-card" data-op-card="${esc(op.operationId)}">
       <div class="op-head"><span class="tag">${esc(op.protocolLabel)}</span><strong>${esc(op.subject)}</strong>${badge(op.state)}${op.expired ? '<span class="badge block">已过期</span>' : ''}</div>
-      <div class="op-meta">目标：${esc(op.recipient)} · 密级：${esc(op.level)} · ${confirmationLabel(op)}${op.mailAccount ? ` · 发件账号：${esc(op.mailAccount)}` : ''}${op.mailAlias ? ` · 别名：${esc(op.mailAlias)}` : ''}${op.createdBy ? ` · 发起人：${esc(op.createdBy)}` : ''}</div>
+      <div class="op-meta">目标：${esc(op.recipient)} · 密级：${esc(op.level)} · ${confirmationLabel(op)}${op.caseTitle || op.caseId ? ` · 案卷：${esc(op.caseTitle || op.caseId)}${op.caseId ? `（${esc(op.caseId)}）` : ''}` : ''}${op.mailAccount ? ` · 发件账号：${esc(op.mailAccount)}` : ''}${op.mailAlias ? ` · 别名：${esc(op.mailAlias)}` : ''}${op.createdBy ? ` · 发起人：${esc(op.createdBy)}` : ''}</div>
       <div class="op-hash">operationHash ${esc(short(op.operationHash, 28))} · ${op.outbox ? `outbox ${esc(statusText[op.outbox.state] || op.outbox.state)}` : '暂无 outbox'}</div>
       ${op.attachments && op.attachments.length ? `<div class="op-meta">附件（${op.attachments.length}）：${op.attachments.map((a) => (EXPORTABLE.has(op.state)
         ? `<a href="/api/operations/${encodeURIComponent(op.operationId)}/attachments/${esc(a.sha256)}" download="${esc(a.name)}">${esc(a.name)}</a>`
@@ -477,8 +481,12 @@
 
   function eventItem(e) {
     const cls = kindClass(e.kind, e.detail);
+    const p = e.actorProfile;
+    const actor = p && p.displayName
+      ? `${p.displayName}${[p.department, p.jobTitle].filter(Boolean).length ? `（${[p.department, p.jobTitle].filter(Boolean).join(' · ')}）` : ''}`
+      : (e.actor || '');
     return `<div class="event ${cls}">
-      <div><div class="kind">${esc(e.kind)}</div><div class="detail">${esc(summarize(e.detail))}</div></div>
+      <div><div class="kind">${esc(e.kind)}${actor ? ` <span class="sub">· ${esc(actor)}</span>` : ''}</div><div class="detail">${esc(summarize(e.detail))}</div></div>
       <div class="seq">#${esc(e.seq || '')}<br>${esc(time(e.ts || e.createdAt))}</div>
     </div>`;
   }
@@ -978,6 +986,8 @@
             <div class="full"><label class="label">本次可用工具</label><div class="checks" id="cmd-tools">${b.tools.map((t) => `<label class="check"><input type="checkbox" value="${esc(t.name)}" ${tools.includes(t.name) ? 'checked' : ''}> ${esc(toolLabel(t.name))} <span class="muted">${esc(t.level)}</span></label>`).join('')}</div></div>
             <div><label class="label">允许外发域名（逗号分隔）</label><input class="input" id="cmd-domains" value="${esc(domains)}" placeholder="partner-example.com"></div>
             <div><label class="label">最多调用次数（空=不限）</label><input class="input" id="cmd-max" type="number" min="1" value="${esc(maxCalls)}"></div>
+            <div><label class="label">案卷编号（可选）</label><input class="input" id="cmd-case-id" maxlength="64" placeholder="如 CASE-2026-001"></div>
+            <div><label class="label">案卷名称（可选）</label><input class="input" id="cmd-case-title" maxlength="120" placeholder="如 华西项目周例会"></div>
             <div class="full"><label class="label">执行范围</label><select class="select" id="cmd-sandbox"><option value="default" ${sandbox === 'default' ? 'selected' : ''}>默认（物理通道关闭）</option><option value="physical" ${sandbox === 'physical' ? 'selected' : ''}>开放物理通道</option></select></div>
           </div>
           <div class="sub-text mt8">外发、删除、打印和设备动作会转交确认；内网邮件按策略自动确认。这里的勾选只是本次授权，服务端策略始终优先。</div>
@@ -1013,6 +1023,8 @@
       documentIds: [...root.querySelectorAll('#cmd-docs input:checked')].map((x) => x.value),
       domains: root.querySelector('#cmd-domains').value.split(',').map((x) => x.trim()).filter(Boolean),
       maxCalls: root.querySelector('#cmd-max').value ? Number(root.querySelector('#cmd-max').value) : undefined,
+      caseId: root.querySelector('#cmd-case-id')?.value.trim() || undefined,
+      caseTitle: root.querySelector('#cmd-case-title')?.value.trim() || undefined,
       modelLocation: c.store.modelLocation,
       nearfieldOnline: c.store.nearfieldOnline,
       sandboxPreset: root.querySelector('#cmd-sandbox').value,
@@ -1652,8 +1664,15 @@
   function renderOperationDetail(detail, revisions = null, canEdit = false, username = null) {
     const op = detail.operation;
     const mail = op.mailApproval || null;
+    const approverProfiles = (mail && mail.approverProfiles) || [];
+    const approverProfile = (name) => approverProfiles.find((p) => p.username === name) || null;
+    const approverLabel = (name) => {
+      const p = approverProfile(name);
+      return p && p.displayName ? `${p.displayName}（${name}）` : name;
+    };
     const canApprove = Boolean(op.mailApprover && mail && username
       && (mail.pendingBy || []).includes(username)
+      && (mail.mode !== 'sequential' || mail.currentApprover === username)
       && username !== op.createdBy && op.state === 'frozen' && !op.expired);
     const versionBlock = revisions && revisions.revisions && revisions.revisions.length
       ? `<div class="mt12"><div class="sub-text">版本历史（当前 v${esc(revisions.current.revision)}）</div>
@@ -1675,6 +1694,7 @@
           <div class="sub-text">目标：${esc(op.recipient)}</div>
           <div class="sub-text">密级：${esc(op.level)}</div>
           <div class="sub-text">发起人：${esc(op.createdBy || '—')}</div>
+          ${op.caseTitle || op.caseId ? `<div class="sub-text">案卷：${esc(op.caseTitle || op.caseId)}${op.caseId ? `（${esc(op.caseId)}）` : ''}</div>` : ''}
           <div class="sub-text">状态：${badge(op.state)}</div>
           <div class="sub-text">确认：${confirmationLabel(op)}</div>
         </div>
@@ -1692,15 +1712,29 @@
           <div>${esc(op.command || '（无命令记录）')}</div>
           <div class="sub-text mt8">发起人 ${esc(op.createdBy || '—')} · ${esc(dateTime(op.createdAt))} · 资料 ${(op.sourceDocIds || []).length} 份 · 附件 ${(op.attachments || []).length} 个${op.runId ? ` · <a href="${replayHref(op.runId)}">任务回放</a>` : ''}</div>
         </div>
-        <div class="sub-text mt12">审批模式：${(op.mailApproval?.mode === 'all') ? '会签（全部批准后发送）' : '或签（任一审批人批准即发送）'} · SLA ${esc(op.mailApproval?.slaMinutes ?? 0)} 分钟 · 已等待 ${esc(op.mailApproval?.waitingMinutes ?? 0)} 分钟${op.mailApproval?.escalatedAt ? ` · 已升级给 ${esc(op.mailApproval.escalationApprover || '')}` : ''}</div>
-        <ul class="mail-approvers">${(op.mailApproval?.required || [op.mailApprover]).map((name) => {
+        <div class="sub-text mt12">审批模式：${op.mailApproval?.mode === 'all'
+          ? '会签（全部批准后发送）'
+          : op.mailApproval?.mode === 'sequential'
+            ? `串行审批（第 ${esc(op.mailApproval?.currentLevel ?? 0)}/${esc(op.mailApproval?.total ?? 0)} 级，当前：${esc(approverLabel(op.mailApproval?.currentApprover || '—'))}）`
+            : '或签（任一审批人批准即发送）'} · 策略：${esc(op.mailApproval?.policyName || '默认审批链')}（${esc(op.mailApproval?.policyId || 'env-default')}） · SLA ${esc(op.mailApproval?.slaMinutes ?? 0)} 分钟 · 已等待 ${esc(op.mailApproval?.waitingMinutes ?? 0)} 分钟${op.mailApproval?.escalatedAt ? ` · 已升级给 ${esc(approverLabel(op.mailApproval.escalationApprover || ''))}` : ''}</div>
+        ${op.mailApproval?.policyHash ? `<div class="sub-text mt8">策略快照 <span class="mono">${esc(op.mailApproval.policyHash.slice(0, 16))}…</span>（已绑定 operationHash）</div>` : ''}
+        <ul class="mail-approvers">${(op.mailApproval?.required || [op.mailApprover]).map((name, index) => {
           const approved = (op.mailApproval?.approvedBy || []).includes(name);
           const readAt = op.mailApproval?.readBy?.[name];
-          return `<li><span class="mono">${esc(name)}</span> ${approved ? '<span class="badge pass">已批准</span>' : readAt ? '<span class="badge info">已读待批</span>' : '<span class="badge warn">待批</span>'}</li>`;
+          const current = op.mailApproval?.mode === 'sequential' && op.mailApproval?.currentApprover === name;
+          const prefix = op.mailApproval?.mode === 'sequential' ? `${index + 1}. ` : '';
+          const p = approverProfile(name);
+          const profileText = p && (p.department || p.jobTitle)
+            ? `<span class="sub">${esc([p.department, p.jobTitle].filter(Boolean).join(' · '))}</span> ` : '';
+          return `<li><span class="mono">${prefix}${esc(name)}</span> ${profileText}${approved ? '<span class="badge pass">已批准</span>' : current ? '<span class="badge warn">当前待批</span>' : readAt ? '<span class="badge info">已读待批</span>' : '<span class="badge warn">待批</span>'}</li>`;
         }).join('')}</ul>
         ${renderApprovalFields(op)}
         ${canApprove ? `<label><input type="checkbox" id="mail-review-ack"> 我已核对收件人、正文及附件版本</label>
-        <div class="btn-row"><button type="button" class="btn" id="mail-review-submit" disabled>${op.mailApproval?.mode === 'all' ? `批准会签（${op.mailApproval.approvedBy.length}/${op.mailApproval.required.length}）` : '批准并发送'}</button><button type="button" class="btn ghost" id="mail-transfer">转交审批</button></div>` : ''}
+        <div class="btn-row"><button type="button" class="btn" id="mail-review-submit" disabled>${op.mailApproval?.mode === 'all'
+          ? `批准会签（${op.mailApproval.approvedBy.length}/${op.mailApproval.required.length}）`
+          : op.mailApproval?.mode === 'sequential'
+            ? `批准本级（${op.mailApproval.approvedBy.length}/${op.mailApproval.required.length}）`
+            : '批准并发送'}</button><button type="button" class="btn ghost" id="mail-transfer">转交审批</button></div>` : ''}
         ${op.mailApprover && username && (op.mailApproval?.approvedBy || []).includes(username) && op.state === 'frozen' ? '<div class="sub-text mt8">你已批准该邮件，等待其他审批人。</div>' : ''}
       </section>` : ''}
       ${canEdit && ['frozen', 'executed'].includes(op.state) && op.action === 'sendExternalEmail' ? `<details class="advanced mt12"><summary>${op.state === 'frozen' ? '修改收件人与附件' : '以此为参考新建外发任务'}</summary>
@@ -1718,7 +1752,11 @@
 
   async function approvals(root, c) {
     const filter = c.store.opFilter || '';
-    const ops = await API.get('/api/operations' + (filter ? `?state=${encodeURIComponent(filter)}` : ''));
+    const caseFilter = c.store.caseFilter || '';
+    const params = new URLSearchParams();
+    if (filter) params.set('state', filter);
+    if (caseFilter) params.set('caseId', caseFilter);
+    const ops = await API.get('/api/operations' + (params.toString() ? `?${params.toString()}` : ''));
     const counts = ops.counts || {};
     let detailHtml = '';
     let selectedOperation = null;
@@ -1748,7 +1786,12 @@
           <div class="tabs">${['', 'frozen', 'confirmed', 'executing', 'executed', 'rejected', 'failed'].map((s) => `<button class="tab ${filter === s ? 'active' : ''}" data-op-filter="${esc(s)}">${s ? esc(statusText[s] || s) : '全部'}${counts[s] ? ` (${counts[s]})` : ''}</button>`).join('')}</div>
           <span class="sub">${ops.items.length} 条</span>
         </div>
-        <div class="stack mt12">${ops.items.length ? ops.items.map(operationCard).join('') : `<div class="empty">${filter ? '当前筛选下没有操作，可以切换到全部。' : '暂无审批记录。任务中的待确认动作会列在这里。'}</div>`}</div>
+        <div class="btn-row mt12">
+          <input class="input" id="case-filter" maxlength="64" placeholder="按案卷编号筛选，如 CASE-2026-001" value="${esc(caseFilter)}" style="max-width:280px">
+          <button class="btn ghost small" id="case-filter-apply">按案卷筛选</button>
+          ${caseFilter ? '<button class="btn ghost small" id="case-filter-clear">清除案卷筛选</button>' : ''}
+        </div>
+        <div class="stack mt12">${ops.items.length ? ops.items.map(operationCard).join('') : `<div class="empty">${filter || caseFilter ? '当前筛选下没有操作，可以切换到全部或清除案卷。' : '暂无审批记录。任务中的待确认动作会列在这里。'}</div>`}</div>
       </section>
       ${detailHtml}
       <div id="approvals-result"></div>`;
@@ -1766,7 +1809,8 @@
         });
         if (res.pending) {
           const approval = res.operation?.mailApproval;
-          toast(`会签已记录（${approval ? `${approval.approvedBy.length}/${approval.required.length}` : ''}），等待其他审批人`, 'info');
+          const label = approval?.mode === 'sequential' ? '串行审批已记录' : '会签已记录';
+          toast(`${label}（${approval ? `${approval.approvedBy.length}/${approval.required.length}` : ''}），等待其他审批人`, 'info');
         } else {
           toast(`发送状态：${statusText[res.send.state] || res.send.state}`, res.send.state === 'sent' ? 'ok' : 'info');
         }
@@ -1846,6 +1890,14 @@
     }
     root.querySelectorAll('[data-op-filter]').forEach((btn) => {
       btn.addEventListener('click', () => { c.store.opFilter = btn.dataset.opFilter; c.rerender(); });
+    });
+    root.querySelector('#case-filter-apply')?.addEventListener('click', () => {
+      c.store.caseFilter = String(root.querySelector('#case-filter')?.value || '').trim();
+      c.rerender();
+    });
+    root.querySelector('#case-filter-clear')?.addEventListener('click', () => {
+      c.store.caseFilter = '';
+      c.rerender();
     });
   }
 
@@ -2083,6 +2135,7 @@
     const canReport = !authUser || ['管理员', '审计员'].includes(roleName);
     const audit = canReport ? await API.get('/api/audit?limit=50').catch(() => null) : null;
     const users = canAdmin ? await API.get('/api/users').catch(() => null) : null;
+    const policies = canAdmin ? await API.get('/api/governance/approval-policies').catch(() => null) : null;
     const mailPause = roleName === '管理员' ? await API.get('/api/governance/mail-pause').catch(() => null) : null;
     const mailPaused = mailPause?.status?.paused === true;
     const risk = gov.risk;
@@ -2125,12 +2178,22 @@
           <div><label class="label">用户名</label><input class="input" id="new-user-name" placeholder="2–32 位字母/数字/_.@-" autocomplete="off"></div>
           <div><label class="label">角色</label><select class="select" id="new-user-role">${roles.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}</select></div>
           <div><label class="label">初始密码（至少 8 位）</label><input class="input" id="new-user-pass" type="password" autocomplete="new-password"></div>
+          <div><label class="label">显示名（可选）</label><input class="input" id="new-user-display" placeholder="如：张伟" maxlength="32"></div>
+          <div><label class="label">部门（可选）</label><input class="input" id="new-user-department" placeholder="如：市场部" maxlength="32"></div>
+          <div><label class="label">岗位（可选）</label><input class="input" id="new-user-job" placeholder="如：市场专员" maxlength="32"></div>
         </div>
         <div class="btn-row mt12"><button class="btn small" id="gov-create-user">新增用户</button><span class="sub">仅管理员；账号即建即用，请让本人首次登录后改密</span></div>
         <div id="gov-create-user-result" class="mt12"></div>
-        <div class="table-wrap"><table class="table"><thead><tr><th>用户</th><th>角色</th><th>状态</th><th>两步验证</th><th>操作</th></tr></thead><tbody>
-          ${users.items.map((u) => `<tr><td class="mono">${esc(u.username)}</td><td>${esc(u.role)}</td><td>${u.disabled ? '已禁用' : '正常'}</td><td>${u.totpEnabled ? '已启用' : '未启用'}</td><td class="row-actions"><button class="btn ghost small" data-reset-user="${esc(u.username)}">重置密码</button><button class="btn ghost small" data-toggle-user="${esc(u.username)}" data-disabled="${u.disabled ? 'true' : 'false'}">${u.disabled ? '启用' : '禁用'}</button><button class="btn danger small" data-delete-user="${esc(u.username)}">删除</button></td></tr>`).join('')}
+        <div class="table-wrap"><table class="table"><thead><tr><th>用户</th><th>姓名 / 部门 / 岗位</th><th>角色</th><th>状态</th><th>两步验证</th><th>操作</th></tr></thead><tbody>
+          ${users.items.map((u) => `<tr><td class="mono">${esc(u.username)}</td><td>${esc([u.displayName, u.department, u.jobTitle].filter(Boolean).join(' / ') || '—')}</td><td>${esc(u.role)}</td><td>${u.disabled ? '已禁用' : '正常'}</td><td>${u.totpEnabled ? '已启用' : '未启用'}</td><td class="row-actions"><button class="btn ghost small" data-reset-user="${esc(u.username)}">重置密码</button><button class="btn ghost small" data-toggle-user="${esc(u.username)}" data-disabled="${u.disabled ? 'true' : 'false'}">${u.disabled ? '启用' : '禁用'}</button><button class="btn danger small" data-delete-user="${esc(u.username)}">删除</button></td></tr>`).join('')}
         </tbody></table></div>
+      </section>` : ''}
+      ${policies ? `<section class="card"><div class="card-head"><h2>审批策略</h2><span class="sub">${policies.items.length} 条 · ${esc(policies.source)}</span></div>
+        <div class="sub-text">按部门 / 密级 / 动作解析审批链；策略 ID 与链快照在冻结时进入操作哈希，后续改策略不影响已冻结记录。</div>
+        <div class="table-wrap mt12"><table class="table"><thead><tr><th>ID</th><th>名称</th><th>部门</th><th>密级</th><th>模式</th><th>审批链</th><th>SLA</th><th>启用</th></tr></thead><tbody>
+          ${policies.items.map((p) => `<tr><td class="mono">${esc(p.id)}</td><td>${esc(p.name)}</td><td>${esc(p.department)}</td><td>${esc((p.levels || []).join('、'))}</td><td>${esc(p.mode)}</td><td>${esc((p.approvers || []).join(' → '))}${p.escalationApprover ? `（升级 ${esc(p.escalationApprover)}）` : ''}</td><td>${p.slaMinutes ? `${esc(p.slaMinutes)} 分钟` : '—'}</td><td>${p.enabled ? '是' : '否'}</td></tr>`).join('')}
+        </tbody></table></div>
+        <div class="sub-text mt8">修改策略：编辑服务器 data/approval-policies.json 后重启容器；不提供在线改链，避免绕过审计。</div>
       </section>` : ''}
       ${canReview ? `<section class="card"><div class="card-head"><h2>退信处理</h2><span class="sub">粘贴 .eml 原文，按 Message-ID 回填；不自动重发</span></div>
         <div class="form-grid"><div class="full"><label class="label">退信原文（DSN）</label><textarea class="textarea" id="bounce-eml" rows="6" placeholder="粘贴原始退信邮件（含 message/delivery-status 段）"></textarea></div></div>
@@ -2212,11 +2275,14 @@
       const username = String(root.querySelector('#new-user-name')?.value || '').trim();
       const role = String(root.querySelector('#new-user-role')?.value || '');
       const password = String(root.querySelector('#new-user-pass')?.value || '');
+      const displayName = String(root.querySelector('#new-user-display')?.value || '').trim();
+      const department = String(root.querySelector('#new-user-department')?.value || '').trim();
+      const jobTitle = String(root.querySelector('#new-user-job')?.value || '').trim();
       if (!username || !role || !password) { toast('用户名 / 角色 / 初始密码都要填', 'error'); return; }
       const btn = root.querySelector('#gov-create-user');
       btn.disabled = true;
       try {
-        const res = await API.post('/api/users', { username, role, password });
+        const res = await API.post('/api/users', { username, role, password, displayName, department, jobTitle });
         toast(`已新增「${res.username}」（${res.role}）`, 'ok');
         await c.refreshState();
         c.rerender();

@@ -66,6 +66,8 @@ class OperationStore {
         model_id TEXT NOT NULL DEFAULT '',
         plan_hash TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
+        policy_id TEXT NOT NULL DEFAULT '',
+        policy_hash TEXT NOT NULL DEFAULT '',
         operation_hash TEXT NOT NULL UNIQUE,
         state TEXT NOT NULL,
         confirmation_id TEXT,
@@ -138,6 +140,13 @@ class OperationStore {
     if (!columns.includes('mail_alias')) {
       this.db.exec("ALTER TABLE operations ADD COLUMN mail_alias TEXT NOT NULL DEFAULT ''");
     }
+    // v0.63：审批策略快照（旧库补列；旧记录为空，仍能通过校验）
+    if (!columns.includes('policy_id')) {
+      this.db.exec("ALTER TABLE operations ADD COLUMN policy_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!columns.includes('policy_hash')) {
+      this.db.exec("ALTER TABLE operations ADD COLUMN policy_hash TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   /** @param {() => any} fn @returns {any} */
@@ -170,9 +179,9 @@ class OperationStore {
         INSERT INTO operations (
           operation_id, task_id, action, protocol_action, tool, recipient, subject, mail_account,
           mail_alias, body, body_hash, attachments, source_doc_ids, level, created_at, expires_at,
-          model_id, plan_hash, created_by, operation_hash, state, confirmation_id, device_id,
-          updated_at, result
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          model_id, plan_hash, created_by, policy_id, policy_hash, operation_hash, state,
+          confirmation_id, device_id, updated_at, result
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
         operation.operationId, operation.taskId, operation.action, operation.protocolAction,
         operation.tool, operation.recipient, operation.subject, operation.mailAccount || '',
@@ -180,6 +189,7 @@ class OperationStore {
         operation.bodyHash, JSON.stringify(operation.attachments),
         JSON.stringify(operation.sourceDocIds), operation.level, operation.createdAt,
         operation.expiresAt, operation.modelId, operation.planHash, operation.createdBy || '',
+        operation.policyId || '', operation.policyHash || '',
         operation.operationHash, operation.state, null, null, this.now(), null,
       );
       this.appendEvent('操作冻结', {
@@ -216,6 +226,8 @@ class OperationStore {
       modelId: row.model_id,
       planHash: row.plan_hash,
       createdBy: row.created_by || '',
+      policyId: row.policy_id || '',
+      policyHash: row.policy_hash || '',
       operationHash: row.operation_hash,
       state: row.state,
       confirmationId: row.confirmation_id,

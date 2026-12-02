@@ -25,6 +25,7 @@ const { createAuthFromFile } = require('./src/auth.cjs');
 const { toDataUrl: totpQr } = require('./src/qr.cjs');
 const { loadConfigFile } = require('./src/load-config.cjs');
 const { createAsrFromEnv } = require('./src/asr.cjs');
+const { loadPolicies } = require('./src/approval-policy.cjs');
 const { createSerialActuator } = require('./src/device-actuator.cjs');
 const { registerDocuments } = require('./src/scenario.cjs');
 const SFC1 = require('./public/sfc1-browser.js');
@@ -366,6 +367,31 @@ function createConsoleServer({
     if (!req.user) return;
     service.auditAction(req.user.username, '用户管理', { action, target, ...extra });
   }
+
+  // 登录用户资料 + 可见目录（只含显示名/部门/岗位/角色，不含任何凭据）
+  function authContext(/** @type {any} */ req) {
+    if (!req.user) return { authUser: null, directory: [] };
+    const info = auth ? auth.userInfo(req.user.username) : null;
+    const authUser = {
+      username: req.user.username,
+      role: req.user.role,
+      displayName: (info && info.displayName) || '',
+      department: (info && info.department) || '',
+      jobTitle: (info && info.jobTitle) || '',
+    };
+    const directory = auth
+      ? auth.listUsers()
+        .filter((/** @type {any} */ u) => !u.disabled)
+        .map((/** @type {any} */ u) => ({
+          username: u.username,
+          displayName: u.displayName || '',
+          department: u.department || '',
+          jobTitle: u.jobTitle || '',
+          role: u.role,
+        }))
+      : [];
+    return { authUser, directory };
+  }
   // —— 手机确认端配对会话 ——
   // 配了配对码时，state/decision 必须带 X-Phone-Session；否则局域网任何人都能读待确认详情。
   const phoneSessions = new Map();          // token → { expiresAt }
@@ -454,7 +480,14 @@ function createConsoleServer({
       return sendJson(res, 200, {
         ok: true,
         authEnabled: true,
-        user: { username: session.username, role: session.role, totpEnabled: !!(info && info.totpEnabled) },
+        user: {
+          username: session.username,
+          role: session.role,
+          displayName: (info && info.displayName) || '',
+          department: (info && info.department) || '',
+          jobTitle: (info && info.jobTitle) || '',
+          totpEnabled: !!(info && info.totpEnabled),
+        },
         expiresAt: new Date(session.expiresAt).toISOString(),
       });
     }
@@ -551,8 +584,17 @@ function createConsoleServer({
         if (!auth) throw new ConsoleError('CONFLICT', '未启用登录（没有用户表）', 409);
         const body = await readJson(req);
         try {
-          const out = auth.adminCreateUser(body.username, body.role, body.password);
-          auditUserAdmin(req, 'create', out.username, { role: out.role });
+          const out = auth.adminCreateUser(body.username, body.role, body.password, {
+            displayName: body.displayName,
+            department: body.department,
+            jobTitle: body.jobTitle,
+          });
+          auditUserAdmin(req, 'create', out.username, {
+            role: out.role,
+            displayName: out.displayName,
+            department: out.department,
+            jobTitle: out.jobTitle,
+          });
           return sendJson(res, 200, { ok: true, ...out });
         } catch (errRaw) { const err = /** @type {any} */ (errRaw);
           throw mapAuthError(err);
@@ -619,10 +661,10 @@ function createConsoleServer({
         });
       }
       if (pathname === '/api/bootstrap' && method === 'GET') {
-        return sendJson(res, 200, { ok: true, virtualConfirm: allowVirtualConfirm, nearfieldSerial, authUser: req.user ? { username: req.user.username, role: req.user.role } : null, ...service.getBootstrap(userContext(req)) });
+        return sendJson(res, 200, { ok: true, virtualConfirm: allowVirtualConfirm, nearfieldSerial, ...authContext(req), ...service.getBootstrap(userContext(req)) });
       }
       if (pathname === '/api/state' && method === 'GET') {
-        return sendJson(res, 200, { ok: true, virtualConfirm: allowVirtualConfirm, nearfieldSerial, authUser: req.user ? { username: req.user.username, role: req.user.role } : null, ...service.getState(userContext(req)) });
+        return sendJson(res, 200, { ok: true, virtualConfirm: allowVirtualConfirm, nearfieldSerial, ...authContext(req), ...service.getState(userContext(req)) });
       }
       if (pathname === '/api/chat' && method === 'POST') {
         const key = req.user ? `user:${req.user.username}` : `ip:${clientIp(req)}`;
@@ -839,7 +881,11 @@ function createConsoleServer({
       }
       if (pathname === '/api/operations' && method === 'GET') {
         requireRole(req, ROLE_OP_READ, '读取操作列表');
-        return sendJson(res, 200, { ok: true, ...service.listOperations({ state: query.get('state') || null, ...userContext(req) }) });
+        return sendJson(res, 200, { ok: true, ...service.listOperations({
+          state: query.get('state') || null,
+          caseId: query.get('caseId') || null,
+          ...userContext(req),
+        }) });
       }
       const opMatch = pathname.match(/^\/api\/operations\/([^/]+)$/);
       if (opMatch) requireRole(req, ROLE_OP_READ, '读取操作详情');
@@ -1049,6 +1095,10 @@ function createConsoleServer({
         requireRole(req, ROLE_STAFF, '读取治理数据');
         return sendJson(res, 200, { ok: true, ...service.getGovernance(userContext(req)) });
       }
+      if (pathname === '/api/governance/approval-policies' && method === 'GET') {
+        requireRole(req, ROLE_ADMIN, '读取审批策略');
+        return sendJson(res, 200, service.listApprovalPolicies());
+      }
       if (pathname === '/api/governance/mail-pause') {
         requireRole(req, ROLE_ADMIN, '管理企业邮件停发');
         if (method === 'GET') return sendJson(res, 200, { ok: true, enabled: Boolean(service.mailApprover), status: service.enterpriseMailPause() });
@@ -1204,6 +1254,8 @@ async function startServer({
   mailApprovalMode = 'any',
   mailEscalationApprover = null,
   mailApprovalSlaMs = 30 * 60 * 1000,
+  approvalPolicies = null,
+  approvalPoliciesFile = null,
   operationTtlMs = 5 * 60 * 1000,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
@@ -1302,6 +1354,8 @@ async function startServer({
         mailApprovalMode,
         mailEscalationApprover,
         mailApprovalSlaMs,
+        approvalPolicies,
+        approvalPoliciesFile,
         operationTtlMs,
         mailUserInfo: auth ? (username) => auth.userInfo(username) : null,
       });
@@ -1317,6 +1371,8 @@ async function startServer({
         mailApprovalMode,
         mailEscalationApprover,
         mailApprovalSlaMs,
+        approvalPolicies,
+        approvalPoliciesFile,
         operationTtlMs,
         mailUserInfo: auth ? (username) => auth.userInfo(username) : null,
         nearfieldTransportFactory,
@@ -1462,16 +1518,32 @@ if (require.main === module) {
       .split(',').map((name) => name.trim()).filter(Boolean))]
     : [];
   const mailApprover = mailApprovers[0] || null;
-  const mailApprovalMode = process.env.SAFE_OFFICE_MAIL_APPROVAL_MODE === 'all' ? 'all' : 'any';
+  const mailApprovalMode = process.env.SAFE_OFFICE_MAIL_APPROVAL_MODE === 'all'
+    ? 'all'
+    : (process.env.SAFE_OFFICE_MAIL_APPROVAL_MODE === 'sequential' ? 'sequential' : 'any');
   const mailEscalationApprover = enterpriseMode
     ? (process.env.SAFE_OFFICE_MAIL_ESCALATION_APPROVER || '').trim() || null
     : null;
   const mailApprovalSlaMs = Math.max(1, Number(process.env.SAFE_OFFICE_MAIL_APPROVAL_SLA_MIN) || 30) * 60 * 1000;
+  const approvalPoliciesFile = process.env.SAFE_OFFICE_APPROVAL_POLICIES_FILE
+    || path.join(__dirname, 'data', 'approval-policies.json');
+  /** @type {any[]} */
+  let approvalPolicies = [];
+  try {
+    approvalPolicies = loadPolicies(approvalPoliciesFile);
+  } catch (errRaw) { const err = /** @type {any} */ (errRaw);
+    console.error(`✗ 审批策略加载失败（${approvalPoliciesFile}）：${err.message}`);
+    process.exit(1);
+  }
+  const maxPolicySlaMs = approvalPolicies.reduce(
+    (max, policy) => Math.max(max, policy.slaMinutes ? policy.slaMinutes * 60 * 1000 : 0), 0,
+  );
+  const effectiveSlaMs = Math.max(mailApprovalSlaMs, maxPolicySlaMs);
   // 企业审批需要留出处理与升级时间：默认 24 小时，并保证长于 SLA
   const operationTtlMs = (() => {
     const minutes = Math.max(1, Number(process.env.SAFE_OFFICE_OPERATION_TTL_MIN) || (enterpriseMode ? 24 * 60 : 5));
     const base = minutes * 60 * 1000;
-    return enterpriseMode && base <= mailApprovalSlaMs ? mailApprovalSlaMs + 60 * 60 * 1000 : base;
+    return enterpriseMode && base <= effectiveSlaMs ? effectiveSlaMs + 60 * 60 * 1000 : base;
   })();
   const invalidApprovers = [...mailApprovers, ...(mailEscalationApprover ? [mailEscalationApprover] : [])]
     .filter((name) => {
@@ -1483,8 +1555,21 @@ if (require.main === module) {
       + `${invalidApprovers.length ? `（无效：${invalidApprovers.join('、')}）` : ''}：${usersFile}`);
     process.exit(1);
   }
-  if (enterpriseMode && mailApprovalMode === 'all' && mailApprovers.length < 2) {
-    console.error('✗ 会签模式（SAFE_OFFICE_MAIL_APPROVAL_MODE=all）至少需要两名审批人');
+  if (enterpriseMode && (mailApprovalMode === 'all' || mailApprovalMode === 'sequential')
+    && mailApprovers.length < 2) {
+    console.error(`✗ ${mailApprovalMode === 'sequential' ? '串行' : '会签'}模式`
+      + `（SAFE_OFFICE_MAIL_APPROVAL_MODE=${mailApprovalMode}）至少需要两名审批人`);
+    process.exit(1);
+  }
+  const policyApprovers = [...new Set(approvalPolicies.flatMap(
+    (policy) => [...policy.approvers, ...(policy.escalationApprover ? [policy.escalationApprover] : [])],
+  ))];
+  const invalidPolicyApprovers = policyApprovers.filter((name) => {
+    const user = auth?.userInfo(name);
+    return !user || user.disabled || user.role !== '管理员';
+  });
+  if (enterpriseMode && invalidPolicyApprovers.length) {
+    console.error(`✗ 审批策略引用了无效管理员：${invalidPolicyApprovers.join('、')}（${approvalPoliciesFile}）`);
     process.exit(1);
   }
   if (process.env.SAFE_OFFICE_AUTH === 'required' && !auth) {
@@ -1547,6 +1632,8 @@ if (require.main === module) {
     mailApprovalMode,
     mailEscalationApprover,
     mailApprovalSlaMs,
+    approvalPolicies,
+    approvalPoliciesFile,
     operationTtlMs,
   }).then(({ url, phoneUrls, pairingCode: code, service }) => {
     console.log(`安全智慧办公 · 办公套件控制台 v${VERSION}`);
@@ -1555,6 +1642,9 @@ if (require.main === module) {
     const model = service.getState().model;
     console.log(`  模型：${model.mode}${model.model ? ` / ${model.model}` : ''}`);
     if (smtpMailer) console.log('  邮件：SMTP 真实发送（收件人白名单已启用）');
+    if (service.approvalPolicies && service.approvalPolicies.length) {
+      console.log(`  审批策略：${service.approvalPolicies.length} 条（${service.approvalPoliciesFile || '内存'}）`);
+    }
     const clamavMode = String(process.env.SAFE_OFFICE_CLAMAV || 'off').toLowerCase();
     if (clamavMode !== 'off') {
       const scanner = findClamav();

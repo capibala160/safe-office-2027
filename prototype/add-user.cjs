@@ -9,6 +9,9 @@ const { hashPassword, loadUsers, saveUsers, ROLES } = require('./src/auth.cjs');
 
 const [username, role] = process.argv.slice(2);
 const password = process.env.SAFE_OFFICE_NEW_USER_PASSWORD || '';
+const displayName = (process.env.SAFE_OFFICE_NEW_USER_DISPLAY_NAME || '').trim().slice(0, 32);
+const department = (process.env.SAFE_OFFICE_NEW_USER_DEPARTMENT || '').trim().slice(0, 32);
+const jobTitle = (process.env.SAFE_OFFICE_NEW_USER_JOB_TITLE || '').trim().slice(0, 32);
 const file = process.env.SAFE_OFFICE_USERS_FILE || path.join(__dirname, 'data', 'users.json');
 
 if (!username || !role) {
@@ -24,7 +27,7 @@ if (!username || !role) {
 } else {
   const users = loadUsers(file).filter((u) => u.username !== username);
   const { salt, hash } = hashPassword(password);
-  users.push({ username, role, salt, hash });
+  users.push({ username, role, displayName, department, jobTitle, salt, hash });
   saveUsers(file, users);
   fs.chmodSync(file, 0o600);
   console.log(`已写入 ${file}：${username}（${role}），共 ${users.length} 个用户`);
