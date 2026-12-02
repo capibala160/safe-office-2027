@@ -26,6 +26,7 @@ const { toDataUrl: totpQr } = require('./src/qr.cjs');
 const { loadConfigFile } = require('./src/load-config.cjs');
 const { createAsrFromEnv } = require('./src/asr.cjs');
 const { loadPolicies } = require('./src/approval-policy.cjs');
+const { renderCaseReport, renderCaseReportHtml } = require('./src/case-report.cjs');
 const { createSerialActuator } = require('./src/device-actuator.cjs');
 const { registerDocuments } = require('./src/scenario.cjs');
 const SFC1 = require('./public/sfc1-browser.js');
@@ -886,6 +887,34 @@ function createConsoleServer({
           caseId: query.get('caseId') || null,
           ...userContext(req),
         }) });
+      }
+      const caseDetail = pathname.match(/^\/api\/cases\/([^/]+)$/);
+      if (caseDetail) requireRole(req, ROLE_OP_READ, '读取案卷详情');
+      if (caseDetail && method === 'GET') {
+        return sendJson(res, 200, service.getCaseDetail(decodeURIComponent(caseDetail[1]), userContext(req)));
+      }
+      const caseReport = pathname.match(/^\/api\/cases\/([^/]+)\/report$/);
+      if (caseReport) requireRole(req, ROLE_OP_READ, '导出案卷报告');
+      if (caseReport && method === 'GET') {
+        const report = service.getCaseReport(decodeURIComponent(caseReport[1]), userContext(req));
+        const format = query.get('format') || 'json';
+        if (format === 'text') {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(renderCaseReport(report));
+          return;
+        }
+        if (format === 'html' || format === 'doc') {
+          const html = renderCaseReportHtml(report);
+          res.writeHead(200, {
+            'Content-Type': format === 'doc'
+              ? 'application/msword; charset=utf-8'
+              : 'text/html; charset=utf-8',
+            ...(format === 'doc' ? { 'Content-Disposition': 'attachment; filename="case-report.doc"' } : {}),
+          });
+          res.end(html);
+          return;
+        }
+        return sendJson(res, 200, report);
       }
       const opMatch = pathname.match(/^\/api\/operations\/([^/]+)$/);
       if (opMatch) requireRole(req, ROLE_OP_READ, '读取操作详情');

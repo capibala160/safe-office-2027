@@ -496,7 +496,7 @@
       const d = res.document;
       if (!d) { container.innerHTML = ''; return; }
       if (!d.body) {
-        container.innerHTML = `<section class="card"><div class="card-head"><h2>${esc(d.title)}</h2>${badge(d.level)}</div><div class="notice info">${esc(d.note || '正文尚未进入授权知识库。')}</div></section>`;
+        container.innerHTML = `<section class="card studio-doc-detail"><div class="card-head"><h2>${esc(d.title)}</h2>${badge(d.level)}</div><div class="notice info">${esc(d.note || '正文尚未进入授权知识库。')}</div></section>`;
         return;
       }
       let original = esc(d.originalBody || '');
@@ -513,11 +513,11 @@
       } else if (evidence) {
         evidenceNote = '<div class="notice info">这条记录缺少与当前文档版本匹配的原文定位。</div>';
       }
-      container.innerHTML = `<section class="card">
+      container.innerHTML = `<section class="card studio-doc-detail">
         <div class="card-head"><h2>${esc(d.title)}</h2><span>${badge(d.level)} ${d.tainted ? '<span class="badge block">检出注入</span>' : ''}</span></div>
         ${evidenceNote}
-        <pre class="lines">${esc(d.body)}</pre>
-        ${d.originalBody && (d.originalBody !== d.body || evidence) ? `<details class="advanced mt12" ${evidence ? 'open' : ''}><summary>查看原始资料</summary><pre class="lines">${original}</pre></details>` : ''}
+        <pre class="lines studio-body-preview">${esc(d.body)}</pre>
+        ${d.originalBody && (d.originalBody !== d.body || evidence) ? `<details class="advanced mt12" ${evidence ? 'open' : ''}><summary>查看原始资料</summary><pre class="lines studio-body-preview">${original}</pre></details>` : ''}
         <div class="sub-text mt8">来源：${esc((d.sourceIds || []).join('、') || d.id)} · 状态：${d.archived ? '已归档' : esc(d.status)}</div>
       </section>`;
     }).catch((err) => {
@@ -638,19 +638,48 @@
   async function dashboard(root, c) {
     const state = c.store.state || await c.refreshState();
     const risk = state.risk || {};
-    const [opsRes, runsRes] = await Promise.all([
+    const [opsRes, allOpsRes, runsRes] = await Promise.all([
       API.get('/api/operations?state=frozen').catch(() => null),
+      API.get('/api/operations').catch(() => null),
       API.get('/api/commands').catch(() => null),
     ]);
     const pending = opsRes?.items || [];
     const runs = (runsRes?.items || []).slice(0, 5);
     const trendDays = (runsRes?.dailyCounts || []).map(({ date, count }) => ({ label: dayLabel(date), count }));
     const trendTotal = trendDays.reduce((sum, day) => sum + day.count, 0);
+    const opCounts = (allOpsRes && allOpsRes.counts) || {};
+    const opTotal = Object.values(opCounts).reduce((sum, count) => sum + Number(count || 0), 0);
+    const opDist = [
+      ['frozen', '待审批', 'warn'],
+      ['executed', '已执行', 'pass'],
+      ['rejected', '已拒绝', 'info'],
+      ['failed', '失败', 'block'],
+      ['confirmed', '已确认', 'info'],
+      ['executing', '执行中', 'warn'],
+    ].map(([key, label, tone]) => ({ key, label, tone, count: Number(opCounts[key] || 0) }))
+      .filter((item) => item.count > 0);
+    const caseMap = new Map();
+    for (const op of (allOpsRes && allOpsRes.items) || []) {
+      if (!op.caseId) continue;
+      if (!caseMap.has(op.caseId)) {
+        caseMap.set(op.caseId, { id: op.caseId, title: op.caseTitle || op.caseId, ops: [], latest: 0 });
+      }
+      const group = caseMap.get(op.caseId);
+      group.ops.push(op);
+      const at = Date.parse(op.updatedAt || op.createdAt || 0) || 0;
+      if (at > group.latest) group.latest = at;
+    }
+    const recentCases = [...caseMap.values()].sort((a, b) => b.latest - a.latest).slice(0, 4);
     const draft = c.store.pendingCommand || '';
     const authUser = (c.store.bootstrap && c.store.bootstrap.authUser) || null;
     const role = authUser ? authUser.role : null;
     const canDecide = !role || ['设备助手', '管理员'].includes(role);
     const model = state.model || {};
+    const displayName = (authUser && (authUser.displayName || authUser.username)) || '演示用户';
+    const deptLine = authUser ? [authUser.department, authUser.jobTitle].filter(Boolean).join(' · ') : '';
+    const hour = new Date().getHours();
+    const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? '下午好' : '晚上好';
+    const auditCount = (state.counts && state.counts.audit) || 0;
     // 老服务端没有 chat 字段时按可用处理；助手只走真实模型，Mock 不伪造回复
     const chatReady = model.chat !== false;
     const chatHint = chatReady
@@ -658,6 +687,19 @@
       : '未配置真实模型，仍可开始任务。';
     root.innerHTML = `
       ${risk.frozen ? `<div class="notice block"><strong>风险已冻结</strong>：风险分 ${esc(risk.score)} ≥ 阈值 ${esc(risk.threshold)}，高危动作会在转交前被拦截。<a href="#/governance">去人工复核</a></div>` : ''}
+      <section class="studio-hello">
+        <div>
+          <h1>${greeting}，${esc(displayName)}</h1>
+          <p>${deptLine ? `${esc(deptLine)} · ` : ''}今天有 <strong>${pending.length}</strong> 项待处理，最近 7 天 <strong>${trendTotal}</strong> 个任务。</p>
+        </div>
+        <a class="btn" href="#/command">新建任务</a>
+      </section>
+      <section class="studio-kpis" aria-label="工作台指标">
+        <a class="studio-kpi" href="#/approvals"><span>待处理审批</span><strong>${pending.length}</strong><small>核对后确认或拒绝</small></a>
+        <a class="studio-kpi" href="#/replay"><span>近 7 天任务</span><strong>${trendTotal}</strong><small>点击查看任务回放</small></a>
+        <a class="studio-kpi" href="#/governance"><span>风险分</span><strong>${esc(risk.score || 0)}<em> / ${esc(risk.threshold || 60)}</em></strong><small>${risk.frozen ? '已冻结，需人工复核' : '正常范围'}</small></a>
+        <a class="studio-kpi" href="#/governance"><span>审计条目</span><strong>${auditCount}</strong><small>链校验 ${state.audit && state.audit.verified ? '通过' : '异常'}</small></a>
+      </section>
       <section class="card hero" aria-labelledby="dash-title">
         <div class="hero-compose">
           <header class="workbench-heading">
@@ -689,6 +731,23 @@
           <button class="quick" data-quick="设备" type="button"><span class="quick-icon" aria-hidden="true">◇</span><strong>设备联动演示</strong><span>体验门锁确认与回执</span></button>
         </div>
       </section>
+      <div class="studio-insights">
+        <section class="card" aria-labelledby="dashboard-trend-title">
+          <div class="card-head"><h2 id="dashboard-trend-title">近 7 天任务</h2>${trendDays.length ? `<span class="sub">${trendTotal} 项 · 北京时间</span>` : ''}</div>
+          ${trendDays.length ? dailyChart(trendDays, '近 7 天每日任务数量') : '<div class="empty">任务统计暂时不可用</div>'}
+        </section>
+        <section class="card" aria-labelledby="dashboard-status-title">
+          <div class="card-head"><h2 id="dashboard-status-title">审批状态</h2><span class="sub">${opTotal} 条</span></div>
+          <div class="studio-status-list">
+            ${opDist.length ? opDist.map((item) => `<div class="studio-status-row">
+              <span>${esc(item.label)}</span>
+              <div class="studio-status-bar"><i data-status-width="${Math.round(item.count / opTotal * 100)}" class="${esc(item.tone)}"></i></div>
+              <strong>${item.count}</strong>
+            </div>`).join('') : '<div class="empty">暂无操作记录</div>'}
+          </div>
+          <div class="sub-text mt8">状态统计来自当前账号可见的操作。</div>
+        </section>
+      </div>
       <div class="two-col dashboard-lists">
         <section class="card">
           <div class="card-head"><h2>待你处理${opsRes ? ` <span class="sub">${pending.length} 条</span>` : ''}</h2><a href="#/approvals">全部审批</a></div>
@@ -717,21 +776,41 @@
           </div>
         </section>
       </div>
+      <section class="card studio-recent-cases">
+        <div class="card-head"><h2>最近案卷</h2><a href="#/cases">全部案卷</a></div>
+        ${recentCases.length ? `<div class="studio-case-grid studio-case-grid-compact">${recentCases.map((group) => {
+          const pendingCount = group.ops.filter((op) => op.state === 'frozen').length;
+          const executedCount = group.ops.filter((op) => op.state === 'executed').length;
+          return `<article class="studio-case-card compact">
+            <div class="studio-case-head"><div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id)}</small></div><span class="badge info">${group.ops.length} 个操作</span></div>
+            <div class="studio-case-stats">
+              ${pendingCount ? `<span class="studio-case-pill warn">待审批 ${pendingCount}</span>` : ''}
+              ${executedCount ? `<span class="studio-case-pill pass">已执行 ${executedCount}</span>` : ''}
+            </div>
+            <div class="btn-row"><button class="btn ghost small" data-dash-case="${esc(group.id)}">查看审批</button></div>
+          </article>`;
+        }).join('')}</div>` : `<div class="empty">还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。<a class="btn ghost small" href="#/command">新建任务</a></div>`}
+      </section>
       <details class="card dashboard-more">
-        <summary>任务统计与使用指南</summary>
+        <summary>任务怎么走</summary>
         <div class="dashboard-insights">
-          <section aria-labelledby="dashboard-trend-title">
-            <div class="card-head"><h2 id="dashboard-trend-title">近 7 天任务</h2>${trendDays.length ? `<span class="sub">${trendTotal} 项 · 北京时间</span>` : ''}</div>
-            ${trendDays.length ? dailyChart(trendDays, '近 7 天每日任务数量') : '<div class="empty">任务统计暂时不可用</div>'}
-          </section>
           <section aria-labelledby="dashboard-help-title">
-            <div class="card-head"><h2 id="dashboard-help-title">任务怎么走</h2></div>
+            <div class="card-head"><h2 id="dashboard-help-title">三步完成一次办公任务</h2></div>
             <ol><li>选模板或描述任务，在命令台核对计划。</li><li>涉及外发、打印或设备的操作，按当前模式确认。</li><li>在最近任务中打开回放，查看结果和回执。</li></ol>
             <div class="btn-row"><a class="btn ghost small" href="#/demo">演示场景</a><a class="btn ghost small" href="#/office">办公现场</a></div>
           </section>
         </div>
       </details>`;
     sizeDailyChart(root);
+    root.querySelectorAll('[data-status-width]').forEach((el) => {
+      el.style.width = `${Math.max(0, Math.min(100, Number(el.dataset.statusWidth) || 0))}%`;
+    });
+    root.querySelectorAll('[data-dash-case]').forEach((button) => {
+      button.addEventListener('click', () => {
+        c.store.caseFilter = button.dataset.dashCase;
+        c.navigate('approvals');
+      });
+    });
     const quickText = {
       纪要: '整理周例会纪要并内部归档',
       外发: '把周例会纪要发给外部参会方 partner@partner-example.com',
@@ -1684,11 +1763,11 @@
           <textarea class="textarea" id="op-body-edit" rows="10">${esc(op.body || '')}</textarea><div id="op-body-diff"></div>
           <div class="btn-row mt8"><button class="btn" id="op-body-save">保存并重新冻结</button><button class="btn ghost" id="op-body-reset">还原</button></div>
         </div>`
-      : `<div class="mt12"><div class="sub-text">正文预览</div><pre class="lines">${esc(op.body || '（空）')}</pre></div>`;
-    return `<section class="card" id="operation-detail" tabindex="-1">
+      : `<div class="mt12"><div class="sub-text">正文预览</div><pre class="lines studio-body-preview">${esc(op.body || '（空）')}</pre></div>`;
+    return `<section class="card studio-detail-card" id="operation-detail" tabindex="-1">
       <div class="card-head"><h2>操作详情</h2><span class="sub mono">${esc(op.operationId)}</span></div>
       <div class="btn-row">${op.runId ? `<a class="btn ghost small" href="${replayHref(op.runId)}">查看本任务回放</a>` : ''}${!op.mailApprover && op.state === 'frozen' && !op.expired ? `<button type="button" class="btn small" data-op-action="challenge" data-id="${esc(op.operationId)}">发起确认</button>` : ''}</div>
-      <div class="grid-2">
+      <div class="grid-2 studio-detail-grid">
         <div>
           <div class="sub-text">动作：${esc(op.protocolLabel)} / ${esc(op.action)}</div>
           <div class="sub-text">目标：${esc(op.recipient)}</div>
@@ -1705,9 +1784,9 @@
         </div>
       </div>
       ${bodyBlock}
-      ${op.mailApprover ? `<section class="mt12 mail-approval">
+      ${op.mailApprover ? `<section class="mt12 mail-approval studio-approval">
         <h3>企业邮件审核 ${mailApprovalBadge(op)}</h3>
-        <div class="mail-source">
+        <div class="mail-source studio-source">
           <div class="sub-text">来源任务</div>
           <div>${esc(op.command || '（无命令记录）')}</div>
           <div class="sub-text mt8">发起人 ${esc(op.createdBy || '—')} · ${esc(dateTime(op.createdAt))} · 资料 ${(op.sourceDocIds || []).length} 份 · 附件 ${(op.attachments || []).length} 个${op.runId ? ` · <a href="${replayHref(op.runId)}">任务回放</a>` : ''}</div>
@@ -1718,7 +1797,7 @@
             ? `串行审批（第 ${esc(op.mailApproval?.currentLevel ?? 0)}/${esc(op.mailApproval?.total ?? 0)} 级，当前：${esc(approverLabel(op.mailApproval?.currentApprover || '—'))}）`
             : '或签（任一审批人批准即发送）'} · 策略：${esc(op.mailApproval?.policyName || '默认审批链')}（${esc(op.mailApproval?.policyId || 'env-default')}） · SLA ${esc(op.mailApproval?.slaMinutes ?? 0)} 分钟 · 已等待 ${esc(op.mailApproval?.waitingMinutes ?? 0)} 分钟${op.mailApproval?.escalatedAt ? ` · 已升级给 ${esc(approverLabel(op.mailApproval.escalationApprover || ''))}` : ''}</div>
         ${op.mailApproval?.policyHash ? `<div class="sub-text mt8">策略快照 <span class="mono">${esc(op.mailApproval.policyHash.slice(0, 16))}…</span>（已绑定 operationHash）</div>` : ''}
-        <ul class="mail-approvers">${(op.mailApproval?.required || [op.mailApprover]).map((name, index) => {
+        <ul class="mail-approvers studio-approvers">${(op.mailApproval?.required || [op.mailApprover]).map((name, index) => {
           const approved = (op.mailApproval?.approvedBy || []).includes(name);
           const readAt = op.mailApproval?.readBy?.[name];
           const current = op.mailApproval?.mode === 'sequential' && op.mailApproval?.currentApprover === name;
@@ -2542,12 +2621,190 @@
     } else if (runs[0]) void load(runs[0].runId);
   }
 
+  async function cases(root, c) {
+    const detailId = routeParams().get('id');
+    if (detailId) {
+      let detail;
+      try {
+        detail = await API.get(`/api/cases/${encodeURIComponent(detailId)}`);
+      } catch (err) {
+        root.innerHTML = `${page('案卷详情', '按案卷查看操作、审批状态与审计时间线。')}
+          <div class="notice block">${esc(c.errorText(err))}</div>
+          <div class="btn-row mt12"><a class="btn ghost small" href="#/cases">返回案卷</a></div>`;
+        return;
+      }
+      const summary = detail.summary || {};
+      const counts = summary.counts || {};
+      const total = summary.operations || 0;
+      root.innerHTML = `${page('案卷详情', '按案卷查看操作、审批状态与审计时间线。')}
+        <section class="studio-hello">
+          <div><h1>${esc(detail.case.title)}</h1><p><span class="mono">${esc(detail.case.id)}</span> · 操作 ${total} 个 · 待审批 ${counts.frozen || 0} · 已执行 ${counts.executed || 0}</p></div>
+          <a class="btn ghost" href="#/cases">返回案卷</a>
+        </section>
+        <section class="studio-kpis studio-kpis-3" aria-label="案卷详情指标">
+          <div class="studio-kpi"><span>操作</span><strong>${total}</strong><small>当前账号可见</small></div>
+          <div class="studio-kpi"><span>待审批</span><strong>${counts.frozen || 0}</strong><small>需要处理</small></div>
+          <div class="studio-kpi"><span>已执行</span><strong>${counts.executed || 0}</strong><small>已发送 / 执行</small></div>
+        </section>
+        <div class="btn-row studio-case-actions">
+          <button class="btn small" data-case-view="${esc(detail.case.id)}">查看审批</button>
+          <button class="btn ghost small" data-case-print="${esc(detail.case.id)}">打印预览</button>
+          <button class="btn ghost small" data-case-word="${esc(detail.case.id)}">导出 Word</button>
+          <button class="btn ghost small" data-case-export="${esc(detail.case.id)}" data-format="json">JSON</button>
+          <button class="btn ghost small" data-case-export="${esc(detail.case.id)}" data-format="text">TXT</button>
+        </div>
+        <section class="card"><div class="card-head"><h2>操作</h2><span class="sub">${total} 个</span></div>
+          <div class="stack">${detail.operations.map(operationCard).join('') || '<div class="empty">暂无操作</div>'}</div>
+        </section>
+        <section class="card mt12"><div class="card-head"><h2>审计时间线</h2><span class="sub">${detail.audit.length} 条</span></div>
+          <div class="event-list">${detail.audit.slice().reverse().map(eventItem).join('') || '<div class="empty">暂无相关审计</div>'}</div>
+        </section>`;
+      bindOpActions(root, c);
+      bindCaseActions(root, c);
+      return;
+    }
+    const res = await API.get('/api/operations').catch(() => null);
+    const items = (res && res.items) || [];
+    const map = new Map();
+    for (const op of items) {
+      const key = op.caseId || '__unassigned__';
+      if (!map.has(key)) {
+        map.set(key, {
+          id: op.caseId || '',
+          title: op.caseTitle || op.caseId || '未归卷',
+          ops: [],
+        });
+      }
+      map.get(key).ops.push(op);
+    }
+    const groups = [...map.values()].map((group) => {
+      const states = {};
+      let latest = 0;
+      for (const op of group.ops) {
+        states[op.state] = (states[op.state] || 0) + 1;
+        const at = Date.parse(op.updatedAt || op.createdAt || 0) || 0;
+        if (at > latest) latest = at;
+      }
+      return { ...group, states, latest };
+    }).sort((a, b) => b.latest - a.latest);
+    const pendingTotal = groups.reduce((sum, group) => sum + (group.states.frozen || 0), 0);
+    const executedTotal = groups.reduce((sum, group) => sum + (group.states.executed || 0), 0);
+    const filter = c.store.caseStatus || '';
+    const filteredGroups = filter ? groups.filter((group) => group.states[filter]) : groups;
+    const statusCounts = { frozen: 0, executed: 0, rejected: 0, failed: 0 };
+    for (const group of groups) {
+      for (const key of Object.keys(statusCounts)) if (group.states[key]) statusCounts[key] += 1;
+    }
+    const statusTabs = [
+      ['', '全部', groups.length],
+      ['frozen', '待审批', statusCounts.frozen],
+      ['executed', '已执行', statusCounts.executed],
+      ['rejected', '已拒绝', statusCounts.rejected],
+      ['failed', '失败', statusCounts.failed],
+    ];
+    root.innerHTML = `${page('案卷', '按案卷汇总任务、审批与执行状态；点击进入审批页并按案卷筛选。')}
+      <section class="studio-kpis studio-kpis-3" aria-label="案卷统计">
+        <div class="studio-kpi"><span>案卷</span><strong>${groups.length}</strong><small>按任务填写的案卷编号归集</small></div>
+        <div class="studio-kpi"><span>操作</span><strong>${items.length}</strong><small>当前账号可见的操作</small></div>
+        <div class="studio-kpi"><span>待审批</span><strong>${pendingTotal}</strong><small>已执行 ${executedTotal} 个</small></div>
+      </section>
+      <div class="tabs studio-case-tabs" aria-label="按状态筛选案卷">
+        ${statusTabs.map(([value, label, count]) => `<button class="tab ${filter === value ? 'active' : ''}" data-case-status="${value}">${esc(label)} ${count}</button>`).join('')}
+      </div>
+      ${filteredGroups.length ? `<div class="studio-case-grid">${filteredGroups.map((group) => `<article class="studio-case-card">
+        <div class="studio-case-head">
+          <div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id || '未归卷')}</small></div>
+          <span class="badge info">${group.ops.length} 个操作</span>
+        </div>
+        <div class="studio-case-stats">
+          ${group.states.frozen ? `<span class="studio-case-pill warn">待审批 ${group.states.frozen}</span>` : ''}
+          ${group.states.executed ? `<span class="studio-case-pill pass">已执行 ${group.states.executed}</span>` : ''}
+          ${group.states.rejected ? `<span class="studio-case-pill info">已拒绝 ${group.states.rejected}</span>` : ''}
+          ${group.states.failed ? `<span class="studio-case-pill block">失败 ${group.states.failed}</span>` : ''}
+        </div>
+        <div class="sub-text">最近更新 ${group.latest ? esc(dateTime(new Date(group.latest).toISOString())) : '—'}</div>
+        <div class="btn-row">
+          <button class="btn ghost small" data-case-view="${esc(group.id)}" ${group.id ? '' : 'disabled'}>查看审批</button>
+          <button class="btn ghost small" data-case-detail="${esc(group.id)}" ${group.id ? '' : 'disabled'}>详情</button>
+          <button class="btn ghost small" data-case-print="${esc(group.id)}" ${group.id ? '' : 'disabled'}>打印预览</button>
+          <button class="btn ghost small" data-case-word="${esc(group.id)}" ${group.id ? '' : 'disabled'}>导出 Word</button>
+          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="json" ${group.id ? '' : 'disabled'}>JSON</button>
+          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="text" ${group.id ? '' : 'disabled'}>TXT</button>
+        </div>
+      </article>`).join('')}</div>` : `<section class="card"><div class="empty">${groups.length ? '当前状态下没有案卷，可切换上方标签。' : '还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。'}<div class="btn-row mt12">${groups.length ? '<button class="btn ghost small" data-case-status="">查看全部案卷</button>' : '<a class="btn ghost small" href="#/command">新建任务</a>'}</div></div></section>`}`;
+    root.querySelectorAll('[data-case-status]').forEach((button) => {
+      button.addEventListener('click', () => {
+        c.store.caseStatus = button.dataset.caseStatus || '';
+        c.rerender();
+      });
+    });
+    bindCaseActions(root, c);
+  }
+
+  function bindCaseActions(root, c) {
+    root.querySelectorAll('[data-case-view]').forEach((button) => {
+      button.addEventListener('click', () => {
+        if (!button.dataset.caseView) return;
+        c.store.caseFilter = button.dataset.caseView;
+        c.navigate('approvals');
+      });
+    });
+    root.querySelectorAll('[data-case-detail]').forEach((button) => {
+      button.addEventListener('click', () => {
+        if (!button.dataset.caseDetail) return;
+        location.hash = `#/cases?id=${encodeURIComponent(button.dataset.caseDetail)}`;
+      });
+    });
+    root.querySelectorAll('[data-case-print]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const id = button.dataset.casePrint;
+        if (!id) return;
+        window.open(`/api/cases/${encodeURIComponent(id)}/report?format=html`, '_blank', 'noopener');
+      });
+    });
+    root.querySelectorAll('[data-case-word]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const id = button.dataset.caseWord;
+        if (!id) return;
+        const link = document.createElement('a');
+        link.href = `/api/cases/${encodeURIComponent(id)}/report?format=doc`;
+        link.download = `案卷-${id}-报告.doc`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      });
+    });
+    root.querySelectorAll('[data-case-export]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const id = button.dataset.caseExport;
+        const format = button.dataset.format === 'text' ? 'text' : 'json';
+        if (!id) return;
+        button.disabled = true;
+        try {
+          if (format === 'text') {
+            const res = await fetch(`/api/cases/${encodeURIComponent(id)}/report?format=text`, { credentials: 'include' });
+            if (!res.ok) throw new Error(`导出失败：HTTP ${res.status}`);
+            downloadText(`案卷-${id}-报告.txt`, await res.text());
+          } else {
+            const report = await API.get(`/api/cases/${encodeURIComponent(id)}/report`);
+            downloadFile(`案卷-${id}-报告.json`, JSON.stringify(report, null, 2), 'application/json;charset=utf-8');
+          }
+          toast('已导出案卷报告', 'ok');
+        } catch (err) {
+          toast(c.errorText(err), 'error');
+        } finally {
+          button.disabled = false;
+        }
+      });
+    });
+  }
+
   function office(root) {
     root.innerHTML = page('三维办公场景', '查看办公楼层布局，观察虚拟人物在各区域之间走动。');
     window.OfficeScene.mount(root);
   }
 
   window.Views = {
-    dashboard, demo, command, minutes, mail, calendar, contacts, files, approvals, device, governance, replay, office,
+    dashboard, demo, command, cases, minutes, mail, calendar, contacts, files, approvals, device, governance, replay, office,
   };
 })();

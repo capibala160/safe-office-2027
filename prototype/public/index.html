@@ -3,74 +3,118 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>安全智慧办公 · 办公套件控制台</title>
+  <title>安全智慧办公 · Agent 安全治理工作室</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/studio.css">
   <link rel="stylesheet" href="/office-scene.css">
 </head>
 <body>
-  <div class="app">
-    <aside class="sidebar">
-      <div class="brand">
+  <div class="app studio-app">
+    <aside class="sidebar studio-sidebar">
+      <div class="brand studio-brand">
         <span class="brand-mark">安</span>
         <div class="brand-text">
           <strong>安全智慧办公</strong>
-          <small>办公套件控制台 · v0.63.0</small>
+          <small>Agent 安全治理工作室 · v0.68.0</small>
         </div>
       </div>
-      <nav id="nav" class="nav" aria-label="主导航"></nav>
-      <div class="side-foot">
-        <span class="dot"></span> 业务动作按配置真实/模拟 · 支持虚拟设备与真板 · 默认仅本机监听
+      <a class="studio-new-task" href="#/command">
+        <span class="studio-new-plus" aria-hidden="true">＋</span>
+        <span>新建任务</span>
+        <kbd>Ctrl K</kbd>
+      </a>
+      <div class="studio-nav-section">
+        <div class="studio-nav-label">工作区</div>
+        <nav id="nav-primary" class="nav" aria-label="工作区"></nav>
+      </div>
+      <div class="studio-nav-section studio-nav-capability">
+        <div class="studio-nav-label">智能能力</div>
+        <nav id="nav-capability" class="nav" aria-label="智能能力"></nav>
+      </div>
+      <div class="side-foot studio-side-foot">
+        <div id="conn-status" class="studio-conn"><span class="dot"></span><span>服务连接正常</span></div>
+        <div class="studio-account">
+          <span class="account-avatar" id="account-avatar" aria-hidden="true">安</span>
+          <div class="account-copy">
+            <strong id="account-name">演示用户</strong>
+            <small id="account-role">工作区演示</small>
+          </div>
+        </div>
+        <div class="studio-account-actions">
+          <span class="field-inline" id="current-user" hidden></span>
+          <button class="btn ghost small" id="btn-password" hidden>改密</button>
+          <button class="btn ghost small" id="btn-logout" hidden>退出</button>
+        </div>
       </div>
     </aside>
 
-    <div class="main">
-      <header class="topbar">
+    <div class="main studio-main">
+      <header class="topbar studio-header">
         <div class="crumbs" id="crumbs">工作台</div>
-        <div class="top-status" id="top-status"></div>
-        <div class="top-actions">
-          <label class="field-inline">模式
-            <select id="auto-mode">
-              <option value="manual">人在环</option>
-              <option value="auto-safe">低风险自动</option>
-              <option value="auto-full">全自动（演示）</option>
-            </select>
-          </label>
-          <label class="field-inline">角色
-            <select id="role-select"></select>
-          </label>
-          <label class="field-inline">模型
-            <select id="model-select">
-              <option value="local">本地 Mock</option>
-              <option value="cloud">云端（演示）</option>
-            </select>
-          </label>
-          <label class="switch" title="仅影响上传/共享等内置动作；外发/删除/打印/设备走确认端（虚拟/真板/手机）">
-            <input type="checkbox" id="nearfield-toggle" checked>
-            <span>近场确认</span>
-          </label>
-          <span class="field-inline" id="current-user" hidden></span>
-          <button class="btn ghost" id="btn-password" hidden>改密</button>
-          <button class="btn ghost" id="btn-logout" hidden>退出</button>
-          <button class="btn ghost" id="btn-reset">重置演示</button>
+        <div class="studio-header-actions">
+          <button class="studio-icon-btn" id="assistant-open" type="button" title="办公助手（Ctrl K）"><span aria-hidden="true">✦</span> 办公助手</button>
+          <button class="studio-icon-btn" id="theme-toggle" type="button" title="切换主题" aria-label="切换主题">◐</button>
+          <div class="top-status" id="top-status"></div>
         </div>
       </header>
+
+      <div class="studio-controls" aria-label="演示控制">
+        <label class="field-inline">模式
+          <select id="auto-mode">
+            <option value="manual">人在环</option>
+            <option value="auto-safe">低风险自动</option>
+            <option value="auto-full">全自动（演示）</option>
+          </select>
+        </label>
+        <label class="field-inline">角色
+          <select id="role-select"></select>
+        </label>
+        <label class="field-inline">模型
+          <select id="model-select">
+            <option value="local">本地 Mock</option>
+            <option value="cloud">云端（演示）</option>
+          </select>
+        </label>
+        <label class="switch" title="仅影响上传/共享等内置动作；外发/删除/打印/设备走确认端（虚拟/真板/手机）">
+          <input type="checkbox" id="nearfield-toggle" checked>
+          <span>近场确认</span>
+        </label>
+        <button class="btn ghost small" id="btn-reset">重置演示</button>
+      </div>
+
       <div id="mode-banner" class="mode-banner" hidden></div>
 
-      <div class="content">
+      <div class="content studio-content">
         <main id="view" class="view" aria-live="polite"></main>
-        <aside class="rail" aria-label="安全概览">
+        <aside class="rail studio-rail" aria-label="安全概览">
           <section class="rail-card" id="rail-risk"></section>
           <section class="rail-card" id="rail-chain"></section>
           <section class="rail-card" id="rail-events"></section>
         </aside>
       </div>
 
-      <footer class="foot">
+      <footer class="foot studio-foot-note">
         演示级最小套件：业务动作按配置真实/模拟（SMTP/打印/日历/屏幕共享可真实，录音转写按凭据配置真实/模拟）· WS63 支持虚拟设备与真板（SFC1/HMAC）
         · 默认监听 127.0.0.1 · 可启用登录（scrypt 会话） · 不提供距离证明 / 本人身份认证 / 防中继保证
       </footer>
     </div>
   </div>
+
+  <div id="assistant-backdrop" class="assistant-backdrop" hidden></div>
+  <aside id="assistant-drawer" class="assistant-drawer" aria-label="办公助手" hidden>
+    <header class="assistant-head">
+      <div><strong>办公助手</strong><small>只生成文字，不执行发送、归档或设备操作。</small></div>
+      <button class="assistant-close" id="assistant-close" type="button" aria-label="关闭助手">×</button>
+    </header>
+    <div id="assistant-log" class="assistant-log" role="log" aria-live="polite">
+      <div class="assistant-empty">问我怎么起草、精简、分条整理办公文字；任务执行请用「新建任务」。</div>
+    </div>
+    <div id="assistant-status" class="assistant-status" role="status"></div>
+    <form id="assistant-form" class="assistant-form">
+      <textarea id="assistant-input" rows="3" maxlength="4000" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+      <div class="assistant-form-actions"><span class="sub">Ctrl K 打开</span><button class="btn" id="assistant-send" type="submit">发送</button></div>
+    </form>
+  </aside>
 
   <dialog id="password-dialog" class="dialog">
     <h2>修改密码</h2>

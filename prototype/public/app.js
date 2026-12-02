@@ -15,26 +15,27 @@
     return Number.isInteger(v) && v > 0 ? v : 60;
   })();
 
-  const PAGES = [
+  const PRIMARY_PAGES = [
     { route: 'dashboard', label: '工作台', icon: '◈' },
     { route: 'command', label: '命令台', icon: '⌘' },
-    { divider: '办公' },
-    { route: 'office', label: '三维办公场景', icon: '◇' },
+    { route: 'cases', label: '案卷', icon: '▦' },
+    { route: 'approvals', label: '审批与确认', icon: '⛨' },
+    { route: 'replay', label: '任务回放', icon: '↺' },
+    { route: 'files', label: '文件', icon: '▣' },
     { route: 'minutes', label: '纪要中心', icon: '▤' },
     { route: 'mail', label: '邮件', icon: '✉' },
     { route: 'calendar', label: '日历', icon: '▦' },
     { route: 'contacts', label: '通讯录', icon: '☏' },
-    { route: 'files', label: '文件', icon: '▣' },
-    { divider: '安全' },
-    { route: 'approvals', label: '审批与确认', icon: '⛨' },
+    { route: 'office', label: '办公现场', icon: '◇' },
+  ];
+  const CAPABILITY_PAGES = [
+    { route: 'assistant', label: '办公助手', icon: '✦', assistant: true },
     { route: 'device', label: '设备', icon: '◉' },
     { route: 'governance', label: '治理审计', icon: '◎' },
-    { route: 'replay', label: '任务回放', icon: '↺' },
-    { divider: '演示' },
     { route: 'demo', label: '演示场景', icon: '▶' },
   ];
   const TITLES = {
-    dashboard: '工作台', command: '命令台', minutes: '纪要中心', mail: '邮件',
+    dashboard: '工作台', command: '命令台', cases: '案卷', minutes: '纪要中心', mail: '邮件',
     calendar: '日历', contacts: '通讯录', files: '文件', approvals: '审批与确认',
     device: '设备', governance: '治理审计', replay: '任务回放', demo: '演示场景', office: '三维办公场景',
   };
@@ -171,12 +172,119 @@
     errorText,
   };
 
+  function navHtml(items) {
+    return items.map((p) => (p.assistant
+      ? `<button class="nav-item" type="button" data-open-assistant><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></button>`
+      : `<a class="nav-item" href="#/${esc(p.route)}"><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></a>`
+    )).join('');
+  }
+
   function renderNav() {
-    const nav = document.getElementById('nav');
-    nav.innerHTML = PAGES.map((p) => {
-      if (p.divider) return `<div class="nav-divider">${esc(p.divider)}</div>`;
-      return `<a class="nav-item" href="#/${p.route}"><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></a>`;
-    }).join('');
+    const primary = document.getElementById('nav-primary');
+    if (primary) primary.innerHTML = navHtml(PRIMARY_PAGES);
+    const capability = document.getElementById('nav-capability');
+    if (capability) capability.innerHTML = navHtml(CAPABILITY_PAGES);
+    document.querySelectorAll('[data-open-assistant]').forEach((btn) => {
+      btn.addEventListener('click', () => openAssistant());
+    });
+  }
+
+  // ---------- 全局办公助手抽屉（只生成文字，不执行操作） ----------
+  const assistant = { messages: [], pending: false, error: '' };
+  let assistantVisible = false;
+
+  function renderAssistant() {
+    const log = document.getElementById('assistant-log');
+    const status = document.getElementById('assistant-status');
+    const send = document.getElementById('assistant-send');
+    if (!log || !status || !send) return;
+    const rows = assistant.messages.map((message) => (
+      `<div class="assistant-msg ${message.role}"><span class="assistant-role">${message.role === 'user' ? '你' : '助手'}</span><div>${esc(message.content)}</div></div>`
+    )).join('');
+    log.innerHTML = rows || '<div class="assistant-empty">问我怎么起草、精简、分条整理办公文字；任务执行请用「新建任务」。</div>';
+    if (assistant.pending) {
+      status.textContent = '正在生成…';
+      status.className = 'assistant-status busy';
+    } else if (assistant.error) {
+      status.textContent = assistant.error;
+      status.className = 'assistant-status error';
+    } else {
+      status.textContent = '';
+      status.className = 'assistant-status';
+    }
+    send.disabled = assistant.pending;
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function openAssistant() {
+    const drawer = document.getElementById('assistant-drawer');
+    const backdrop = document.getElementById('assistant-backdrop');
+    if (!drawer || !backdrop) return;
+    assistantVisible = true;
+    drawer.hidden = false;
+    backdrop.hidden = false;
+    renderAssistant();
+    document.getElementById('assistant-input')?.focus();
+  }
+
+  function closeAssistant() {
+    const drawer = document.getElementById('assistant-drawer');
+    const backdrop = document.getElementById('assistant-backdrop');
+    assistantVisible = false;
+    if (drawer) drawer.hidden = true;
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  async function sendAssistant() {
+    const input = document.getElementById('assistant-input');
+    if (!input || assistant.pending) return;
+    const content = String(input.value || '').trim();
+    if (!content) return;
+    if (content.length > 4000) {
+      assistant.error = '单条消息不能超过 4000 字。';
+      renderAssistant();
+      return;
+    }
+    assistant.messages.push({ role: 'user', content });
+    assistant.pending = true;
+    assistant.error = '';
+    input.value = '';
+    renderAssistant();
+    try {
+      const res = await API.post('/api/chat', {
+        messages: assistant.messages.slice(-20).map(({ role, content: text }) => ({ role, content: text })),
+      });
+      assistant.messages.push({ role: 'assistant', content: String(res.reply || '') });
+    } catch (err) {
+      assistant.error = errorText(err);
+    } finally {
+      assistant.pending = false;
+      renderAssistant();
+    }
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('safe-office.theme', theme); } catch { /* 隐私模式 */ }
+    const button = document.getElementById('theme-toggle');
+    if (button) button.textContent = theme === 'dark' ? '☀' : '◐';
+  }
+
+  function setConnection(ok) {
+    const el = document.getElementById('conn-status');
+    if (!el) return;
+    el.classList.toggle('down', !ok);
+    const text = el.querySelector('span:last-child');
+    if (text) text.textContent = ok ? '服务连接正常' : '服务连接异常';
+  }
+
+  async function checkHealth() {
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      setConnection(res.ok);
+    } catch {
+      setConnection(false);
+    }
   }
 
   function renderRoleOptions() {
@@ -263,7 +371,7 @@
       if (!state) { chainEl.innerHTML = '<h3>链状态</h3><div class="empty">加载中…</div>'; return; }
       chainEl.innerHTML = `<h3>链状态</h3>
         <div class="spread"><span class="sub-text">审计链</span>${state.audit && state.audit.verified ? '<span class="badge pass">校验通过</span>' : '<span class="badge block">异常</span>'}</div>
-        <div class="spread mt8"><span class="sub-text">条目</span><span class="mono">${esc(state.audit ? state.audit.count : 0)}</span></div>
+        <div class="spread mt8"><span class="sub-text">条目</span><span class="mono">${esc(state.counts ? state.counts.audit : 0)}</span></div>
         <div class="spread mt8"><span class="sub-text">待确认挑战</span><span class="mono">${esc(state.counts ? state.counts.pendingChallenges : 0)}</span></div>`;
     }
 
@@ -530,20 +638,62 @@
     fetch('/api/me', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((data) => {
       if (data && data.user) {
         store.authUser = data.user;
-        const label = document.getElementById('current-user');
         const who = data.user.displayName || data.user.username;
-        const meta = [data.user.department, data.user.jobTitle].filter(Boolean).join(' · ');
-        label.textContent = meta ? `${who}（${meta}）` : `${who}（${data.user.role}）`;
-        label.title = `${data.user.username} · ${data.user.role}`;
+        const meta = [data.user.department, data.user.jobTitle].filter(Boolean).join(' · ') || data.user.role;
+        const accountName = document.getElementById('account-name');
+        const accountRole = document.getElementById('account-role');
+        const avatar = document.getElementById('account-avatar');
+        if (accountName) accountName.textContent = who;
+        if (accountRole) accountRole.textContent = meta;
+        if (avatar) avatar.textContent = String(who).slice(0, 1).toUpperCase();
+        const label = document.getElementById('current-user');
+        label.textContent = data.user.username;
+        label.title = `${who} · ${data.user.role}`;
         label.hidden = false;
         document.getElementById('btn-logout').hidden = false;
         document.getElementById('btn-password').hidden = false;
       }
     }).catch(() => { /* ignore */ });
+
+    // 助手抽屉 / 主题 / 快捷键
+    document.getElementById('assistant-open')?.addEventListener('click', () => openAssistant());
+    document.getElementById('assistant-close')?.addEventListener('click', () => closeAssistant());
+    document.getElementById('assistant-backdrop')?.addEventListener('click', () => closeAssistant());
+    document.getElementById('assistant-form')?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      sendAssistant();
+    });
+    document.getElementById('assistant-input')?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        sendAssistant();
+      }
+    });
+    document.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (assistantVisible) closeAssistant();
+        else openAssistant();
+      } else if (event.key === 'Escape' && assistantVisible) {
+        closeAssistant();
+      }
+    });
+    document.getElementById('theme-toggle')?.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+    });
   }
 
   async function boot() {
+    try {
+      const savedTheme = localStorage.getItem('safe-office.theme');
+      applyTheme(savedTheme === 'dark' ? 'dark' : 'light');
+    } catch {
+      applyTheme('light');
+    }
     bindChrome();
+    checkHealth();
+    setInterval(checkHealth, 60 * 1000);
     if (!location.hash) history.replaceState(null, '', '#/dashboard');
     try {
       await ctx.refreshBootstrap();
@@ -560,8 +710,10 @@
       polling = true;
       try {
         await ctx.refreshState();
+        setConnection(true);
       } catch {
         store.offline = true;
+        setConnection(false);
         renderChrome();
       } finally {
         polling = false;

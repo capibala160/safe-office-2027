@@ -204,7 +204,7 @@ test('健康检查与版本', async (t) => {
   const { res, data } = await json(`${url}/api/health`);
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.version, '0.63.0');
+  assert.equal(data.version, '0.68.0');
 });
 
 test('静态首页与资源', async (t) => {
@@ -1307,4 +1307,57 @@ test('任务配额：按账号每小时限流，超限 429', async (t) => {
   assert.equal(data.ok, false);
   assert.equal(data.error.code, 'RATE_LIMITED');
   assert.match(data.error.message, /每小时最多 1 次/);
+});
+
+test('案卷报告 API：JSON / 文本导出与非法编号', async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', salt, hash },
+    { username: 'admin', role: '管理员', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const sample = started.service.getDemoSamples().find((entry) => entry.id === 'external-confirm');
+  await started.service.runCommand({
+    ...sample, operator: 'alice', caseId: 'CASE-API-1', caseTitle: 'API 案卷',
+  });
+  const login = await post(`${started.url}/api/login`, { username: 'alice', password: 'password123' });
+  const cookie = String(login.res.headers.get('set-cookie')).split(';')[0];
+
+  const detailRes = await fetch(`${started.url}/api/cases/CASE-API-1`, { headers: { Cookie: cookie } });
+  assert.equal(detailRes.status, 200);
+  const detail = await detailRes.json();
+  assert.equal(detail.summary.operations, 1);
+  assert.equal(detail.operations[0].caseId, 'CASE-API-1');
+  assert.ok(!detail.audit.some((entry) => entry.kind === '导出案卷报告'), '详情接口不写导出审计');
+
+  const res = await fetch(`${started.url}/api/cases/CASE-API-1/report`, { headers: { Cookie: cookie } });
+  assert.equal(res.status, 200);
+  const report = await res.json();
+  assert.equal(report.case.id, 'CASE-API-1');
+  assert.equal(report.case.title, 'API 案卷');
+  assert.equal(report.summary.operations, 1);
+  assert.ok(report.operations[0].operationHash);
+
+  const text = await fetch(`${started.url}/api/cases/CASE-API-1/report?format=text`, { headers: { Cookie: cookie } });
+  assert.equal(text.status, 200);
+  assert.match(text.headers.get('content-type'), /text\/plain/);
+  const body = await text.text();
+  assert.match(body, /案卷报告：API 案卷/);
+  assert.match(body, /不构成外部审计证明/);
+
+  const html = await fetch(`${started.url}/api/cases/CASE-API-1/report?format=html`, { headers: { Cookie: cookie } });
+  assert.equal(html.status, 200);
+  assert.match(html.headers.get('content-type'), /text\/html/);
+  assert.match(await html.text(), /案卷报告/);
+
+  const doc = await fetch(`${started.url}/api/cases/CASE-API-1/report?format=doc`, { headers: { Cookie: cookie } });
+  assert.equal(doc.status, 200);
+  assert.match(doc.headers.get('content-type'), /application\/msword/);
+  assert.match(doc.headers.get('content-disposition'), /attachment/);
+
+  const missing = await fetch(`${started.url}/api/cases/CASE-NONE/report`, { headers: { Cookie: cookie } });
+  assert.equal(missing.status, 404);
+  const invalid = await fetch(`${started.url}/api/cases/${encodeURIComponent('含 空格')}/report`, { headers: { Cookie: cookie } });
+  assert.equal(invalid.status, 400);
 });

@@ -47,10 +47,10 @@ const { createBoardHumanConfirm } = require('./board-human-confirm.cjs');
 const { verifyOperation, PROTOCOL_ACTIONS, sha256Hex, sealOperation } = require('./operation.cjs');
 const { buildReport } = require('./report.cjs');
 const {
-  loadPolicies, resolvePolicy, policyHash, snapshotPolicy, envFallbackPolicy,
+  loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.63.0';
+const VERSION = '0.68.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -3061,6 +3061,96 @@ class ConsoleService {
     const counts = {};
     for (const o of all) counts[o.state] = (counts[o.state] || 0) + 1;
     return { items: filtered.map((/** @type {any} */ o) => this._operationView(o)), counts };
+  }
+
+  /**
+   * 案卷基础数据：按 caseId 汇总当前账号可见的操作（不写导出审计）。
+   * @param {any} caseId
+   * @param {{ actor?: string | null, role?: string | null }} [options]
+   */
+  _caseReportBase(caseId, { actor = null, role = null } = {}) {
+    const id = String(caseId || '').trim();
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+      throw new ConsoleError('BAD_REQUEST', 'caseId 只能包含字母/数字/._-，且不超过 64 位', 400);
+    }
+    const matched = this.store.listOperations().filter((/** @type {any} */ o) => {
+      if (!this._operationVisible(o, actor, role)) return false;
+      const meta = this.operationMeta.get(o.operationId) || {};
+      return meta.caseId === id;
+    });
+    if (!matched.length) throw new ConsoleError('NOT_FOUND', '案卷不存在或当前账号不可见', 404);
+    const operations = matched.map((/** @type {any} */ o) => this._operationView(o));
+    const title = (this.operationMeta.get(matched[0].operationId) || {}).caseTitle || id;
+    /** @type {Record<string, number>} */
+    const counts = {};
+    for (const operation of matched) counts[operation.state] = (counts[operation.state] || 0) + 1;
+    return {
+      case: { id, title },
+      summary: {
+        caseId: id,
+        caseTitle: title,
+        generatedAt: this._iso(),
+        generatedBy: actor || null,
+        operations: matched.length,
+        counts,
+        pending: counts.frozen || 0,
+        executed: counts.executed || 0,
+      },
+      operations,
+      operationIds: new Set(matched.map((/** @type {any} */ o) => o.operationId)),
+      runIds: new Set(matched
+        .map((/** @type {any} */ o) => (this.operationMeta.get(o.operationId) || {}).runId)
+        .filter(Boolean)),
+    };
+  }
+
+  /** @param {Set<string>} operationIds @param {Set<string>} runIds @param {string} caseId */
+  _caseAudit(operationIds, runIds, caseId) {
+    return this.audit.entries
+      .filter((/** @type {any} */ entry) => {
+        const detail = entry.detail || {};
+        return (detail.operationId && operationIds.has(detail.operationId))
+          || (detail.runId && runIds.has(detail.runId))
+          || detail.caseId === caseId;
+      })
+      .slice(-500)
+      .map((/** @type {any} */ entry) => this._auditEntryView(entry));
+  }
+
+  /**
+   * 案卷详情：不写导出审计，供页面查看。
+   * @param {any} caseId
+   * @param {{ actor?: string | null, role?: string | null }} [options]
+   */
+  getCaseDetail(caseId, options = {}) {
+    const base = this._caseReportBase(caseId, options);
+    return {
+      ok: true,
+      case: base.case,
+      summary: base.summary,
+      operations: base.operations,
+      audit: this._caseAudit(base.operationIds, base.runIds, base.case.id),
+    };
+  }
+
+  /**
+   * 案卷报告：在详情基础上写「导出案卷报告」审计。
+   * 不返回正文/附件内容，只给标识、状态、策略与哈希。
+   * @param {any} caseId
+   * @param {{ actor?: string | null, role?: string | null }} [options]
+   */
+  getCaseReport(caseId, { actor = null, role = null } = {}) {
+    const base = this._caseReportBase(caseId, { actor, role });
+    this.auditAction(actor, '导出案卷报告', {
+      caseId: base.case.id, operations: base.summary.operations,
+    });
+    return {
+      ok: true,
+      case: base.case,
+      summary: base.summary,
+      operations: base.operations,
+      audit: this._caseAudit(base.operationIds, base.runIds, base.case.id),
+    };
   }
 
   // 导出已批准操作的正文：导出前重算冻结记录，保证"导出的就是被批准的那一份"

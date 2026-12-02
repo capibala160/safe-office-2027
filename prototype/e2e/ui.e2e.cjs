@@ -1192,3 +1192,46 @@ test('UI 工作台对话：未配置真实模型时禁用发送并说明原因',
   await page.locator('#dash-chat-hint').getByText(/未配置真实模型/).waitFor();
   assert.equal(await page.locator('#dash-chat-quick').isVisible(), false);
 });
+
+test('UI 案卷：按案卷汇总操作并可跳转审批', { timeout: 45000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', salt, hash },
+    { username: 'admin', role: '管理员', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const sample = started.service.getDemoSamples().find((entry) => entry.id === 'external-confirm');
+  await started.service.runCommand({
+    ...sample, operator: 'author', caseId: 'CASE-E2E-1', caseTitle: 'E2E 案卷',
+  });
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  await page.goto(started.url);
+  await page.fill('#username', 'admin');
+  await page.fill('#password', 'password123');
+  await page.click('#submit');
+  await page.waitForSelector('#current-user:not([hidden])');
+  await page.waitForSelector('[data-dash-case="CASE-E2E-1"]');
+  assert.match(await page.locator('.studio-recent-cases').innerText(), /E2E 案卷/);
+  await page.goto(`${started.url}/#/cases`);
+  await page.waitForSelector('.studio-case-card');
+  assert.match(await page.locator('.studio-case-card').first().innerText(), /E2E 案卷/);
+  assert.match(await page.locator('.studio-case-card').first().innerText(), /CASE-E2E-1/);
+  assert.equal(await page.locator('[data-case-export]').count(), 2, '案卷卡应提供 JSON/TXT 导出');
+  assert.equal(await page.locator('[data-case-print]').count(), 1, '案卷卡应提供打印预览');
+  assert.equal(await page.locator('[data-case-word]').count(), 1, '案卷卡应提供 Word 导出');
+  await page.click('[data-case-status="executed"]');
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('当前状态下没有案卷'));
+  await page.click('[data-case-status="frozen"]');
+  await page.waitForSelector('.studio-case-card');
+  await page.click('[data-case-detail="CASE-E2E-1"]');
+  await page.waitForSelector('.studio-case-actions');
+  assert.match(await page.locator('#view').innerText(), /E2E 案卷/);
+  assert.equal(await page.locator('#view .op-card').count(), 1, '案卷详情展示操作卡');
+  await page.locator('#view a[href="#/cases"]').first().click();
+  await page.waitForSelector('.studio-case-card');
+  await page.click('[data-case-view="CASE-E2E-1"]');
+  await page.waitForURL(/#\/approvals/);
+  assert.equal(await page.inputValue('#case-filter'), 'CASE-E2E-1');
+});
