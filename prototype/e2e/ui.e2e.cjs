@@ -118,6 +118,43 @@ test('UI 企业邮件：串行模式按级别逐级批准', { timeout: 60000 }, 
   assert.equal(started.service.mailer.calls.length, 1);
 });
 
+test('UI 三维办公：安全态势摘要遵循当前账号的操作可见范围', { timeout: 45000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', salt, hash },
+    { username: 'bob', role: '员工', salt, hash },
+    { username: 'admin', role: '管理员', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const sample = started.service.getDemoSamples().find((entry) => entry.id === 'external-confirm');
+  const run = await started.service.runCommand({ ...sample, operator: 'bob' });
+  assert.equal(run.operations.length, 1);
+
+  const browser = await launch(t);
+  const employeePage = await browser.newPage();
+  await employeePage.goto(started.url);
+  await employeePage.fill('#username', 'alice');
+  await employeePage.fill('#password', 'password123');
+  await employeePage.click('#submit');
+  await employeePage.waitForSelector('#current-user:not([hidden])');
+  await employeePage.goto(`${started.url}/#/office`);
+  await employeePage.waitForFunction(() => document.querySelector('[data-security-approvals]')?.textContent === '0');
+  assert.equal(await employeePage.locator('.office-security-layer a[href="#/approvals"]').count(), 1);
+  await employeePage.locator('select[data-office-employee="0"]').selectOption('away');
+  assert.equal(await employeePage.locator('.office-employee').first().locator('.office-status').textContent(), '暂离');
+
+  const adminPage = await browser.newPage();
+  await adminPage.goto(started.url);
+  await adminPage.fill('#username', 'admin');
+  await adminPage.fill('#password', 'password123');
+  await adminPage.click('#submit');
+  await adminPage.waitForSelector('#current-user:not([hidden])');
+  await adminPage.goto(`${started.url}/#/office`);
+  await adminPage.waitForFunction(() => document.querySelector('[data-security-approvals]')?.textContent === '1');
+  assert.equal(await adminPage.locator('.office-security-indicator').textContent(), '风险态势正常');
+});
+
 test('UI：企业邮件停发、刷新与恢复', { timeout: 30000 }, async (t) => {
   const { salt, hash } = hashPassword('password123');
   const auth = new AuthService({ users: [{ username: 'reviewer', role: '管理员', salt, hash }] });

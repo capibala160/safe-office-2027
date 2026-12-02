@@ -147,8 +147,14 @@ function createSerialActuator({
         if (done) return;
         done = true;
         if (err && typeof err === 'object') err.commandSent = sent;
-        try { if (typeof port.close === 'function') port.close(() => {}); } catch { /* ignore */ }
-        if (err) reject(err); else resolve(result);
+        const settle = () => { if (err) reject(err); else resolve(result); };
+        // 必须等 close 回调后再返回，否则下一轮立刻重开同一端口会 Access denied
+        try {
+          if (typeof port.close === 'function') port.close(() => settle());
+          else settle();
+        } catch {
+          settle();
+        }
       };
       const timer = setTimeout(() => finish(Object.assign(new Error('等待设备 ACK 超时'), { code: 'ACTUATOR_TIMEOUT' })), timeoutMs);
       timer.unref?.();

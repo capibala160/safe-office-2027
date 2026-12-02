@@ -15,6 +15,47 @@
   background: radial-gradient(ellipse at 48% 44%, #344c6a 0%, #202f48 52%, #152139 100%);
 }
 
+.office-security-layer {
+  position: absolute;
+  z-index: 1;
+  top: 12px;
+  left: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.office-security-indicator,
+.office-security-link {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid #ffffff33;
+  border-radius: 9px;
+  background: #142238eF;
+  color: #edf5ff;
+  font-size: 12px;
+  line-height: 1.2;
+  box-shadow: 0 4px 16px #07132455;
+}
+
+.office-security-indicator { pointer-events: auto; text-decoration: none; }
+.office-security-indicator:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.office-security-indicator::before { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; content: ''; }
+.office-security-indicator.clear::before { background: #4ade80; }
+.office-security-indicator.alert::before { background: #fb7185; box-shadow: 0 0 0 3px #fb718533; }
+.office-security-indicator.unavailable { color: #cbd5e1; }
+.office-security-link { pointer-events: auto; text-decoration: none; transition: background .15s ease, border-color .15s ease; }
+.office-security-link.disabled { color: #94a3b8; }
+.office-security-link:hover, .office-security-link:focus-visible { border-color: #93c5fd; background: #1e3a5a; }
+.office-security-link:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.office-security-link strong { color: #fff; font-size: 14px; }
+
 .office-stage canvas {
   display: block;
   width: 100%;
@@ -46,6 +87,58 @@
 .office-legend li:nth-child(3)::before { background: #ede6f5; }
 .office-legend li:nth-child(4)::before { background: #f7ead9; }
 
+.office-roster {
+  padding: 16px 18px;
+  border-top: 1px solid var(--line);
+  background: #f8fafc;
+}
+
+.office-roster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.office-roster-head h2 { margin: 0; font-size: 15px; }
+.office-roster-head > span { color: var(--sub); font-size: 12px; }
+
+.office-employee-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.office-employee {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.office-employee-dot { grid-row: 1 / span 2; width: 10px; height: 10px; border-radius: 50%; background: var(--employee-color); }
+.office-employee-info { display: flex; grid-column: 2; flex-direction: column; gap: 2px; min-width: 0; }
+.office-employee-info strong { font-size: 13px; }
+.office-employee-info > span { overflow: hidden; color: var(--sub); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.office-status { padding: 4px 7px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.office-status-control { grid-column: 2 / -1; justify-self: end; }
+.office-status-control select { min-height: 32px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); font: inherit; font-size: 12px; }
+.office-status-control select:focus-visible { outline: 2px solid #4d8bd2; outline-offset: 2px; }
+.office-status-working { color: #166534; background: #dcfce7; }
+.office-status-personal { color: #9a3412; background: #ffedd5; }
+.office-status-meeting { color: #1d4ed8; background: #dbeafe; }
+.office-status-break { color: #7e22ce; background: #f3e8ff; }
+.office-status-collaborate { color: #9a3412; background: #ffedd5; }
+
 .office-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -65,4 +158,6 @@
 
 @media (max-width: 480px) {
   .office-stage canvas { height: 290px; }
+  .office-roster { padding: 14px 12px; }
+  .office-employee-list { grid-template-columns: 1fr; }
 }

@@ -61,6 +61,13 @@
     );
   }
 
+  const statusOptions = [
+    { value: 'working', label: '专注办公', kind: 'working' },
+    { value: 'meeting', label: '会议中', kind: 'meeting' },
+    { value: 'meal', label: '用餐', kind: 'personal' },
+    { value: 'rest', label: '休息', kind: 'break' },
+    { value: 'away', label: '暂离', kind: 'personal' },
+  ];
   const people = [
     { colors: ['#86a9ff', '#4979ef', '#3455b4'], speed: 1.22, offset: 1.5,
       stops: [[-1.35, -3.25], [-1.35, 0.05], [1.35, 0.05], [1.35, -3.18]] },
@@ -70,7 +77,7 @@
       stops: [[-5.28, 0.14], [-0.38, 0.14], [-0.38, -3.25]] },
     { colors: ['#e2baff', '#b481eb', '#8558bb'], speed: 0.99, offset: 6,
       stops: [[5.24, 1.04], [2.1, 1.04], [2.1, -0.87], [4.98, -0.87]] },
-  ].map((person) => {
+  ].map((person, index) => {
     const loop = person.stops.concat(person.stops.slice(1, -1).reverse());
     const segments = loop.map(([fromX, fromZ], index) => {
       const [toX, toZ] = loop[(index + 1) % loop.length];
@@ -79,8 +86,23 @@
       const distance = Math.hypot(deltaX, deltaZ);
       return { fromX, fromZ, deltaX, deltaZ, distance };
     });
-    return { ...person, segments, length: segments.reduce((total, segment) => total + segment.distance, 0) };
+    return {
+      ...person,
+      name: `员工 ${String(index + 1).padStart(2, '0')}`,
+      status: statusOptions[index % statusOptions.length].value,
+      segments,
+      length: segments.reduce((total, segment) => total + segment.distance, 0),
+    };
   });
+
+  function employeeStatus(person, position) {
+    const { xPos, zPos } = position;
+    const location = zPos < 0.5 && xPos >= 0 ? '会议室'
+      : zPos >= 0.5 && xPos < 0 ? '休息区'
+        : zPos >= 0.5 ? '前台' : '开放工位';
+    const status = statusOptions.find((item) => item.value === person.status);
+    return { place: location, ...status };
+  }
 
   function locate(person, elapsed) {
     let remaining = (elapsed * person.speed + person.offset) % person.length;
@@ -195,15 +217,28 @@
     faces.forEach(({ points, color }) => paint(points, color));
   }
 
-  function mount(root) {
+  function mount(root, { state = null, refresh = null, canReadApprovals = true, canReadGovernance = true } = {}) {
     const scene = document.createElement('section');
     scene.className = 'office-scene';
     scene.innerHTML = `
       <div class="office-stage">
         <canvas tabindex="0" aria-label="可旋转的三维办公楼层" aria-describedby="office-controls-help"></canvas>
+        <section class="office-security-layer" aria-label="安全态势叠加">
+          ${canReadGovernance
+    ? '<a class="office-security-indicator" data-security-indicator href="#/governance" role="status">正在读取安全态势…</a>'
+    : '<div class="office-security-indicator" data-security-indicator role="status">正在读取安全态势…</div>'}
+          ${canReadApprovals
+    ? '<a class="office-security-link" href="#/approvals">待审批 <strong data-security-approvals>—</strong></a>'
+    : '<span class="office-security-link disabled" aria-disabled="true">待审批 <strong data-security-approvals>—</strong></span>'}
+          <a class="office-security-link" href="#/device">设备待确认 <strong data-security-challenges>—</strong></a>
+        </section>
         <p class="office-unavailable" hidden>当前浏览器无法绘制三维办公场景。</p>
         <ul class="office-legend" aria-label="办公区域">${floor.map((area) => `<li>${area[5]}</li>`).join('')}</ul>
       </div>
+      <section class="office-roster" aria-live="polite" aria-label="场景模拟员工工作状态">
+        <div class="office-roster-head"><h2>员工工作状态</h2><span>场景状态 · 仅用于楼层展示</span></div>
+        <ul class="office-employee-list"></ul>
+      </section>
       <div class="office-toolbar">
         <div class="btn-row" aria-label="场景控制">
           <button class="btn" type="button" data-office="play">暂停走动</button>
@@ -228,6 +263,7 @@
 
     const play = scene.querySelector('[data-office="play"]');
     const particleButton = scene.querySelector('[data-office="particles"]');
+    const employeeList = scene.querySelector('.office-employee-list');
     let playing = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let effectsEnabled = playing;
     let particles = [];
@@ -238,6 +274,68 @@
     let previous = null;
     let frame = 0;
     let drag = null;
+    let lastRosterUpdate = -Infinity;
+    let securityTimer = null;
+    const securityIndicator = scene.querySelector('[data-security-indicator]');
+
+    function updateSecurity(nextState) {
+      const risk = nextState && nextState.risk;
+      const counts = nextState && nextState.counts;
+      const pending = nextState && nextState.device && nextState.device.pending;
+      if (!risk || !counts || !Array.isArray(pending)) {
+        securityIndicator.textContent = '安全态势暂不可用';
+        securityIndicator.className = 'office-security-indicator unavailable';
+        scene.querySelector('[data-security-approvals]').textContent = '—';
+        scene.querySelector('[data-security-challenges]').textContent = '—';
+        return;
+      }
+      securityIndicator.textContent = risk.frozen ? '风险冻结 · 需要复核' : '风险态势正常';
+      securityIndicator.className = `office-security-indicator ${risk.frozen ? 'alert' : 'clear'}`;
+      scene.querySelector('[data-security-approvals]').textContent = String(counts.pendingOperations || 0);
+      scene.querySelector('[data-security-challenges]').textContent = String(pending.length);
+    }
+
+    async function refreshSecurity() {
+      if (typeof refresh !== 'function') return;
+      try {
+        const nextState = await refresh();
+        if (!scene.isConnected) return;
+        updateSecurity(nextState);
+      } catch {
+        if (scene.isConnected) updateSecurity(null);
+      }
+    }
+
+    function updateRoster(force = false) {
+      if (!force && elapsed - lastRosterUpdate < 0.5) return;
+      lastRosterUpdate = elapsed;
+      people.forEach((person, index) => {
+        const location = employeeStatus(person, locate(person, elapsed));
+        const row = employeeList.children[index];
+        const badge = row.querySelector('.office-status');
+        row.querySelector('.office-employee-info > span').textContent = location.place;
+        badge.textContent = location.label;
+        badge.className = `office-status office-status-${location.kind}`;
+        row.querySelector('select').value = person.status;
+      });
+    }
+
+    function buildRoster() {
+      employeeList.innerHTML = people.map((person, index) => `<li class="office-employee">
+        <span class="office-employee-dot" data-employee-color="${person.colors[1]}"></span>
+        <span class="office-employee-info"><strong>${person.name}</strong><span></span></span>
+        <span class="office-status"></span>
+        <label class="office-status-control"><span class="sr-only">${person.name} 的场景状态</span>
+          <select data-office-employee="${index}" aria-label="设置${person.name}的场景状态">
+            ${statusOptions.map((option) => `<option value="${option.value}">${option.label}</option>`).join('')}
+          </select>
+        </label>
+      </li>`).join('');
+      // CSP 禁止内联 style：颜色通过 CSSOM 赋值
+      employeeList.querySelectorAll('[data-employee-color]').forEach((dot) => {
+        dot.style.setProperty('--employee-color', dot.dataset.employeeColor);
+      });
+    }
 
     function render() {
       const width = canvas.clientWidth;
@@ -250,6 +348,7 @@
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       draw(context, width, height, angle, zoom, elapsed);
+      updateRoster();
       for (const particle of particles) {
         const opacity = 1 - particle.age / particle.lifetime;
         const screenX = particle.originX + particle.velocityX * particle.age;
@@ -341,6 +440,14 @@
       const button = event.target.closest('button[data-office]');
       if (button) control(button.dataset.office);
     });
+    employeeList.addEventListener('change', (event) => {
+      const select = event.target.closest('select[data-office-employee]');
+      if (!select) return;
+      const person = people[Number(select.dataset.officeEmployee)];
+      if (!person || !statusOptions.some((option) => option.value === select.value)) return;
+      person.status = select.value;
+      updateRoster(true);
+    });
     canvas.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         if (!event.repeat) emitParticles(canvas.clientWidth / 2, canvas.clientHeight / 2, true);
@@ -385,11 +492,17 @@
       if (scene.isConnected) return;
       resize.disconnect();
       detach.disconnect();
+      if (securityTimer !== null) window.clearInterval(securityTimer);
       cancelAnimationFrame(frame);
     });
     detach.observe(root, { childList: true });
     play.textContent = playing ? '暂停走动' : '继续走动';
     particleButton.setAttribute('aria-pressed', String(effectsEnabled));
+    buildRoster();
+    updateRoster(true);
+    updateSecurity(state);
+    refreshSecurity();
+    securityTimer = window.setInterval(refreshSecurity, 30_000);
     render();
     syncFrame();
   }

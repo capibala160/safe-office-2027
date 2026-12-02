@@ -2856,9 +2856,15 @@
     });
   }
 
-  function office(root) {
-    root.innerHTML = page('三维办公场景', '查看办公楼层布局，观察虚拟人物在各区域之间走动。');
-    window.OfficeScene.mount(root);
+  function office(root, c) {
+    root.innerHTML = page('三维办公场景', '查看楼层布局、场景模拟员工的位置，并查看当前账号可见的安全待办。');
+    const role = c.store.bootstrap?.authUser?.role;
+    window.OfficeScene.mount(root, {
+      state: c.store.state || null,
+      refresh: () => c.refreshState(),
+      canReadApprovals: !role || ['员工', '管理员', '审计员', '设备助手'].includes(role),
+      canReadGovernance: !role || ['员工', '管理员', '审计员'].includes(role),
+    });
   }
 
   window.Views = {

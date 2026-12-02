@@ -273,3 +273,21 @@ test('执行器：继电器模式下非门锁设备 unlock 直接拒绝，且不
   );
   assert.equal(writes, 0, '被拒绝时不应向板子发任何执行帧');
 });
+
+test('执行器：等待串口 close 完成后再返回，避免下一轮 Access denied', async () => {
+  const key = Buffer.alloc(32, 9);
+  const port = fakePort({ key, pin: 12, level: 1 });
+  let closed = false;
+  port.close = (cb) => {
+    setTimeout(() => {
+      closed = true;
+      if (cb) cb();
+    }, 30);
+  };
+  const actuator = createSerialActuator({
+    portPath: 'COM-TEST', key, openSerial: () => port,
+  });
+  const ack = await actuator.send(12, 1);
+  assert.equal(ack.status, 0);
+  assert.equal(closed, true, 'send 必须在 close 回调完成后才 resolve');
+});
