@@ -1,6 +1,11 @@
 'use strict';
 // 案卷报告文本渲染：只输出摘要与可核对字段，不复制正文，便于归档与复核。
 
+/** @param {any} status @returns {string} */
+function caseStatusLabel(status) {
+  return status === 'closed' ? '已结案' : status === 'archived' ? '已归档' : '进行中';
+}
+
 /** @param {any} report @returns {string} */
 function renderCaseReport(report) {
   const summary = report.summary || {};
@@ -8,6 +13,8 @@ function renderCaseReport(report) {
   const lines = [
     `案卷报告：${report.case?.title || '未命名案卷'}`,
     `案卷编号：${report.case?.id || '—'}`,
+    `案卷状态：${caseStatusLabel(report.case?.status)}`,
+    `负责人：${report.case?.owner || '—'} · 部门：${report.case?.department || '—'} · 密级：${report.case?.level || '—'}`,
     `生成时间：${summary.generatedAt || '—'}`,
     `生成人：${summary.generatedBy || '—'}`,
     `操作总数：${summary.operations || 0}`,
@@ -44,7 +51,7 @@ function renderCaseReport(report) {
   lines.push('三、边界');
   lines.push('- 本报告为系统导出，状态以导出时点为准，不构成外部审计证明。');
   lines.push('- 报告不包含邮件正文/附件内容，仅保留可核对标识与哈希。');
-  lines.push('- 案卷是操作标签维度，不是独立权限实体；可见范围与操作可见范围一致。');
+  lines.push('- 案卷状态（进行中/已结案/已归档）来自案卷记录；可见范围仍按操作可见性收敛。');
   return `${lines.join('\n')}\n`;
 }
 
@@ -105,7 +112,7 @@ function renderCaseReportHtml(report) {
 </head>
 <body>
   <div class="brand"><h1>案卷报告 · ${escapeHtml(report.case?.title || '未命名案卷')}</h1><small>安全智慧办公 · 系统导出</small></div>
-  <div class="muted">案卷编号 ${escapeHtml(report.case?.id || '—')} · 生成时间 ${escapeHtml(summary.generatedAt || '—')} · 生成人 ${escapeHtml(summary.generatedBy || '—')}</div>
+  <div class="muted">案卷编号 ${escapeHtml(report.case?.id || '—')} · 案卷状态 ${escapeHtml(caseStatusLabel(report.case?.status))} · 负责人 ${escapeHtml(report.case?.owner || '—')} · 部门 ${escapeHtml(report.case?.department || '—')} · 生成时间 ${escapeHtml(summary.generatedAt || '—')} · 生成人 ${escapeHtml(summary.generatedBy || '—')}</div>
   <div class="meta">
     <div><span>操作总数</span><strong>${escapeHtml(summary.operations || 0)}</strong></div>
     <div><span>待审批</span><strong>${escapeHtml(counts.frozen || 0)}</strong></div>
@@ -116,7 +123,7 @@ function renderCaseReportHtml(report) {
   <table><thead><tr><th>操作</th><th>动作/状态</th><th>目标/主题</th><th>密级</th><th>发起人/时间</th><th>策略</th><th>operationHash</th></tr></thead><tbody>${rows || '<tr><td colspan="7" class="muted">无操作</td></tr>'}</tbody></table>
   <h2>审计</h2>
   <table><thead><tr><th>序号</th><th>事件</th><th>操作人</th><th>时间</th></tr></thead><tbody>${auditRows || '<tr><td colspan="4" class="muted">无审计</td></tr>'}</tbody></table>
-  <div class="foot">本报告为系统导出，状态以导出时点为准，不构成外部审计证明；报告不含邮件正文与附件内容。案卷是操作标签维度，可见范围与操作可见范围一致。</div>
+  <div class="foot">本报告为系统导出，状态以导出时点为准，不构成外部审计证明；报告不含邮件正文与附件内容。案卷状态来自案卷记录，可见范围仍按操作可见性收敛。</div>
   <p class="no-print muted">可直接用浏览器「打印 → 另存为 PDF」；Word 打开本文件也可保留表格。</p>
 </body>
 </html>

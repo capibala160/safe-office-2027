@@ -126,6 +126,25 @@ class OperationStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_auto_replies_created ON auto_replies(created_at);
+      CREATE TABLE IF NOT EXISTS cases (
+        case_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        owner TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        level TEXT NOT NULL DEFAULT '内部',
+        tags TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT,
+        closed_by TEXT,
+        close_note TEXT NOT NULL DEFAULT '',
+        archived_at TEXT,
+        archived_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
     `);
     // 旧库补列：v0.31 之前的 operations 表没有 created_by
     const columns = this.db.prepare('PRAGMA table_info(operations)').all().map((c) => c.name);
@@ -245,6 +264,78 @@ class OperationStore {
   listOperations() {
     return this.db.prepare('SELECT * FROM operations ORDER BY created_at ASC, operation_id ASC')
       .all().map((row) => this._rowToOperation(row));
+  }
+
+  // ---------- cases（案卷实体，v0.74） ----------
+  /** @param {any} row @returns {any} */
+  _rowToCase(row) {
+    if (!row) return null;
+    return {
+      caseId: row.case_id,
+      title: row.title,
+      description: row.description || '',
+      status: row.status,
+      owner: row.owner || '',
+      department: row.department || '',
+      level: row.level || '内部',
+      tags: parseJson(row.tags, []),
+      createdBy: row.created_by || '',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      closedAt: row.closed_at === null ? null : row.closed_at,
+      closedBy: row.closed_by === null ? null : row.closed_by,
+      closeNote: row.close_note || '',
+      archivedAt: row.archived_at === null ? null : row.archived_at,
+      archivedBy: row.archived_by === null ? null : row.archived_by,
+    };
+  }
+
+  /** @param {any} record @returns {any} */
+  insertCase(record) {
+    this.db.prepare(`
+      INSERT INTO cases (
+        case_id, title, description, status, owner, department, level, tags,
+        created_by, created_at, updated_at, closed_at, closed_by, close_note,
+        archived_at, archived_by
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      record.caseId, record.title, record.description || '', record.status || 'active',
+      record.owner || '', record.department || '', record.level || '内部',
+      JSON.stringify(record.tags || []), record.createdBy || '',
+      record.createdAt, record.updatedAt || record.createdAt,
+      record.closedAt || null, record.closedBy || null, record.closeNote || '',
+      record.archivedAt || null, record.archivedBy || null,
+    );
+    return this.getCase(record.caseId);
+  }
+
+  /** @param {string} caseId @returns {any} */
+  getCase(caseId) {
+    return this._rowToCase(this.db.prepare('SELECT * FROM cases WHERE case_id = ?').get(String(caseId)));
+  }
+
+  listCases() {
+    return this.db.prepare('SELECT * FROM cases ORDER BY updated_at DESC, case_id ASC')
+      .all().map((row) => this._rowToCase(row));
+  }
+
+  /** @param {any} record @returns {any} */
+  updateCase(record) {
+    this.db.prepare(`
+      UPDATE cases
+         SET title = ?, description = ?, status = ?, owner = ?, department = ?, level = ?,
+             tags = ?, updated_at = ?, closed_at = ?, closed_by = ?, close_note = ?,
+             archived_at = ?, archived_by = ?
+       WHERE case_id = ?
+    `).run(
+      record.title, record.description || '', record.status || 'active',
+      record.owner || '', record.department || '', record.level || '内部',
+      JSON.stringify(record.tags || []), record.updatedAt,
+      record.closedAt || null, record.closedBy || null, record.closeNote || '',
+      record.archivedAt || null, record.archivedBy || null,
+      record.caseId,
+    );
+    return this.getCase(record.caseId);
   }
 
   /** @param {string} operationId @param {string} next @param {{confirmationId?: string|null, deviceId?: string|null, result?: any}} [options] */

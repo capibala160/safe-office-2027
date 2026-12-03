@@ -1285,13 +1285,43 @@ test('UI 案卷：按案卷汇总操作并可跳转审批', { timeout: 45000 }, 
   assert.equal(await page.locator('[data-case-print]').count(), 1, '案卷卡应提供打印预览');
   assert.equal(await page.locator('[data-case-word]').count(), 1, '案卷卡应提供 Word 导出');
   await page.click('[data-case-status="executed"]');
-  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('当前状态下没有案卷'));
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('当前筛选下没有案卷'));
   await page.click('[data-case-status="frozen"]');
   await page.waitForSelector('.studio-case-card');
   await page.click('[data-case-detail="CASE-E2E-1"]');
   await page.waitForSelector('.studio-case-actions');
   assert.match(await page.locator('#view').innerText(), /E2E 案卷/);
+  assert.match(await page.locator('#view .studio-case-status').first().innerText(), /进行中/);
   assert.equal(await page.locator('#view .op-card').count(), 1, '案卷详情展示操作卡');
+  await page.locator('#view a[href="#/cases"]').first().click();
+  await page.waitForSelector('.studio-case-card');
+
+  // v0.74：新建空案卷并走结案 → 重开 → 归档
+  await page.click('#case-create-toggle');
+  await page.fill('#case-new-id', 'CASE-E2E-NEW');
+  await page.fill('#case-new-title', 'E2E 新建案卷');
+  await page.click('#case-create-submit');
+  await page.waitForSelector('[data-case-detail="CASE-E2E-NEW"]');
+  assert.match(
+    await page.locator('[data-case-detail="CASE-E2E-NEW"]').locator('xpath=ancestor::article').innerText(),
+    /进行中/,
+  );
+  await page.click('[data-case-detail="CASE-E2E-NEW"]');
+  await page.waitForSelector('.studio-case-actions');
+  assert.equal(await page.locator('#view .op-card').count(), 0, '新案卷没有操作');
+  await page.click('[data-case-close]');
+  await page.fill('#case-close-note', 'E2E 结案');
+  await page.click('#case-close-submit');
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('已结案'));
+  await page.click('[data-case-reopen]');
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('进行中'));
+  await page.click('[data-case-close]');
+  await page.click('#case-close-submit');
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('已结案'));
+  await page.click('[data-case-archive]');
+  await page.waitForFunction(() => document.querySelector('#view')?.innerText.includes('已归档'));
+  assert.match(await page.locator('#view').innerText(), /E2E 结案/, '结案备注保留在详情');
+
   await page.locator('#view a[href="#/cases"]').first().click();
   await page.waitForSelector('.studio-case-card');
   await page.click('[data-case-view="CASE-E2E-1"]');

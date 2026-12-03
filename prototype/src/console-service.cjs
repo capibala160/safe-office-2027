@@ -50,7 +50,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.73.1';
+const VERSION = '0.74.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -2222,6 +2222,7 @@ class ConsoleService {
    */
   startCommand(input = {}) {
     this._normalizeCommandInput(input); // 参数错误立刻 400，不进队列
+    this._assertCaseOpen(input);        // 已结案/已归档案卷：立刻 409，不等执行
     this._checkQueueCapacity();
     const runId = `RUN-${++this.seq}`;
     /** @type {any} */
@@ -2481,6 +2482,15 @@ class ConsoleService {
     const options = this._normalizeCommandInput(input);
     const operator = input.operator ? String(input.operator).slice(0, 64) : null;
     const role = options.role;
+    const caseRecord = options.caseId ? this.store.getCase(options.caseId) : null;
+    const caseInfo = options.caseId
+      ? {
+        id: options.caseId,
+        title: caseRecord ? caseRecord.title : (options.caseTitle || options.caseId),
+        status: caseRecord ? caseRecord.status : 'new',
+        blocked: caseRecord ? ['closed', 'archived'].includes(caseRecord.status) : false,
+      }
+      : null;
     const roleTools = this.toolRegistry.toolsForRole(role, this.policy);
     const requestedTools = options.tools === null ? roleTools.slice() : options.tools;
     const requestedDocs = options.documentIds === null ? roleDocIds(role) : options.documentIds;
@@ -2560,6 +2570,7 @@ class ConsoleService {
       ok: true,
       previewOnly: true,
       role,
+      case: caseInfo,
       tools: toolDetails,
       docs,
       deniedTools,
@@ -2802,6 +2813,68 @@ class ConsoleService {
   }
 
   /**
+   * 异步提交前先挡住已结案/已归档案卷：不要等排队执行完才在任务里报错。
+   * @param {any} input
+   */
+  _assertCaseOpen(input = {}) {
+    const id = input.caseId ? String(input.caseId).trim().slice(0, 64) : '';
+    if (!id) return;
+    const record = this.store.getCase(id);
+    if (!record) return;
+    if (record.status === 'archived') {
+      throw new ConsoleError('CONFLICT', `案卷 ${id} 已归档，不能新增操作`, 409);
+    }
+    if (record.status === 'closed') {
+      throw new ConsoleError('CONFLICT', `案卷 ${id} 已结案，请先重开再新增操作`, 409);
+    }
+  }
+
+  /**
+   * 命令携带案卷时：已结案/已归档拒绝；未建档则自动建档（标题取表单或编号）。
+   * @param {any} options
+   * @param {any} operator
+   */
+  _prepareCommandCase(options, operator) {
+    const id = options.caseId;
+    if (!id) return;
+    const record = this.store.getCase(id);
+    if (record) {
+      if (record.status === 'archived') {
+        throw new ConsoleError('CONFLICT', `案卷 ${id} 已归档，不能新增操作`, 409);
+      }
+      if (record.status === 'closed') {
+        throw new ConsoleError('CONFLICT', `案卷 ${id} 已结案，请先重开再新增操作`, 409);
+      }
+      // 实体标题优先：同一案卷在列表/报告/操作里名称一致
+      options.caseTitle = record.title;
+      return;
+    }
+    const title = options.caseTitle || id;
+    const profile = operator && this.mailUserInfo ? this.mailUserInfo(operator) : null;
+    const now = this._iso();
+    this.store.insertCase({
+      caseId: id,
+      title,
+      description: '',
+      status: 'active',
+      owner: operator || '',
+      department: (profile && profile.department) || '',
+      level: '内部',
+      tags: [],
+      createdBy: operator || '',
+      createdAt: now,
+      updatedAt: now,
+      closedAt: null,
+      closedBy: null,
+      closeNote: '',
+      archivedAt: null,
+      archivedBy: null,
+    });
+    this.auditAction(operator, '新建案卷', { caseId: id, title, status: 'active', auto: true });
+    options.caseTitle = title;
+  }
+
+  /**
    * @param {any} input
    * @param {any} [options]
    */
@@ -2814,6 +2887,7 @@ class ConsoleService {
     const auditStart = this.audit.entries.length;
     return this._withAuditActor(operator, async () => {
     if (operator) this.audit.append('操作者', { operator, runId });
+    this._prepareCommandCase(options, operator);
     const { agent, token, deniedTools, deniedDocs } = this._issueAgentAndToken({
       ...options, command: options.command, operator,
     });
@@ -3207,32 +3281,190 @@ class ConsoleService {
     return { items: filtered.map((/** @type {any} */ o) => this._operationView(o)), counts };
   }
 
+  // ---------- 案卷实体（v0.74）：建档 / 编辑 / 结案 / 重开 / 归档 ----------
+  /** @param {any} value */
+  _normalizeCaseId(value) {
+    const id = String(value || '').trim();
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
+      throw new ConsoleError('BAD_REQUEST', 'caseId 只能包含字母/数字/._-，且不超过 64 位', 400);
+    }
+    return id;
+  }
+
+  /** @param {any} record @param {any} actor @param {any} role */
+  _caseRecordVisible(record, actor, role) {
+    if (!actor) return true;
+    if (this._canSeeAllOperations(role)) return true;
+    return record.owner === actor || record.createdBy === actor;
+  }
+
+  /** 按案卷聚合当前账号可见的操作（只统计有 caseId 的操作）。 */
+  /** @param {any} [actor] @param {any} [role] */
+  _caseAggregates(actor = null, role = null) {
+    /** @type {Map<string, any>} */
+    const groups = new Map();
+    for (const operation of this.store.listOperations()) {
+      if (!this._operationVisible(operation, actor, role)) continue;
+      const meta = this.operationMeta.get(operation.operationId) || {};
+      const id = meta.caseId;
+      if (!id) continue;
+      if (!groups.has(id)) {
+        groups.set(id, {
+          title: meta.caseTitle || id,
+          operations: 0, pending: 0, executed: 0, rejected: 0, failed: 0, latest: '',
+        });
+      }
+      const group = groups.get(id);
+      group.operations += 1;
+      if (operation.state === 'frozen') group.pending += 1;
+      else if (operation.state === 'executed') group.executed += 1;
+      else if (operation.state === 'rejected' || operation.state === 'expired') group.rejected += 1;
+      else if (operation.state === 'failed') group.failed += 1;
+      const at = operation.updatedAt || operation.createdAt || '';
+      if (at && at > group.latest) group.latest = at;
+    }
+    return groups;
+  }
+
+  /** @param {any} record @param {any} [aggregate] @param {boolean} [derived] */
+  _caseEntityView(record, aggregate = {}, derived = false) {
+    return {
+      id: record.caseId,
+      title: record.title,
+      description: record.description || '',
+      status: record.status || 'active',
+      owner: record.owner || '',
+      department: record.department || '',
+      level: record.level || '内部',
+      tags: Array.isArray(record.tags) ? record.tags : [],
+      createdBy: record.createdBy || '',
+      createdAt: record.createdAt || '',
+      updatedAt: record.updatedAt || '',
+      closedAt: record.closedAt || null,
+      closedBy: record.closedBy || null,
+      closeNote: record.closeNote || '',
+      archivedAt: record.archivedAt || null,
+      archivedBy: record.archivedBy || null,
+      operations: aggregate.operations || 0,
+      pending: aggregate.pending || 0,
+      executed: aggregate.executed || 0,
+      rejected: aggregate.rejected || 0,
+      failed: aggregate.failed || 0,
+      latest: aggregate.latest || record.updatedAt || record.createdAt || '',
+      derived: !!derived,
+    };
+  }
+
+  /** @param {any} input */
+  _normalizeCaseTags(input) {
+    if (input === undefined || input === null) return [];
+    const list = Array.isArray(input) ? input : String(input).split(',');
+    /** @type {string[]} */
+    const tags = [];
+    for (const raw of list) {
+      const tag = String(raw || '').trim().slice(0, 32);
+      if (tag && !tags.includes(tag)) tags.push(tag);
+      if (tags.length >= 8) break;
+    }
+    return tags;
+  }
+
   /**
-   * 案卷基础数据：按 caseId 汇总当前账号可见的操作（不写导出审计）。
+   * 案卷列表：实体记录 + 历史操作里出现但未建档的案卷（derived）。
+   * 可见性：管理员/审计员/设备助手看全部；员工看自己负责/创建或含自己可见操作的案卷。
+   * @param {{ actor?: string | null, role?: string | null }} [options]
+   */
+  listCases({ actor = null, role = null } = {}) {
+    const groups = this._caseAggregates(actor, role);
+    const records = this.store.listCases().filter((/** @type {any} */ record) => (
+      this._caseRecordVisible(record, actor, role) || groups.has(record.caseId)
+    ));
+    const known = new Set(records.map((/** @type {any} */ record) => record.caseId));
+    /** @type {any[]} */
+    const items = records.map((/** @type {any} */ record) => this._caseEntityView(record, groups.get(record.caseId) || {}));
+    for (const [id, group] of groups) {
+      if (known.has(id)) continue;
+      items.push(this._caseEntityView({
+        caseId: id,
+        title: group.title,
+        description: '',
+        status: 'active',
+        owner: '',
+        department: '',
+        level: '内部',
+        tags: [],
+        createdBy: '',
+        createdAt: '',
+        updatedAt: '',
+        closedAt: null,
+        closedBy: null,
+        closeNote: '',
+        archivedAt: null,
+        archivedBy: null,
+      }, group, true));
+    }
+    items.sort((a, b) => (Date.parse(b.latest || '') || 0) - (Date.parse(a.latest || '') || 0));
+    /** @type {Record<string, number>} */
+    const counts = { active: 0, closed: 0, archived: 0 };
+    for (const item of items) {
+      if (counts[item.status] !== undefined) counts[item.status] += 1;
+    }
+    return { ok: true, items, counts };
+  }
+
+  /** @param {string} caseId @param {{ actor?: any, role?: any }} [options] */
+  _caseAllOperations(caseId, { actor = null, role = null } = {}) {
+    return this.store.listOperations().filter((/** @type {any} */ operation) => {
+      if (!this._operationVisible(operation, actor, role)) return false;
+      return (this.operationMeta.get(operation.operationId) || {}).caseId === caseId;
+    });
+  }
+
+  /**
+   * 案卷基础数据：实体记录 + 当前账号可见的操作（不写导出审计）。
+   * 有实体无操作也能查看；无实体但有历史操作时按 derived 案卷展示。
    * @param {any} caseId
    * @param {{ actor?: string | null, role?: string | null }} [options]
    */
   _caseReportBase(caseId, { actor = null, role = null } = {}) {
-    const id = String(caseId || '').trim();
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
-      throw new ConsoleError('BAD_REQUEST', 'caseId 只能包含字母/数字/._-，且不超过 64 位', 400);
+    const id = this._normalizeCaseId(caseId);
+    const record = this.store.getCase(id);
+    const matched = this._caseAllOperations(id, { actor, role });
+    if (!record && !matched.length) {
+      throw new ConsoleError('NOT_FOUND', '案卷不存在或当前账号不可见', 404);
     }
-    const matched = this.store.listOperations().filter((/** @type {any} */ o) => {
-      if (!this._operationVisible(o, actor, role)) return false;
-      const meta = this.operationMeta.get(o.operationId) || {};
-      return meta.caseId === id;
-    });
-    if (!matched.length) throw new ConsoleError('NOT_FOUND', '案卷不存在或当前账号不可见', 404);
+    if (record && !this._caseRecordVisible(record, actor, role) && !matched.length) {
+      throw new ConsoleError('NOT_FOUND', '案卷不存在或当前账号不可见', 404);
+    }
     const operations = matched.map((/** @type {any} */ o) => this._operationView(o));
-    const title = (this.operationMeta.get(matched[0].operationId) || {}).caseTitle || id;
+    const title = record ? record.title : ((this.operationMeta.get(matched[0].operationId) || {}).caseTitle || id);
     /** @type {Record<string, number>} */
     const counts = {};
     for (const operation of matched) counts[operation.state] = (counts[operation.state] || 0) + 1;
     return {
-      case: { id, title },
+      case: {
+        id,
+        title,
+        status: record ? record.status : 'active',
+        description: record ? record.description : '',
+        owner: record ? record.owner : '',
+        department: record ? record.department : '',
+        level: record ? record.level : '内部',
+        tags: record ? record.tags : [],
+        createdBy: record ? record.createdBy : '',
+        createdAt: record ? record.createdAt : '',
+        updatedAt: record ? record.updatedAt : '',
+        closedAt: record ? record.closedAt : null,
+        closedBy: record ? record.closedBy : null,
+        closeNote: record ? record.closeNote : '',
+        archivedAt: record ? record.archivedAt : null,
+        archivedBy: record ? record.archivedBy : null,
+        derived: !record,
+      },
       summary: {
         caseId: id,
         caseTitle: title,
+        caseStatus: record ? record.status : 'active',
         generatedAt: this._iso(),
         generatedBy: actor || null,
         operations: matched.length,
@@ -3246,6 +3478,256 @@ class ConsoleService {
         .map((/** @type {any} */ o) => (this.operationMeta.get(o.operationId) || {}).runId)
         .filter(Boolean)),
     };
+  }
+
+  /** @param {any} caseView @param {any} summary @param {{ actor?: any, role?: any }} [options] */
+  _casePermissions(caseView, summary, { actor = null, role = null } = {}) {
+    const canWrite = !actor
+      || this._canSeeAllOperations(role)
+      || caseView.owner === actor
+      || caseView.createdBy === actor
+      || !caseView.createdBy;
+    const isReviewer = !actor || ['管理员', '审计员'].includes(role);
+    const counts = summary.counts || {};
+    const inFlight = (counts.frozen || 0) + (counts.confirmed || 0) + (counts.executing || 0);
+    return {
+      edit: canWrite && caseView.status !== 'archived',
+      close: canWrite && caseView.status === 'active' && inFlight === 0,
+      reopen: canWrite && caseView.status === 'closed',
+      archive: isReviewer && caseView.status === 'closed',
+      materialize: !!caseView.derived,
+    };
+  }
+
+  /**
+   * 新建案卷。
+   * @param {any} input
+   * @param {{ actor?: any, role?: any }} [options]
+   */
+  createCase(input = {}, { actor = null, role = null } = {}) {
+    if (actor && !['员工', '管理员', '审计员'].includes(role)) {
+      throw new ConsoleError('FORBIDDEN', '当前角色不能新建案卷', 403);
+    }
+    const id = this._normalizeCaseId(input.caseId);
+    if (this.store.getCase(id)) {
+      throw new ConsoleError('CONFLICT', `案卷已存在：${id}`, 409);
+    }
+    const title = String(input.title || '').trim().slice(0, 120) || id;
+    const description = String(input.description || '').trim().slice(0, 2000);
+    const level = String(input.level || '内部');
+    if (!['公开', '内部', '机密'].includes(level)) {
+      throw new ConsoleError('BAD_REQUEST', '案卷密级只能是公开/内部/机密', 400);
+    }
+    const profile = actor && this.mailUserInfo ? this.mailUserInfo(actor) : null;
+    const department = String(input.department || (profile && profile.department) || '').trim().slice(0, 64);
+    const tags = this._normalizeCaseTags(input.tags);
+    const owner = String(input.owner || actor || '').trim().slice(0, 64);
+    const now = this._iso();
+    const record = this.store.insertCase({
+      caseId: id,
+      title,
+      description,
+      status: 'active',
+      owner,
+      department,
+      level,
+      tags,
+      createdBy: actor || '',
+      createdAt: now,
+      updatedAt: now,
+      closedAt: null,
+      closedBy: null,
+      closeNote: '',
+      archivedAt: null,
+      archivedBy: null,
+    });
+    this.auditAction(actor, '新建案卷', { caseId: id, title, status: 'active', department, level });
+    return { ok: true, case: this._caseEntityView(record, {}) };
+  }
+
+  /** 写操作前取案卷；历史未建档案卷自动建档（记录来源）。 */
+  /** @param {any} caseId @param {{ actor?: any, role?: any }} [options] */
+  _caseForWrite(caseId, { actor = null, role = null } = {}) {
+    const id = this._normalizeCaseId(caseId);
+    const existing = this.store.getCase(id);
+    if (existing) return existing;
+    const base = this._caseReportBase(id, { actor, role });
+    const profile = actor && this.mailUserInfo ? this.mailUserInfo(actor) : null;
+    const now = this._iso();
+    const record = this.store.insertCase({
+      caseId: id,
+      title: base.case.title,
+      description: '',
+      status: 'active',
+      owner: actor || '',
+      department: (profile && profile.department) || '',
+      level: '内部',
+      tags: [],
+      createdBy: actor || '',
+      createdAt: base.case.createdAt || now,
+      updatedAt: now,
+      closedAt: null,
+      closedBy: null,
+      closeNote: '',
+      archivedAt: null,
+      archivedBy: null,
+    });
+    this.auditAction(actor, '新建案卷', {
+      caseId: id, title: base.case.title, status: 'active', auto: true, materialized: true,
+    });
+    return record;
+  }
+
+  /** @param {any} record @param {{ actor?: any, role?: any, action?: string }} [options] */
+  _assertCaseWrite(record, { actor = null, role = null, action = '操作案卷' } = {}) {
+    if (!actor) return;
+    if (this._canSeeAllOperations(role)) return;
+    if (record.owner === actor || record.createdBy === actor) return;
+    throw new ConsoleError('FORBIDDEN', `只有案卷负责人、创建人或管理员/审计员可以${action}`, 403);
+  }
+
+  /**
+   * 编辑案卷（标题/描述/部门/密级/标签/负责人）。
+   * @param {any} caseId
+   * @param {any} input
+   * @param {{ actor?: any, role?: any }} [options]
+   */
+  updateCase(caseId, input = {}, { actor = null, role = null } = {}) {
+    const record = this._caseForWrite(caseId, { actor, role });
+    this._assertCaseWrite(record, { actor, role, action: '编辑案卷' });
+    if (record.status === 'archived') {
+      throw new ConsoleError('CONFLICT', '案卷已归档，不能再编辑', 409);
+    }
+    /** @type {Record<string, any>} */
+    const patch = {};
+    if (Object.prototype.hasOwnProperty.call(input, 'title')) {
+      const title = String(input.title || '').trim().slice(0, 120);
+      if (!title) throw new ConsoleError('BAD_REQUEST', '案卷名称不能为空', 400);
+      patch.title = title;
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'description')) {
+      patch.description = String(input.description || '').trim().slice(0, 2000);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'department')) {
+      patch.department = String(input.department || '').trim().slice(0, 64);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'level')) {
+      const level = String(input.level || '');
+      if (!['公开', '内部', '机密'].includes(level)) {
+        throw new ConsoleError('BAD_REQUEST', '案卷密级只能是公开/内部/机密', 400);
+      }
+      patch.level = level;
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'tags')) {
+      patch.tags = this._normalizeCaseTags(input.tags);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'owner')) {
+      if (actor && !['管理员', '审计员'].includes(role)) {
+        throw new ConsoleError('FORBIDDEN', '只有管理员/审计员可以变更案卷负责人', 403);
+      }
+      patch.owner = String(input.owner || '').trim().slice(0, 64);
+    }
+    if (!Object.keys(patch).length) {
+      throw new ConsoleError('BAD_REQUEST', '没有可更新的字段', 400);
+    }
+    const next = { ...record, ...patch, updatedAt: this._iso() };
+    this.store.updateCase(next);
+    this.auditAction(actor, '更新案卷', { caseId: record.caseId, fields: Object.keys(patch) });
+    const aggregate = this._caseAggregates(actor, role).get(record.caseId) || {};
+    return { ok: true, case: this._caseEntityView(next, aggregate) };
+  }
+
+  /**
+   * 结案：仍有待审批操作时拒绝；结案后不能再新增操作。
+   * @param {any} caseId
+   * @param {{ note?: any }} [input]
+   * @param {{ actor?: any, role?: any }} [options]
+   */
+  closeCase(caseId, input = {}, { actor = null, role = null } = {}) {
+    const record = this._caseForWrite(caseId, { actor, role });
+    this._assertCaseWrite(record, { actor, role, action: '结案' });
+    if (record.status === 'archived') {
+      throw new ConsoleError('CONFLICT', '案卷已归档，不能结案', 409);
+    }
+    if (record.status === 'closed') {
+      throw new ConsoleError('CONFLICT', '案卷已结案', 409);
+    }
+    const all = this._caseAllOperations(record.caseId);
+    const pending = all.filter((/** @type {any} */ op) => ['frozen', 'confirmed', 'executing'].includes(op.state)).length;
+    if (pending > 0) {
+      throw new ConsoleError('CONFLICT', `案卷还有 ${pending} 个待审批或执行中的操作，不能结案`, 409);
+    }
+    const note = String(input.note || '').trim().slice(0, 500);
+    const now = this._iso();
+    const next = {
+      ...record,
+      status: 'closed',
+      closedAt: now,
+      closedBy: actor || '',
+      closeNote: note,
+      updatedAt: now,
+    };
+    this.store.updateCase(next);
+    this.auditAction(actor, '案卷结案', { caseId: record.caseId, operations: all.length, note });
+    const aggregate = this._caseAggregates(actor, role).get(record.caseId) || {};
+    return { ok: true, case: this._caseEntityView(next, aggregate) };
+  }
+
+  /**
+   * 重开：仅已结案可重开；归档为终态。
+   * @param {any} caseId
+   * @param {{ actor?: any, role?: any }} [options]
+   */
+  reopenCase(caseId, { actor = null, role = null } = {}) {
+    const record = this._caseForWrite(caseId, { actor, role });
+    this._assertCaseWrite(record, { actor, role, action: '重开' });
+    if (record.status === 'archived') {
+      throw new ConsoleError('CONFLICT', '案卷已归档，不能重开', 409);
+    }
+    if (record.status !== 'closed') {
+      throw new ConsoleError('CONFLICT', '案卷未结案，不能重开', 409);
+    }
+    const next = {
+      ...record,
+      status: 'active',
+      closedAt: null,
+      closedBy: null,
+      closeNote: '',
+      updatedAt: this._iso(),
+    };
+    this.store.updateCase(next);
+    this.auditAction(actor, '案卷重开', { caseId: record.caseId });
+    const aggregate = this._caseAggregates(actor, role).get(record.caseId) || {};
+    return { ok: true, case: this._caseEntityView(next, aggregate) };
+  }
+
+  /**
+   * 归档：仅已结案可归档；归档为终态（只读）。
+   * @param {any} caseId
+   * @param {{ actor?: any, role?: any }} [options]
+   */
+  archiveCase(caseId, { actor = null, role = null } = {}) {
+    const record = this._caseForWrite(caseId, { actor, role });
+    if (actor && !this._canSeeAllOperations(role)) {
+      throw new ConsoleError('FORBIDDEN', '只有管理员/审计员可以归档案卷', 403);
+    }
+    if (record.status === 'archived') {
+      throw new ConsoleError('CONFLICT', '案卷已归档', 409);
+    }
+    if (record.status !== 'closed') {
+      throw new ConsoleError('CONFLICT', '只能归档已结案的案卷', 409);
+    }
+    const next = {
+      ...record,
+      status: 'archived',
+      archivedAt: this._iso(),
+      archivedBy: actor || '',
+      updatedAt: this._iso(),
+    };
+    this.store.updateCase(next);
+    this.auditAction(actor, '案卷归档', { caseId: record.caseId });
+    const aggregate = this._caseAggregates(actor, role).get(record.caseId) || {};
+    return { ok: true, case: this._caseEntityView(next, aggregate) };
   }
 
   /** @param {Set<string>} operationIds @param {Set<string>} runIds @param {string} caseId */
@@ -3274,6 +3756,7 @@ class ConsoleService {
       summary: base.summary,
       operations: base.operations,
       audit: this._caseAudit(base.operationIds, base.runIds, base.case.id),
+      permissions: this._casePermissions(base.case, base.summary, options),
     };
   }
 

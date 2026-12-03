@@ -895,10 +895,34 @@ function createConsoleServer({
           ...userContext(req),
         }) });
       }
+      if (pathname === '/api/cases' && method === 'GET') {
+        requireRole(req, ROLE_OP_READ, '读取案卷列表');
+        return sendJson(res, 200, service.listCases(userContext(req)));
+      }
+      if (pathname === '/api/cases' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '新建案卷');
+        const body = await readJson(req);
+        return sendJson(res, 200, service.createCase(body, userContext(req)));
+      }
+      const caseAction = pathname.match(/^\/api\/cases\/([^/]+)\/(close|reopen|archive)$/);
+      if (caseAction && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '案卷生命周期操作');
+        const body = await readJson(req);
+        const caseId = decodeURIComponent(caseAction[1]);
+        const ctx = userContext(req);
+        if (caseAction[2] === 'close') return sendJson(res, 200, service.closeCase(caseId, body, ctx));
+        if (caseAction[2] === 'reopen') return sendJson(res, 200, service.reopenCase(caseId, ctx));
+        return sendJson(res, 200, service.archiveCase(caseId, ctx));
+      }
       const caseDetail = pathname.match(/^\/api\/cases\/([^/]+)$/);
       if (caseDetail) requireRole(req, ROLE_OP_READ, '读取案卷详情');
       if (caseDetail && method === 'GET') {
         return sendJson(res, 200, service.getCaseDetail(decodeURIComponent(caseDetail[1]), userContext(req)));
+      }
+      if (caseDetail && method === 'PATCH') {
+        requireRole(req, ROLE_STAFF, '编辑案卷');
+        const body = await readJson(req);
+        return sendJson(res, 200, service.updateCase(decodeURIComponent(caseDetail[1]), body, userContext(req)));
       }
       const caseReport = pathname.match(/^\/api\/cases\/([^/]+)\/report$/);
       if (caseReport) requireRole(req, ROLE_OP_READ, '导出案卷报告');

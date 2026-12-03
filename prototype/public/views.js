@@ -282,6 +282,7 @@
     return `<section class="card studio-preview" aria-live="polite">
       <div class="card-head"><h2>安全预检</h2><span class="badge ${verdict[1]}">${verdict[0]}</span></div>
       <div class="notice info">预检只做静态检查与策略解析：<strong>不创建令牌、不冻结操作、不调用模型、不执行动作</strong>。</div>
+      ${res.case ? `<div class="notice ${res.case.blocked ? 'block' : 'info'} mt8">案卷 <span class="mono">${esc(res.case.id)}</span> · ${esc(res.case.title)} · ${esc(res.case.status === 'new' ? '将自动建档' : res.case.status === 'closed' ? '已结案（不能新增操作）' : res.case.status === 'archived' ? '已归档（不能新增操作）' : '进行中')}</div>` : ''}
       <div class="studio-preview-gates">${(res.gates || []).map((gate) => `<div class="studio-preview-gate ${esc(gate.status)}">
         <strong>${esc(gate.label)}</strong><span>${esc(gateLabel[gate.status] || gate.status)}</span><small>${esc(gate.detail)}</small>
       </div>`).join('')}</div>
@@ -671,10 +672,11 @@
   async function dashboard(root, c) {
     const state = c.store.state || await c.refreshState();
     const risk = state.risk || {};
-    const [opsRes, allOpsRes, runsRes] = await Promise.all([
+    const [opsRes, allOpsRes, runsRes, casesRes] = await Promise.all([
       API.get('/api/operations?state=frozen').catch(() => null),
       API.get('/api/operations').catch(() => null),
       API.get('/api/commands').catch(() => null),
+      API.get('/api/cases').catch(() => null),
     ]);
     const pending = opsRes?.items || [];
     const runs = (runsRes?.items || []).slice(0, 5);
@@ -691,18 +693,30 @@
       ['executing', '执行中', 'warn'],
     ].map(([key, label, tone]) => ({ key, label, tone, count: Number(opCounts[key] || 0) }))
       .filter((item) => item.count > 0);
-    const caseMap = new Map();
-    for (const op of (allOpsRes && allOpsRes.items) || []) {
-      if (!op.caseId) continue;
-      if (!caseMap.has(op.caseId)) {
-        caseMap.set(op.caseId, { id: op.caseId, title: op.caseTitle || op.caseId, ops: [], latest: 0 });
+    let recentCases = [];
+    if (casesRes && Array.isArray(casesRes.items)) {
+      recentCases = casesRes.items.slice(0, 4);
+    } else {
+      const caseMap = new Map();
+      for (const op of (allOpsRes && allOpsRes.items) || []) {
+        if (!op.caseId) continue;
+        if (!caseMap.has(op.caseId)) {
+          caseMap.set(op.caseId, {
+            id: op.caseId, title: op.caseTitle || op.caseId, status: 'active',
+            operations: 0, pending: 0, executed: 0, latest: '',
+          });
+        }
+        const group = caseMap.get(op.caseId);
+        group.operations += 1;
+        if (op.state === 'frozen') group.pending += 1;
+        else if (op.state === 'executed') group.executed += 1;
+        const at = op.updatedAt || op.createdAt || '';
+        if (at > group.latest) group.latest = at;
       }
-      const group = caseMap.get(op.caseId);
-      group.ops.push(op);
-      const at = Date.parse(op.updatedAt || op.createdAt || 0) || 0;
-      if (at > group.latest) group.latest = at;
+      recentCases = [...caseMap.values()]
+        .sort((a, b) => (Date.parse(b.latest || '') || 0) - (Date.parse(a.latest || '') || 0))
+        .slice(0, 4);
     }
-    const recentCases = [...caseMap.values()].sort((a, b) => b.latest - a.latest).slice(0, 4);
     const draft = c.store.pendingCommand || '';
     const authUser = (c.store.bootstrap && c.store.bootstrap.authUser) || null;
     const role = authUser ? authUser.role : null;
@@ -813,18 +827,18 @@
       </div>
       <section class="card studio-recent-cases">
         <div class="card-head"><h2>最近案卷</h2><a href="#/cases">全部案卷</a></div>
-        ${recentCases.length ? `<div class="studio-case-grid studio-case-grid-compact">${recentCases.map((group) => {
-          const pendingCount = group.ops.filter((op) => op.state === 'frozen').length;
-          const executedCount = group.ops.filter((op) => op.state === 'executed').length;
-          return `<article class="studio-case-card compact">
-            <div class="studio-case-head"><div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id)}</small></div><span class="badge info">${group.ops.length} 个操作</span></div>
+        ${recentCases.length ? `<div class="studio-case-grid studio-case-grid-compact">${recentCases.map((group) => `<article class="studio-case-card compact status-${caseStatusClass(group.status)}">
+            <div class="studio-case-head"><div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id)}</small></div><span class="studio-case-status ${caseStatusClass(group.status)}">${esc(caseStatusLabel(group.status))}</span></div>
             <div class="studio-case-stats">
-              ${pendingCount ? `<span class="studio-case-pill warn">待审批 ${pendingCount}</span>` : ''}
-              ${executedCount ? `<span class="studio-case-pill pass">已执行 ${executedCount}</span>` : ''}
+              <span class="studio-case-pill info">${group.operations || 0} 个操作</span>
+              ${group.pending ? `<span class="studio-case-pill warn">待审批 ${group.pending}</span>` : ''}
+              ${group.executed ? `<span class="studio-case-pill pass">已执行 ${group.executed}</span>` : ''}
             </div>
-            <div class="btn-row"><button class="btn ghost small" data-dash-case="${esc(group.id)}">查看审批</button></div>
-          </article>`;
-        }).join('')}</div>` : `<div class="empty">还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。<a class="btn ghost small" href="#/command">新建任务</a></div>`}
+            <div class="btn-row">
+              <button class="btn ghost small" data-dash-case="${esc(group.id)}">查看审批</button>
+              <a class="btn ghost small" href="#/cases?id=${encodeURIComponent(group.id)}">详情</a>
+            </div>
+          </article>`).join('')}</div>` : `<div class="empty">还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。<a class="btn ghost small" href="#/command">新建任务</a></div>`}
       </section>
       <details class="card dashboard-more">
         <summary>任务怎么走</summary>
@@ -1063,6 +1077,9 @@
   // ---------- 命令台 ----------
   async function command(root, c) {
     const b = c.store.bootstrap;
+    const activeCases = await API.get('/api/cases')
+      .then((res) => (res.items || []).filter((item) => item.status === 'active'))
+      .catch(() => []);
     const params = routeParams();
     const resumedTemplate = params.get('run') ? params.get('template') : null;
     const sample = c.store.pendingSample || (resumedTemplate === 'calendar'
@@ -1107,7 +1124,7 @@
             <div class="full"><label class="label">本次可用工具</label><div class="checks" id="cmd-tools">${b.tools.map((t) => `<label class="check"><input type="checkbox" value="${esc(t.name)}" ${tools.includes(t.name) ? 'checked' : ''}> ${esc(toolLabel(t.name))} <span class="muted">${esc(t.level)}</span></label>`).join('')}</div></div>
             <div><label class="label">允许外发域名（逗号分隔）</label><input class="input" id="cmd-domains" value="${esc(domains)}" placeholder="partner-example.com"></div>
             <div><label class="label">最多调用次数（空=不限）</label><input class="input" id="cmd-max" type="number" min="1" value="${esc(maxCalls)}"></div>
-            <div><label class="label">案卷编号（可选）</label><input class="input" id="cmd-case-id" maxlength="64" placeholder="如 CASE-2026-001"></div>
+            <div><label class="label">案卷编号（可选）</label><input class="input" id="cmd-case-id" maxlength="64" placeholder="如 CASE-2026-001" list="cmd-case-options"><datalist id="cmd-case-options">${activeCases.map((item) => `<option value="${esc(item.id)}" label="${esc(item.title)}"></option>`).join('')}</datalist></div>
             <div><label class="label">案卷名称（可选）</label><input class="input" id="cmd-case-title" maxlength="120" placeholder="如 华西项目周例会"></div>
             <div class="full"><label class="label">执行范围</label><select class="select" id="cmd-sandbox"><option value="default" ${sandbox === 'default' ? 'selected' : ''}>默认（物理通道关闭）</option><option value="physical" ${sandbox === 'physical' ? 'selected' : ''}>开放物理通道</option></select></div>
           </div>
@@ -1136,6 +1153,13 @@
     recApply?.addEventListener('click', () => {
       root.querySelectorAll('#cmd-tools input').forEach((x) => { x.checked = recTools.includes(x.value); });
       toast(`已按建议勾选 ${recTools.length} 个工具`, 'ok');
+    });
+    root.querySelector('#cmd-case-id')?.addEventListener('change', (event) => {
+      const found = activeCases.find((item) => item.id === event.target.value.trim());
+      if (found) {
+        const titleInput = root.querySelector('#cmd-case-title');
+        if (titleInput && !titleInput.value.trim()) titleInput.value = found.title;
+      }
     });
 
     const collect = () => ({
@@ -2678,6 +2702,18 @@
     } else if (runs[0]) void load(runs[0].runId);
   }
 
+  function caseStatusLabel(status) {
+    return status === 'closed' ? '已结案' : status === 'archived' ? '已归档' : '进行中';
+  }
+
+  function caseStatusClass(status) {
+    return status === 'closed' ? 'closed' : status === 'archived' ? 'archived' : 'active';
+  }
+
+  function caseTagsHtml(tags) {
+    return (tags || []).map((tag) => `<span class="studio-case-tag">${esc(tag)}</span>`).join('');
+  }
+
   async function cases(root, c) {
     const detailId = routeParams().get('id');
     if (detailId) {
@@ -2693,23 +2729,66 @@
       const summary = detail.summary || {};
       const counts = summary.counts || {};
       const total = summary.operations || 0;
+      const caseInfo = detail.case || {};
+      const status = caseInfo.status || 'active';
+      const p = detail.permissions || {};
       root.innerHTML = `${page('案卷详情', '按案卷查看操作、审批状态与审计时间线。')}
         <section class="studio-hello">
-          <div><h1>${esc(detail.case.title)}</h1><p><span class="mono">${esc(detail.case.id)}</span> · 操作 ${total} 个 · 待审批 ${counts.frozen || 0} · 已执行 ${counts.executed || 0}</p></div>
+          <div>
+            <h1>${esc(caseInfo.title)} <span class="studio-case-status ${caseStatusClass(status)}">${esc(caseStatusLabel(status))}</span></h1>
+            <p><span class="mono">${esc(caseInfo.id)}</span> · 操作 ${total} 个 · 待审批 ${counts.frozen || 0} · 已执行 ${counts.executed || 0}</p>
+          </div>
           <a class="btn ghost" href="#/cases">返回案卷</a>
+        </section>
+        <div class="btn-row studio-case-actions">
+          ${p.edit ? '<button class="btn small" data-case-edit>编辑</button>' : ''}
+          ${p.close ? '<button class="btn ghost small" data-case-close>结案</button>' : (status === 'active' && !p.close ? `<button class="btn ghost small" disabled title="仍有待审批操作或无权结案">结案</button>` : '')}
+          ${p.reopen ? '<button class="btn ghost small" data-case-reopen>重开</button>' : ''}
+          ${p.archive ? '<button class="btn ghost small" data-case-archive>归档</button>' : ''}
+          <button class="btn ghost small" data-case-view="${esc(caseInfo.id)}">查看审批</button>
+          <button class="btn ghost small" data-case-print="${esc(caseInfo.id)}">打印预览</button>
+          <button class="btn ghost small" data-case-word="${esc(caseInfo.id)}">导出 Word</button>
+          <button class="btn ghost small" data-case-export="${esc(caseInfo.id)}" data-format="json">JSON</button>
+          <button class="btn ghost small" data-case-export="${esc(caseInfo.id)}" data-format="text">TXT</button>
+        </div>
+        <section class="card" id="case-close-box" hidden>
+          <div class="card-head"><h2>结案</h2><span class="sub">结案后不能新增操作，可重开</span></div>
+          <label class="label" for="case-close-note">结案备注（可选）</label>
+          <input class="input" id="case-close-note" maxlength="500" placeholder="如：本周例会事项已全部处理">
+          <div class="btn-row mt12"><button class="btn" id="case-close-submit">确认结案</button><button class="btn ghost" id="case-close-cancel">取消</button></div>
+        </section>
+        <section class="card" id="case-edit" hidden>
+          <div class="card-head"><h2>编辑案卷</h2><span class="sub">归档后不可编辑</span></div>
+          <div class="form-grid">
+            <div><label class="label" for="case-edit-title">案卷名称</label><input class="input" id="case-edit-title" maxlength="120" value="${esc(caseInfo.title || '')}"></div>
+            <div><label class="label" for="case-edit-department">部门</label><input class="input" id="case-edit-department" maxlength="64" value="${esc(caseInfo.department || '')}"></div>
+            <div><label class="label" for="case-edit-level">密级</label><select class="select" id="case-edit-level">${['公开', '内部', '机密'].map((level) => `<option value="${level}" ${caseInfo.level === level ? 'selected' : ''}>${level}</option>`).join('')}</select></div>
+            <div><label class="label" for="case-edit-tags">标签（逗号分隔）</label><input class="input" id="case-edit-tags" maxlength="200" value="${esc((caseInfo.tags || []).join(','))}"></div>
+            <div class="full"><label class="label" for="case-edit-description">描述</label><textarea class="textarea" id="case-edit-description" maxlength="2000">${esc(caseInfo.description || '')}</textarea></div>
+          </div>
+          <div class="btn-row mt12"><button class="btn" id="case-edit-save">保存</button><button class="btn ghost" id="case-edit-cancel">取消</button></div>
         </section>
         <section class="studio-kpis studio-kpis-3" aria-label="案卷详情指标">
           <div class="studio-kpi"><span>操作</span><strong>${total}</strong><small>当前账号可见</small></div>
           <div class="studio-kpi"><span>待审批</span><strong>${counts.frozen || 0}</strong><small>需要处理</small></div>
           <div class="studio-kpi"><span>已执行</span><strong>${counts.executed || 0}</strong><small>已发送 / 执行</small></div>
         </section>
-        <div class="btn-row studio-case-actions">
-          <button class="btn small" data-case-view="${esc(detail.case.id)}">查看审批</button>
-          <button class="btn ghost small" data-case-print="${esc(detail.case.id)}">打印预览</button>
-          <button class="btn ghost small" data-case-word="${esc(detail.case.id)}">导出 Word</button>
-          <button class="btn ghost small" data-case-export="${esc(detail.case.id)}" data-format="json">JSON</button>
-          <button class="btn ghost small" data-case-export="${esc(detail.case.id)}" data-format="text">TXT</button>
-        </div>
+        <section class="card studio-case-info">
+          <div class="card-head"><h2>案卷信息</h2><span class="sub">${caseInfo.derived ? '历史案卷（未建档）' : '已建档'}</span></div>
+          <p class="studio-case-desc">${esc(caseInfo.description || '暂无描述')}</p>
+          <div class="studio-case-info-grid">
+            <div><span>负责人</span><strong>${esc(caseInfo.owner || '—')}</strong></div>
+            <div><span>部门</span><strong>${esc(caseInfo.department || '—')}</strong></div>
+            <div><span>密级</span><strong>${esc(caseInfo.level || '内部')}</strong></div>
+            <div><span>创建人</span><strong>${esc(caseInfo.createdBy || '—')}</strong></div>
+            <div><span>创建时间</span><strong>${caseInfo.createdAt ? esc(dateTime(caseInfo.createdAt)) : '—'}</strong></div>
+            <div><span>最近更新</span><strong>${caseInfo.updatedAt ? esc(dateTime(caseInfo.updatedAt)) : '—'}</strong></div>
+            ${caseInfo.closedAt ? `<div><span>结案时间</span><strong>${esc(dateTime(caseInfo.closedAt))}</strong></div><div><span>结案人</span><strong>${esc(caseInfo.closedBy || '—')}</strong></div>` : ''}
+            ${caseInfo.archivedAt ? `<div><span>归档时间</span><strong>${esc(dateTime(caseInfo.archivedAt))}</strong></div><div><span>归档人</span><strong>${esc(caseInfo.archivedBy || '—')}</strong></div>` : ''}
+          </div>
+          ${(caseInfo.tags || []).length ? `<div class="studio-case-tags">${caseTagsHtml(caseInfo.tags)}</div>` : ''}
+          ${caseInfo.closeNote ? `<div class="studio-case-close-note">结案备注：${esc(caseInfo.closeNote)}</div>` : ''}
+        </section>
         <section class="card"><div class="card-head"><h2>操作</h2><span class="sub">${total} 个</span></div>
           <div class="stack">${detail.operations.map(operationCard).join('') || '<div class="empty">暂无操作</div>'}</div>
         </section>
@@ -2720,37 +2799,61 @@
       bindCaseActions(root, c);
       return;
     }
-    const res = await API.get('/api/operations').catch(() => null);
-    const items = (res && res.items) || [];
-    const map = new Map();
-    for (const op of items) {
-      const key = op.caseId || '__unassigned__';
-      if (!map.has(key)) {
-        map.set(key, {
-          id: op.caseId || '',
-          title: op.caseTitle || op.caseId || '未归卷',
-          ops: [],
-        });
+
+    // 案卷列表：优先取案卷实体（含无操作的新案卷）；接口不可用时退回按操作归集
+    let items = [];
+    const res = await API.get('/api/cases').catch(() => null);
+    if (res && Array.isArray(res.items)) {
+      items = res.items;
+    } else {
+      const opRes = await API.get('/api/operations').catch(() => null);
+      const ops = (opRes && opRes.items) || [];
+      const map = new Map();
+      for (const op of ops) {
+        if (!op.caseId) continue;
+        if (!map.has(op.caseId)) {
+          map.set(op.caseId, {
+            id: op.caseId, title: op.caseTitle || op.caseId, status: 'active',
+            owner: '', department: '', level: '内部', tags: [], description: '',
+            operations: 0, pending: 0, executed: 0, rejected: 0, failed: 0,
+            latest: '', derived: true,
+          });
+        }
+        const item = map.get(op.caseId);
+        item.operations += 1;
+        if (op.state === 'frozen') item.pending += 1;
+        else if (op.state === 'executed') item.executed += 1;
+        else if (op.state === 'rejected' || op.state === 'expired') item.rejected += 1;
+        else if (op.state === 'failed') item.failed += 1;
+        const at = op.updatedAt || op.createdAt || '';
+        if (at > item.latest) item.latest = at;
       }
-      map.get(key).ops.push(op);
+      items = [...map.values()];
     }
-    const groups = [...map.values()].map((group) => {
-      const states = {};
-      let latest = 0;
-      for (const op of group.ops) {
-        states[op.state] = (states[op.state] || 0) + 1;
-        const at = Date.parse(op.updatedAt || op.createdAt || 0) || 0;
-        if (at > latest) latest = at;
-      }
-      return { ...group, states, latest };
-    }).sort((a, b) => b.latest - a.latest);
+    const groups = items.map((item) => ({
+      ...item,
+      states: {
+        frozen: item.pending || 0,
+        executed: item.executed || 0,
+        rejected: item.rejected || 0,
+        failed: item.failed || 0,
+      },
+    })).sort((a, b) => (Date.parse(b.latest || '') || 0) - (Date.parse(a.latest || '') || 0));
+    const operationsTotal = groups.reduce((sum, group) => sum + (group.operations || 0), 0);
     const pendingTotal = groups.reduce((sum, group) => sum + (group.states.frozen || 0), 0);
     const executedTotal = groups.reduce((sum, group) => sum + (group.states.executed || 0), 0);
     const filter = c.store.caseStatus || '';
-    const filteredGroups = filter ? groups.filter((group) => group.states[filter]) : groups;
+    const lifecycle = c.store.caseLifecycle || '';
+    let filteredGroups = groups;
+    if (lifecycle) filteredGroups = filteredGroups.filter((group) => group.status === lifecycle);
+    if (filter) filteredGroups = filteredGroups.filter((group) => group.states[filter]);
     const statusCounts = { frozen: 0, executed: 0, rejected: 0, failed: 0 };
     for (const group of groups) {
       for (const key of Object.keys(statusCounts)) if (group.states[key]) statusCounts[key] += 1;
+    }
+    const lifecycleCounts = { active: 0, closed: 0, archived: 0 };
+    for (const group of groups) {
+      if (lifecycleCounts[group.status] !== undefined) lifecycleCounts[group.status] += 1;
     }
     const statusTabs = [
       ['', '全部', groups.length],
@@ -2761,19 +2864,50 @@
     ];
     root.innerHTML = `${page('案卷', '按案卷汇总任务、审批与执行状态；点击进入审批页并按案卷筛选。')}
       <section class="studio-kpis studio-kpis-3" aria-label="案卷统计">
-        <div class="studio-kpi"><span>案卷</span><strong>${groups.length}</strong><small>按任务填写的案卷编号归集</small></div>
-        <div class="studio-kpi"><span>操作</span><strong>${items.length}</strong><small>当前账号可见的操作</small></div>
+        <div class="studio-kpi"><span>案卷</span><strong>${groups.length}</strong><small>进行中 ${lifecycleCounts.active} · 已结案 ${lifecycleCounts.closed} · 已归档 ${lifecycleCounts.archived}</small></div>
+        <div class="studio-kpi"><span>操作</span><strong>${operationsTotal}</strong><small>当前账号可见的操作</small></div>
         <div class="studio-kpi"><span>待审批</span><strong>${pendingTotal}</strong><small>已执行 ${executedTotal} 个</small></div>
       </section>
-      <div class="tabs studio-case-tabs" aria-label="按状态筛选案卷">
-        ${statusTabs.map(([value, label, count]) => `<button class="tab ${filter === value ? 'active' : ''}" data-case-status="${value}">${esc(label)} ${count}</button>`).join('')}
-      </div>
-      ${filteredGroups.length ? `<div class="studio-case-grid">${filteredGroups.map((group) => `<article class="studio-case-card">
-        <div class="studio-case-head">
-          <div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id || '未归卷')}</small></div>
-          <span class="badge info">${group.ops.length} 个操作</span>
+      <div class="studio-case-toolbar">
+        <div class="tabs studio-case-tabs" aria-label="按状态筛选案卷">
+          ${statusTabs.map(([value, label, count]) => `<button class="tab ${filter === value ? 'active' : ''}" data-case-status="${value}">${esc(label)} ${count}</button>`).join('')}
         </div>
+        <div class="studio-case-toolbar-right">
+          <select class="select" id="case-lifecycle" aria-label="按案卷状态筛选">
+            <option value="">全部状态</option>
+            <option value="active" ${lifecycle === 'active' ? 'selected' : ''}>进行中 ${lifecycleCounts.active}</option>
+            <option value="closed" ${lifecycle === 'closed' ? 'selected' : ''}>已结案 ${lifecycleCounts.closed}</option>
+            <option value="archived" ${lifecycle === 'archived' ? 'selected' : ''}>已归档 ${lifecycleCounts.archived}</option>
+          </select>
+          <button class="btn small" id="case-create-toggle">新建案卷</button>
+        </div>
+      </div>
+      <section class="card studio-case-create" id="case-create" hidden>
+        <div class="card-head"><h2>新建案卷</h2><span class="sub">建档后可在任务「高级设置」中填写该编号归卷</span></div>
+        <div class="form-grid">
+          <div><label class="label" for="case-new-id">案卷编号</label><input class="input" id="case-new-id" maxlength="64" placeholder="CASE-2026-001"></div>
+          <div><label class="label" for="case-new-title">案卷名称</label><input class="input" id="case-new-title" maxlength="120" placeholder="如 华西项目周例会"></div>
+          <div><label class="label" for="case-new-department">部门</label><input class="input" id="case-new-department" maxlength="64" placeholder="如 市场部"></div>
+          <div><label class="label" for="case-new-level">密级</label><select class="select" id="case-new-level"><option value="内部">内部</option><option value="公开">公开</option><option value="机密">机密</option></select></div>
+          <div class="full"><label class="label" for="case-new-tags">标签（逗号分隔，可选）</label><input class="input" id="case-new-tags" maxlength="200" placeholder="例会,华西项目"></div>
+          <div class="full"><label class="label" for="case-new-description">描述（可选）</label><textarea class="textarea" id="case-new-description" maxlength="2000" placeholder="这个案卷用于归集哪些任务与审批"></textarea></div>
+        </div>
+        <div class="btn-row mt12"><button class="btn" id="case-create-submit">创建案卷</button><button class="btn ghost" id="case-create-cancel">取消</button></div>
+      </section>
+      ${filteredGroups.length ? `<div class="studio-case-grid">${filteredGroups.map((group) => `<article class="studio-case-card status-${caseStatusClass(group.status)}">
+        <div class="studio-case-head">
+          <div><strong>${esc(group.title)}</strong><small class="mono">${esc(group.id)}</small></div>
+          <span class="studio-case-status ${caseStatusClass(group.status)}">${esc(caseStatusLabel(group.status))}</span>
+        </div>
+        <div class="studio-case-meta">
+          <span>负责人 ${esc(group.owner || '—')}</span>
+          <span>${esc(group.department || '—')}</span>
+          <span>${esc(group.level || '内部')}</span>
+          ${group.derived ? '<span class="studio-case-pill info">历史案卷</span>' : ''}
+        </div>
+        ${(group.tags || []).length ? `<div class="studio-case-tags">${caseTagsHtml(group.tags)}</div>` : ''}
         <div class="studio-case-stats">
+          <span class="studio-case-pill info">${group.operations || 0} 个操作</span>
           ${group.states.frozen ? `<span class="studio-case-pill warn">待审批 ${group.states.frozen}</span>` : ''}
           ${group.states.executed ? `<span class="studio-case-pill pass">已执行 ${group.states.executed}</span>` : ''}
           ${group.states.rejected ? `<span class="studio-case-pill info">已拒绝 ${group.states.rejected}</span>` : ''}
@@ -2781,24 +2915,143 @@
         </div>
         <div class="sub-text">最近更新 ${group.latest ? esc(dateTime(new Date(group.latest).toISOString())) : '—'}</div>
         <div class="btn-row">
-          <button class="btn ghost small" data-case-view="${esc(group.id)}" ${group.id ? '' : 'disabled'}>查看审批</button>
-          <button class="btn ghost small" data-case-detail="${esc(group.id)}" ${group.id ? '' : 'disabled'}>详情</button>
-          <button class="btn ghost small" data-case-print="${esc(group.id)}" ${group.id ? '' : 'disabled'}>打印预览</button>
-          <button class="btn ghost small" data-case-word="${esc(group.id)}" ${group.id ? '' : 'disabled'}>导出 Word</button>
-          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="json" ${group.id ? '' : 'disabled'}>JSON</button>
-          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="text" ${group.id ? '' : 'disabled'}>TXT</button>
+          <button class="btn ghost small" data-case-detail="${esc(group.id)}">详情</button>
+          <button class="btn ghost small" data-case-view="${esc(group.id)}">查看审批</button>
+          <button class="btn ghost small" data-case-print="${esc(group.id)}">打印预览</button>
+          <button class="btn ghost small" data-case-word="${esc(group.id)}">导出 Word</button>
+          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="json">JSON</button>
+          <button class="btn ghost small" data-case-export="${esc(group.id)}" data-format="text">TXT</button>
         </div>
-      </article>`).join('')}</div>` : `<section class="card"><div class="empty">${groups.length ? '当前状态下没有案卷，可切换上方标签。' : '还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。'}<div class="btn-row mt12">${groups.length ? '<button class="btn ghost small" data-case-status="">查看全部案卷</button>' : '<a class="btn ghost small" href="#/command">新建任务</a>'}</div></div></section>`}`;
+      </article>`).join('')}</div>` : `<section class="card"><div class="empty">${groups.length ? '当前筛选下没有案卷，可切换上方标签或状态。' : '还没有案卷。可以新建案卷，或发起任务时在「高级设置」填写案卷编号。'}<div class="btn-row mt12">${groups.length ? '<button class="btn ghost small" data-case-clear-filters>清除筛选</button>' : '<button class="btn ghost small" id="case-create-empty">新建案卷</button><a class="btn ghost small" href="#/command">新建任务</a>'}</div></div></section>`}`;
     root.querySelectorAll('[data-case-status]').forEach((button) => {
       button.addEventListener('click', () => {
         c.store.caseStatus = button.dataset.caseStatus || '';
         c.rerender();
       });
     });
+    root.querySelector('#case-lifecycle')?.addEventListener('change', (event) => {
+      c.store.caseLifecycle = event.target.value || '';
+      c.rerender();
+    });
+    root.querySelector('[data-case-clear-filters]')?.addEventListener('click', () => {
+      c.store.caseStatus = '';
+      c.store.caseLifecycle = '';
+      c.rerender();
+    });
+    root.querySelector('#case-create-toggle')?.addEventListener('click', () => {
+      const form = root.querySelector('#case-create');
+      if (!form) return;
+      form.hidden = !form.hidden;
+      if (!form.hidden) root.querySelector('#case-new-id')?.focus();
+    });
+    root.querySelector('#case-create-empty')?.addEventListener('click', () => {
+      const form = root.querySelector('#case-create');
+      if (!form) return;
+      form.hidden = false;
+      root.querySelector('#case-new-id')?.focus();
+    });
+    root.querySelector('#case-create-cancel')?.addEventListener('click', () => {
+      const form = root.querySelector('#case-create');
+      if (form) form.hidden = true;
+    });
+    root.querySelector('#case-create-submit')?.addEventListener('click', async () => {
+      const button = root.querySelector('#case-create-submit');
+      const body = {
+        caseId: root.querySelector('#case-new-id')?.value.trim(),
+        title: root.querySelector('#case-new-title')?.value.trim(),
+        department: root.querySelector('#case-new-department')?.value.trim(),
+        level: root.querySelector('#case-new-level')?.value,
+        tags: root.querySelector('#case-new-tags')?.value.trim(),
+        description: root.querySelector('#case-new-description')?.value.trim(),
+      };
+      button.disabled = true;
+      try {
+        await API.post('/api/cases', body);
+        toast('案卷已创建', 'ok');
+        // 新案卷没有操作，先清掉操作状态/生命周期筛选，确保创建后能看到
+        c.store.caseStatus = '';
+        c.store.caseLifecycle = '';
+        c.rerender();
+      } catch (err) {
+        toast(c.errorText(err), 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
     bindCaseActions(root, c);
   }
 
   function bindCaseActions(root, c) {
+    const currentCaseId = routeParams().get('id') || '';
+    const runCaseAction = async (button, action, body = {}) => {
+      if (!currentCaseId) return;
+      button.disabled = true;
+      try {
+        await API.post(`/api/cases/${encodeURIComponent(currentCaseId)}/${action}`, body);
+        toast(action === 'close' ? '案卷已结案' : action === 'reopen' ? '案卷已重开' : '案卷已归档', 'ok');
+        c.rerender();
+      } catch (err) {
+        toast(c.errorText(err), 'error');
+      } finally {
+        button.disabled = false;
+      }
+    };
+    root.querySelectorAll('[data-case-edit]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const form = root.querySelector('#case-edit');
+        if (!form) return;
+        form.hidden = !form.hidden;
+        if (!form.hidden) root.querySelector('#case-edit-title')?.focus();
+      });
+    });
+    root.querySelector('#case-edit-cancel')?.addEventListener('click', () => {
+      const form = root.querySelector('#case-edit');
+      if (form) form.hidden = true;
+    });
+    root.querySelector('#case-edit-save')?.addEventListener('click', async () => {
+      if (!currentCaseId) return;
+      const button = root.querySelector('#case-edit-save');
+      const body = {
+        title: root.querySelector('#case-edit-title')?.value.trim(),
+        department: root.querySelector('#case-edit-department')?.value.trim(),
+        level: root.querySelector('#case-edit-level')?.value,
+        tags: root.querySelector('#case-edit-tags')?.value.trim(),
+        description: root.querySelector('#case-edit-description')?.value.trim(),
+      };
+      button.disabled = true;
+      try {
+        await API.patch(`/api/cases/${encodeURIComponent(currentCaseId)}`, body);
+        toast('案卷已更新', 'ok');
+        c.rerender();
+      } catch (err) {
+        toast(c.errorText(err), 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+    root.querySelectorAll('[data-case-close]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const box = root.querySelector('#case-close-box');
+        if (!box) return;
+        box.hidden = false;
+        root.querySelector('#case-close-note')?.focus();
+      });
+    });
+    root.querySelector('#case-close-cancel')?.addEventListener('click', () => {
+      const box = root.querySelector('#case-close-box');
+      if (box) box.hidden = true;
+    });
+    root.querySelector('#case-close-submit')?.addEventListener('click', () => {
+      const button = root.querySelector('#case-close-submit');
+      const note = root.querySelector('#case-close-note')?.value || '';
+      runCaseAction(button, 'close', { note });
+    });
+    root.querySelectorAll('[data-case-reopen]').forEach((button) => {
+      button.addEventListener('click', () => runCaseAction(button, 'reopen'));
+    });
+    root.querySelectorAll('[data-case-archive]').forEach((button) => {
+      button.addEventListener('click', () => runCaseAction(button, 'archive'));
+    });
     root.querySelectorAll('[data-case-view]').forEach((button) => {
       button.addEventListener('click', () => {
         if (!button.dataset.caseView) return;
