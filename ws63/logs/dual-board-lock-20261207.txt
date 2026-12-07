@@ -1,0 +1,17 @@
+# 2026-12-07 双板业务链路：B 短按确认 → A 驱动 IO12 → 新锁体
+# 端口：A（执行）= COM11，B（确认）= COM12
+# 以下为终端输出转录
+
+操作 32b6c5df-5e81-45bf-98a8-a4daf12e2974 已冻结：外发｜开锁演示｜→ partner@example.com
+密钥来源：设备表（data/devices.json）
+请在板端确认：短按 KEY2 = 批准，长按 KEY2 = 取消
+已打开 COM11，等待板端确认（TTL 90s，回复超时 75000ms）
+执行结果：status=0 pin=12 level=1
+确认结果：decision=1（1=批准 0=取消）device=ws63-B
+confirmationId=ws63-b6b7f3aa6a9096c2-f4ff8e783d72db00d56a05a9a56f31bb
+
+# 复位（level=0）——actuator-probe
+status=0 pin=12 level=0
+at=2026-12-07T11:22:01.146Z
+
+# 用户目视确认：新锁体在 level=1 时开锁、level=0 后复位上锁
