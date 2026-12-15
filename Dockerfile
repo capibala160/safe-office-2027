@@ -1,16 +1,22 @@
+ARG ALPINE_MIRROR=dl-cdn.alpinelinux.org
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
 FROM node:24-alpine AS browser-deps
+ARG NPM_REGISTRY
 WORKDIR /app
 COPY prototype/package*.json ./
-RUN npm ci --include=dev
+RUN npm ci --include=dev --registry="${NPM_REGISTRY}"
 
 FROM node:24-alpine
-
+ARG ALPINE_MIRROR
+ARG NPM_REGISTRY
 WORKDIR /app
 
-# 先装依赖，利用层缓存
+# 先装依赖，利用层缓存；国内构建可用 --build-arg 切换 apk/npm 镜像
 COPY prototype/package*.json ./
-RUN apk add --no-cache chromium font-noto-cjk \
-    && npm ci --omit=dev
+RUN sed -i "s|dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories \
+    && apk add --no-cache chromium font-noto-cjk \
+    && npm ci --omit=dev --registry="${NPM_REGISTRY}"
 
 COPY --from=browser-deps /app/node_modules/playwright ./node_modules/playwright
 COPY --from=browser-deps /app/node_modules/playwright-core ./node_modules/playwright-core
