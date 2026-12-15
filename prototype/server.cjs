@@ -1366,9 +1366,11 @@ function createConsoleServer({
         if (!scan.ok) throw new ConsoleError('BAD_REQUEST', scan.reason);
         let body;
         let xml;
+        let entries;
         const { readZipEntries, xmlToText } = require('./src/ingest.cjs');
         try {
-          const main = readZipEntries(buffer, { only: 'word/document.xml' }).get('word/document.xml');
+          entries = readZipEntries(buffer);
+          const main = entries.get('word/document.xml');
           if (!main) throw new Error('正文缺失');
           xml = main.toString('utf8');
           body = xmlToText(xml).trim();
@@ -1378,12 +1380,31 @@ function createConsoleServer({
         if (!body.trim()) throw new ConsoleError('BAD_REQUEST', '文档没有可导入的正文');
         service.auditAction(req.user?.username || '', 'Word 导入草稿', { bytes: buffer.length });
         const images = [];
-        let relationships = '';
-        const entries = readZipEntries(buffer);
-        const header = entries.get('word/header1.xml')?.toString('utf8') || '';
-        const footer = entries.get('word/footer1.xml')?.toString('utf8') || '';
+        const relationships = entries.get('word/_rels/document.xml.rels')?.toString('utf8') || '';
+        // 第三方 Word 的页眉页脚文件名不固定（常见 header2.xml），按 default 引用的关系目标解析
+        const partTargets = new Map();
+        for (const tag of relationships.match(/<Relationship\b[^>]*>/g) || []) {
+          const id = /\bId="([^"]+)"/.exec(tag)?.[1];
+          const target = /\bTarget="([^"]+)"/.exec(tag)?.[1];
+          if (id && target) partTargets.set(id, target);
+        }
+        const resolvePart = (/** @type {string} */ kind) => {
+          const refs = xml.match(kind === 'header' ? /<w:headerReference\b[^>]*>/g : /<w:footerReference\b[^>]*>/g) || [];
+          const picked = refs.find(tag => /\bw:type="default"/.test(tag)) || refs[0];
+          const id = picked && /\br:id="([^"]+)"/.exec(picked)?.[1];
+          const target = id && partTargets.get(id);
+          if (target && !/^[a-z][\w+.-]*:/i.test(target) && !target.includes('..')) {
+            const file = target.startsWith('/') ? target.slice(1)
+              : target.startsWith('word/') ? target : 'word/' + target;
+            const found = entries.get(file);
+            if (found) return found.toString('utf8');
+          }
+          return entries.get('word/' + kind + '1.xml')?.toString('utf8') || '';
+        };
+        const header = resolvePart('header');
+        const footer = resolvePart('footer');
+        const styles = entries.get('word/styles.xml')?.toString('utf8') || '';
         if (xml.includes(':blip')) {
-          relationships = entries.get('word/_rels/document.xml.rels')?.toString('utf8') || '';
           let total = 0;
           for (const [file, bytes] of entries) {
             if (!/^word\/media\/[\w.-]+\.(png|jpe?g)$/i.test(file)) continue;
@@ -1393,7 +1414,7 @@ function createConsoleServer({
             images.push({ file, url: 'data:image/' + mime + ';base64,' + bytes.toString('base64') });
           }
         }
-        return sendJson(res, 200, { ok: true, body, xml, images, relationships, header, footer });
+        return sendJson(res, 200, { ok: true, body, xml, images, relationships, header, footer, styles });
       }
       if (pathname === '/api/writing/export' && method === 'POST') {
         requireRole(req, ROLE_STAFF, '导出文稿');

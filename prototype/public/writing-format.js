@@ -50,17 +50,25 @@
 
   /** @param {string[][]} rows */
   function tableRows(rows) {
-    const grid = rows.map(row => cells(row).map(cell => ({ ...cell, height: 1 })));
+    const grid = rows.map(row => {
+      let start = 0;
+      return cells(row).map(cell => {
+        const placed = { ...cell, height: 1, start };
+        start += cell.span;
+        return placed;
+      });
+    });
+    // 按网格列（而不是数组下标）对齐，上方有横向合并时仍能找到同一列的起始单元格
     for (let i = grid.length - 1; i > 0; i--) {
       const above = grid[i - 1];
-      const row = grid[i];
-      if (row.length !== above.length || row.some((cell, j) => cell.span !== above[j].span)) continue;
-      row.forEach((cell, j) => {
-        if (cell.value === '::向上合并::') {
-          above[j].height += cell.height;
+      for (const cell of grid[i]) {
+        if (cell.value !== '::向上合并::') continue;
+        const target = above.find(item => item.start === cell.start && item.span === cell.span);
+        if (target) {
+          target.height += cell.height;
           cell.height = 0;
         }
-      });
+      }
     }
     return grid;
   }

@@ -51,7 +51,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.77.1';
+const VERSION = '0.77.2';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);

@@ -485,7 +485,7 @@ window.Views.writing = async function writing(root, { store }) {
       if (initial !== revision && !window.confirm('当前文稿已更改，打开导入的新草稿吗？')) return;
       open(null, 'Word 导入');
       title.value = file.name.replace(/\.docx$/i, '').slice(0, 160);
-      body.value = window.readWritingWord(result.xml, result.body, result.images, result.relationships);
+      body.value = window.readWritingWord(result.xml, result.body, result.images, result.relationships, result.styles);
       pageLayout.restore(window.readWritingLayout(result));
       update(true);
       window.UI.toast('已将正文导入新草稿', 'ok');

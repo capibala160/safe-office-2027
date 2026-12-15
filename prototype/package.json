@@ -1,6 +1,6 @@
 {
   "name": "safe-office-prototype",
-  "version": "0.77.1",
+  "version": "0.77.2",
   "private": true,
   "description": "安全智慧办公 · Agent 安全运行机制核心原型 + 办公套件控制台（平台无关；上板时平移 ArkTS）",
   "scripts": {
@@ -51,7 +51,8 @@
     "audit": "npm audit --registry=https://registry.npmjs.org --audit-level=high",
     "release": "node scripts/release.cjs",
     "evidence:run": "node scripts/evidence-run.cjs",
-    "supersede:check": "node scripts/supersede-receipt-check.cjs"
+    "supersede:check": "node scripts/supersede-receipt-check.cjs",
+    "bench:soak": "node bench/writing-soak.cjs"
   },
   "dependencies": {
     "docx": "^9.16.2",

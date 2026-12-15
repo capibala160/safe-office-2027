@@ -254,7 +254,13 @@ body { background: var(--studio-bg); color: var(--studio-text); }
 @media (max-width: 900px) {
   .studio-app { grid-template-columns: minmax(0, 1fr); }
   .studio-sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--studio-border); }
-  .studio-nav-section { display: none; }
+  .studio-nav-section { display: block; margin-top: 8px; }
+  .studio-nav-label { display: none; }
+  .studio-sidebar .nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); gap: 4px; }
+  .studio-sidebar .nav-item { width: 100%; padding: 7px 4px; justify-content: center; text-align: center; font-size: 12px; }
+  .studio-side-foot { display: block; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--studio-sidebar-border); }
+  .studio-gates, .studio-conn { display: none; }
+  .studio-account { border-top: 0; padding: 6px 4px; }
   .studio-new-task { margin-bottom: 8px; }
   .studio-content { padding: 14px; }
   .studio-header { padding: 0 14px; }

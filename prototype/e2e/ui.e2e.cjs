@@ -713,6 +713,130 @@ test('产品验收：三账号合写、光标、逐条采纳与已读同步', { 
   await b.waitForSelector('#w-inbox [data-read="true"]');
 });
 
+test('产品验收：第三方 Word 文档的数字标题样式、引用页眉页脚与多倍行距导入', { timeout: 30000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const { zipSync, strToU8 } = require('fflate');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ';
+  const doc = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document ${ns}xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>
+<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="44"/></w:rPr><w:t>第三方文档</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="1"/></w:pPr><w:r><w:t>一、总体安排</w:t></w:r></w:p>
+<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:t>普通</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>加粗</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>居中提示</w:t></w:r></w:p>
+<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>落款日期</w:t></w:r></w:p>
+<w:p><w:r><w:br w:type="page"/></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="2"/></w:pPr><w:r><w:t>（一）分项</w:t></w:r></w:p>
+<w:p><w:r><w:drawing><wp:inline><wp:extent cx="2032000" cy="1016000"/><wp:docPr id="1" name="图片"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId7"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+<w:tbl>
+<w:tr><w:tc><w:p><w:r><w:t>表头一</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>表头二</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>表头三</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>横向合并</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>纵向值</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>左</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>右</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>
+</w:tbl>
+<w:sectPr><w:headerReference w:type="even" r:id="rId8"/><w:headerReference w:type="default" r:id="rId9"/><w:footerReference w:type="even" r:id="rId10"/><w:footerReference w:type="default" r:id="rId11"/></w:sectPr>
+</w:body></w:document>`;
+  const styles = `<?xml version="1.0" encoding="UTF-8"?><w:styles ${ns}><w:style w:type="paragraph" w:styleId="a"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="1"><w:name w:val="heading 1"/></w:style><w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 2"/></w:style></w:styles>`;
+  const header = text => `<?xml version="1.0" encoding="UTF-8"?><w:hdr ${ns}><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:hdr>`;
+  const footer = text => `<?xml version="1.0" encoding="UTF-8"?><w:ftr ${ns}><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:ftr>`;
+  const rel = (id, type, target) =>
+    `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${target}"/>`;
+  const rels = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${
+    [rel('rId7', 'image', 'media/image1.png'), rel('rId8', 'header', 'header1.xml'), rel('rId9', 'header', 'header2.xml'),
+      rel('rId10', 'footer', 'footer1.xml'), rel('rId11', 'footer', 'footer2.xml')].join('')}</Relationships>`;
+  const buffer = Buffer.from(zipSync({
+    'word/document.xml': strToU8(doc), 'word/styles.xml': strToU8(styles),
+    'word/header1.xml': strToU8(header('错误页眉')), 'word/header2.xml': strToU8(header('第三方页眉')),
+    'word/footer1.xml': strToU8(footer('错误页脚')), 'word/footer2.xml': strToU8(footer('第三方页脚')),
+    'word/_rels/document.xml.rels': strToU8(rels), 'word/media/image1.png': png,
+  }));
+  const page = await (await launch(t)).newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(server.url);
+  await page.click('a[href="#/writing"]');
+  await page.setInputFiles('#w-docx', {
+    name: '第三方验收.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer,
+  });
+  await page.waitForFunction(() => document.querySelector('#w-title').value === '第三方验收');
+  const body = await page.inputValue('#w-body');
+  assert.match(body, /> 第三方文档/);
+  assert.match(body, /## 一、总体安排/);
+  assert.match(body, /普通\*\*加粗\*\*/);
+  assert.match(body, /> 居中提示/);
+  assert.match(body, />> 落款日期/);
+  assert.match(body, /---分页---/);
+  assert.match(body, /## （一）分项/);
+  assert.match(body, /!\[图片:213\]\(data:image\/png;base64,/);
+  assert.match(body, /\|表头一\|表头二\|表头三\|/);
+  assert.match(body, /\|横向合并\|::合并::\|纵向值\|/);
+  assert.match(body, /\|左\|右\|::向上合并::\|/);
+  assert.equal(await page.inputValue('#w-header'), '第三方页眉');
+  assert.equal(await page.inputValue('#w-footer'), '第三方页脚');
+  assert.equal(await page.inputValue('#w-spacing'), '1.5');
+  await page.click('#w-render');
+  assert.equal(await page.locator('#w-sheet img').count(), 1);
+});
+
+test('产品验收：低带宽手机视口下登录、讨论与草稿自动保存', { timeout: 150000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: ['author', 'reader'].map(username => ({ username, role: '员工', salt, hash })) });
+  const server = await startServer({ port: 0, auth });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  async function login(page, username) {
+    page.setDefaultTimeout(60000);
+    await page.goto(server.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.waitForURL(url => !url.pathname.endsWith('login.html'));
+    await page.waitForLoadState('load');
+    await page.locator('#nav-primary a[href="#/writing"]').click();
+    await page.waitForSelector('#w-body');
+  }
+  const author = await browser.newPage();
+  await login(author, 'author');
+  await author.fill('#w-title', '低带宽稿');
+  await author.fill('#w-body', '周四开会');
+  await author.click('#w-review');
+  await author.selectOption('#w-reviewer', 'reader');
+  await author.click('#w-invite');
+  await author.click('#w-reviews summary');
+  await author.fill('.w-thread textarea', '请核对地点');
+  await author.click('.w-thread button');
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const reader = await context.newPage();
+  const cdp = await context.newCDPSession(reader);
+  await cdp.send('Network.enable');
+  // 近似 Chrome DevTools「Slow 3G」：400 ms 延迟、上下行 400 kbps
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 400, downloadThroughput: 51200, uploadThroughput: 51200, connectionType: 'cellular3g',
+  });
+  const loaded = Date.now();
+  await login(reader, 'reader');
+  await reader.waitForSelector('#btn-logout:visible');
+  const loadMs = Date.now() - loaded;
+  assert.ok(loadMs < 60000, '低带宽首屏加载过慢：' + loadMs + 'ms');
+  await reader.tap('#w-unread button');
+  await reader.getByText('请核对地点', { exact: true }).waitFor();
+  assert.ok(await reader.locator('#w-collab').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await reader.fill('.w-thread textarea', '青竹厅已确认');
+  const sending = Date.now();
+  await reader.tap('.w-thread button');
+  await author.getByText('青竹厅已确认', { exact: true }).waitFor({ timeout: 20000 });
+  const messageMs = Date.now() - sending;
+  await reader.click('#w-dismiss');
+  const editing = Date.now();
+  await reader.fill('#w-body', '低带宽手机端编辑');
+  await reader.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor({ timeout: 30000 });
+  const saveMs = Date.now() - editing;
+  const space = await (await reader.request.get(server.url + '/api/writing/space')).json();
+  assert.equal(space.drafts[0].body, '低带宽手机端编辑');
+  console.log('LOW_BANDWIDTH_METRICS', JSON.stringify({ loadMs, saveMs, messageMs }));
+  await context.close();
+});
+
 async function dropFirstTaskPoll(page) {
   let dropped = false;
   await page.route(/\/api\/commands\/RUN-\d+$/, async (route) => {

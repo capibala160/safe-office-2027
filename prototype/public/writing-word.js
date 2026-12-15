@@ -1,12 +1,24 @@
 'use strict';
 
 // 仅从 Word XML 读取文本和支持的排版，不把外部文档节点插入页面。
-window.readWritingWord = function readWritingWord(xml, fallback, images = [], relationships = '') {
+window.readWritingWord = function readWritingWord(xml, fallback, images = [], relationships = '', stylesXml = '') {
   if (!xml) return fallback;
   const documentXml = new DOMParser().parseFromString(xml, 'application/xml');
   const main = documentXml.getElementsByTagNameNS('*', 'body')[0];
   if (!main || documentXml.querySelector('parsererror')) return fallback;
   const descendants = (node, name) => Array.from(node.getElementsByTagNameNS('*', name));
+  const styleNames = new Map();
+  if (stylesXml) {
+    const styles = new DOMParser().parseFromString(stylesXml, 'application/xml');
+    for (const style of descendants(styles, 'style')) {
+      const id = style.getAttribute('w:styleId') || style.getAttribute('styleId');
+      const name = descendants(style, 'name')[0];
+      const value = name?.getAttribute('w:val') || name?.getAttribute('val');
+      if (id && value) styleNames.set(id, value);
+    }
+  }
+  const isHeading = (/** @type {string} */ style) =>
+    /^Heading[1-6]$/i.test(style) || /^heading\s*[1-6]$/i.test(styleNames.get(style) || '');
   const media = new Map();
   if (images.length && relationships) {
     const rels = new DOMParser().parseFromString(relationships, 'application/xml');
@@ -24,7 +36,7 @@ window.readWritingWord = function readWritingWord(xml, fallback, images = [], re
   function paragraph(node, plain = false) {
     const align = value(node, 'jc');
     const style = value(node, 'pStyle') || '';
-    const heading = /^Heading[1-6]$/i.test(style);
+    const heading = isHeading(style);
     let text = '';
     let bold = false;
     for (const run of descendants(node, 'r')) {
@@ -99,10 +111,17 @@ window.readWritingLayout = function readWritingLayout(result) {
   let spacing = 1.75;
   for (const p of xml.getElementsByTagNameNS('*', 'p')) {
     const line = p.getElementsByTagNameNS('*', 'spacing')[0];
-    const size = p.getElementsByTagNameNS('*', 'sz')[0];
-    if (line?.getAttribute('w:lineRule') !== 'exact' || !size) continue;
-    const ratio = Number(line.getAttribute('w:line')) / (10 * Number(size.getAttribute('w:val')));
-    if ([1,1.5,1.75,2].includes(ratio)) { spacing = ratio; break; }
+    if (!line) continue;
+    const rule = line.getAttribute('w:lineRule') || line.getAttribute('lineRule');
+    const lineValue = Number(line.getAttribute('w:line') || line.getAttribute('line'));
+    if (!Number.isFinite(lineValue) || lineValue <= 0) continue;
+    // 本系统导出用 exact（行高按字号折算）；第三方 Word 的多倍行距用 auto（240=单倍）
+    const sizeValue = Number(p.getElementsByTagNameNS('*', 'sz')[0]?.getAttribute('w:val') || 0);
+    const ratio = rule === 'exact'
+      ? (sizeValue > 0 ? lineValue / (10 * sizeValue) : NaN)
+      : rule === 'auto' || !rule ? lineValue / 240 : NaN;
+    const rounded = Math.round(ratio * 100) / 100;
+    if ([1,1.5,1.75,2].includes(rounded)) { spacing = rounded; break; }
   }
   return { header: text(result.header || ''), footer: text(result.footer || ''), spacing, toc };
 };
