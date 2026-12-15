@@ -22,6 +22,7 @@
     { route: 'approvals', label: '审批与确认', icon: '⛨' },
     { route: 'replay', label: '任务回放', icon: '↺' },
     { route: 'files', label: '文件', icon: '▣' },
+    { route: 'reviewdesk', label: '审查工作台', icon: '◎' },
     { route: 'writing', label: '智能写作', icon: '✎' },
     { route: 'minutes', label: '纪要中心', icon: '▤' },
     { route: 'mail', label: '邮件', icon: '✉' },
@@ -36,6 +37,7 @@
     { route: 'demo', label: '演示场景', icon: '▶' },
   ];
   const TITLES = {
+    reviewdesk: '审查工作台',
     writing: '智能写作',
     dashboard: '工作台', command: '命令台', cases: '案卷', minutes: '纪要中心', mail: '邮件',
     calendar: '日历', contacts: '通讯录', files: '文件', approvals: '审批与确认',

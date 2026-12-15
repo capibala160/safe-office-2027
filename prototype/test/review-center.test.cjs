@@ -1,0 +1,100 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { startServer } = require('../server.cjs');
+const { handle,search } = require('../src/review-center.cjs');
+const { record } = require('../src/office-workbench.cjs');
+
+test('制度同义词与条款定位',()=>{
+  const hits=search('付款审批',[{body:'第一条\n支付须经批准',title:'费用办法'}]);
+  assert.equal(hits[0].line,2);
+});
+
+test('共享技能、分派、退回、复核签字、时间线与签章验真',async t=>{
+  const server=await startServer({port:0});
+  t.after(()=>server.close());
+  const service=server.service;
+  const auth={listUsers:()=>[{username:'manager',role:'管理员'},{username:'writer',role:'员工'}]};
+  const send=(action,fields={},actor='manager')=>handle(service,{actor,role:actor==='manager'?'管理员':'员工'},auth,{action,...fields},Error);
+  const skill={name:'复核',phrase:'风险',advice:'确认',template:'测试模板',version:0};
+  assert.throws(()=>send('publish',skill,'writer'));
+  send('publish',skill);
+  send('publish',{...skill,version:1});
+  assert.equal(send('list').skills.length,2);
+  const input={title:'test',body:'已支付。',roles:['财务'],sources:[]};
+  const saved=await record(service.store.db,'manager',input,Error);
+  const key=JSON.parse(service.store.db.prepare('SELECT findings FROM office_check_detail WHERE id=?').get(saved.id).findings)[0].key;
+  send('assign',{id:saved.id,key,assignee:'writer',due:'2099-10-10',note:'核对'});
+  const task=send('list',{},'writer').tasks[0];
+  const fields={task:task.id,id:saved.id,note:'核对记录'};
+  const content=Buffer.from('meeting note').toString('base64');
+  const file=send('attach',{task:task.id,name:'note.txt',content},'writer').files[0];
+  assert.equal(send('download',{task:task.id,file:file.id}).content,content);
+  send('remind',fields);
+  send('submit',fields,'writer');
+  assert.throws(()=>send('close',fields,'writer'));
+  send('return',fields);
+  send('submit',fields,'writer');
+  send('close',fields);
+  assert.equal(send('list').tasks[0].state,'已关闭');
+  const latest=await record(service.store.db,'manager',{...input,series:saved.series,body:'待付款。'},Error);
+  assert.ok(send('timeline',{id:latest.id}).events.length>=6);
+  const pair=crypto.generateKeyPairSync('ed25519');
+  process.env.SAFE_OFFICE_REPORT_SIGN_KEY=pair.privateKey.export({type:'pkcs8',format:'pem'});
+  const result=send('seal',{id:latest.id,name:skill.name,version:2});
+  assert.equal(result.report.subject,skill.template);
+  const verify=()=>crypto.verify(null,Buffer.from(JSON.stringify(result.report)),pair.publicKey,Buffer.from(result.signature,'base64'));
+  assert.ok(verify());
+  result.report.subject='changed';
+  assert.equal(verify(),false);
+});
+
+
+
+test('本地队列重启续跑和旧版本失效',()=>{
+  const { DatabaseSync }=require('node:sqlite');
+  const { prepare,queue,tick }=require('../src/local-checks.cjs');
+  const fs=require('node:fs');
+  const dir=fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'review-queue-'));
+  const path=require('node:path').join(dir,'test.db');
+  let db=new DatabaseSync(path);
+  try{
+    prepare(db);
+    db.exec('CREATE TABLE writing_spaces(owner TEXT,version INTEGER,data TEXT); CREATE TABLE review_skills(name TEXT,version INTEGER); CREATE TABLE review_actions(id TEXT,due TEXT,state TEXT)');
+    db.prepare('INSERT INTO writing_spaces VALUES (?,?,?)').run('user',1,JSON.stringify([{body:'已支付。'},{body:'尽快'}]));
+    queue(db,'user',{action:'enqueue',items:[0,1],version:1});
+    tick(db);
+    db.close();
+    db=new DatabaseSync(path);
+    prepare(db);
+    tick(db);
+    assert.ok(queue(db,'user',{}).every(j=>j.state==='完成'));
+    queue(db,'user',{action:'enqueue',items:[0],version:1});
+    db.exec('UPDATE writing_spaces SET version=2');
+    tick(db);
+    assert.match(queue(db,'user',{}).at(-1).state,/更新/);
+  }finally{
+    db.close();
+    fs.unlinkSync(path);
+    fs.rmdirSync(dir);
+  }
+});
+
+
+
+test('预检任务按账号暂停、恢复和取消',()=>{
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  const {prepare,queue}=require('../src/local-checks.cjs');
+  prepare(db);
+  const [job]=queue(db,'owner',{action:'enqueue',version:2,items:[0]});
+  const update=(action,actor='owner')=>queue(db,actor,{id:job.id,action});
+  assert.equal(update('pause')[0].state,'暂停');
+  assert.equal(update('resume','other').length,0);
+  assert.equal(update('resume')[0].state,'排队');
+  assert.equal(update('cancel')[0].state,'取消');
+  assert.equal(update('resume')[0].state,'取消');
+  db.close();
+});
+

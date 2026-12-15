@@ -533,6 +533,73 @@ test('智能写作：手机审阅与桌面讨论自动同步、未读及草稿�
   await reader.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor();
 });
 
+test('审查工作台：登记结果、统计、返回原稿复审', { timeout: 30000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-body', '款项已支付。');
+  await page.click('#w-check-center');
+  await page.click('[data-record]');
+  await page.locator('.office-review [role=status]').filter({ hasText: '已登记' }).waitFor();
+  await page.click('.office-review [data-close]');
+  await page.locator('#w-status').filter({ hasText: '已同步' }).waitFor();
+  await page.click('a[href="#/reviewdesk"]');
+  await page.locator('.nav-item[href="#/reviewdesk"].active').waitFor();
+  assert.equal(await page.textContent('#crumbs'), '审查工作台');
+  await page.locator('[data-history]').filter({ hasText: '待处理 1 项' }).waitFor();
+  await page.locator('[data-drafts] a').first().click();
+  await page.locator('.office-review').waitFor();
+});
+
+test('智能审查中心：跨文件核对、联合审查与报告', { timeout: 40000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(9000);
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-body', '合同金额：300元。项目安排需沟通。');
+  await page.route('**/api/documents', r => r.fulfill({ json: { items: [{ id: 'T1', title: '报价', level: '公开' }] } }));
+  await page.route('**/api/documents/T1', r => r.fulfill({ json: { document: { title: '报价', body: '合同金额：200元。', documentHash: 'v1' } } }));
+  await page.route('**/api/chat', r => r.fulfill({ json: { reply: JSON.stringify([{ quote: '项目安排需沟通', question: '何时沟通？' }]) } }));
+  await page.click('#w-check-center');
+  const dialog = page.locator('.office-review');
+  await dialog.getByText(/知识中心/).click();
+  await dialog.locator('[data-docs] input').check();
+  await dialog.getByText(/合同金额存在不同表述/).waitFor();
+  await dialog.locator('[data-docs] input').uncheck();
+  await dialog.locator('[data-ai]').click();
+  await dialog.getByText(/何时沟通/).waitFor();
+  for (const format of ['docx','pdf']) {
+    await dialog.locator('[data-format]').selectOption(format);
+    const pending = page.waitForEvent('download');
+    await dialog.locator('[data-report]').click();
+    const file = await pending;
+    assert.equal(file.suggestedFilename(), '审查报告.' + format);
+    assert.ok(require('node:fs').statSync(await file.path()).size > 100);
+  }
+});
+
+test('智能审查中心：采纳后复审、定位与历史', { timeout: 30000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-body', '1200元+800元=2500元。\n项目经费已支付。');
+  await page.click('#w-check-center');
+  const dialog = page.locator('.office-review');
+  await dialog.getByText('采纳并复审').click();
+  assert.match(await page.inputValue('#w-body'), /2000元/);
+  await dialog.locator('[data-history]').filter({ hasText: '已采纳' }).waitFor({ state: 'attached' });
+  await dialog.getByText('定位原文').click();
+  assert.equal(await page.locator('#w-body').evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), '已支付');
+});
+
 test('产品验收：多轮写作、偏好、质量评价与 A4 排版导出', { timeout: 45000 }, async t => {
   const server = await startServer({ port: 0 });
   t.after(() => server.close());

@@ -1,0 +1,226 @@
+'use strict';
+
+const crypto = require('node:crypto');
+
+function terms(/** @type {string} */ text) {
+  const normalized = text.normalize('NFKC').toLowerCase().replace(/支付|付费|结算|打款/g,'付款')
+    .replace(/报销|差旅费|开支/g,'费用').replace(/批准|核准|审核/g,'审批')
+    .replace(/离职|离岗|解除劳动关系/g,'离职').replace(/合同解除|终止合同|解约/g,'解约')
+    .replace(/保密|涉密|机密信息/g,'保密').replace(/逾期|超期|超过期限/g,'逾期')
+    .replace(/违约金|滞纳金|罚息/g,'违约金').replace(/开票|发票|票据/g,'发票')
+    .replace(/采购|购置/g,'购买').replace(/协议|契约/g,'合同').replace(/\s/g,'');
+  const set = new Set();
+  for (let i = 1; i < normalized.length; i++) set.add(normalized.slice(i - 1,i + 1));
+  return set;
+}
+
+/** @param {string} query @param {any[]} documents */
+function search(query,documents) {
+  const wanted = terms(query);
+  const hits = [];
+  for (const doc of documents) {
+    let line = 0;
+    for (const full of doc.body.split('\n')) {
+      line++;
+      for(let offset=0;offset<full.length;offset+=700){
+      const paragraph=full.slice(offset,offset+800);
+      if (!paragraph.trim()) continue;
+      const words = terms(paragraph.slice(0,1200));
+      let score = 0;
+      for (const word of words) if (wanted.has(word)) score++;
+      if (score) hits.push({ title:doc.title, doc:doc.doc, revision:doc.revision, category:doc.category,
+        expires:doc.expires, line, quote:paragraph.slice(0,1200), offset,score:score/Math.sqrt(words.size*wanted.size) });
+      }
+    }
+  }
+  return hits.sort((a,b) => b.score-a.score).slice(0,12);
+}
+
+/** @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType */
+function handle(service, context, auth, input, ErrorType) {
+  const db = service.store.db;
+  const actor = context.actor || '';
+  const admin = context.role === '管理员' && !!actor;
+  const users = auth?.listUsers() || [];
+  const now = new Date().toISOString();
+  const day = now.slice(0,10);
+  const fail = (/** @type {string} */ message) => { throw new ErrorType('BAD_REQUEST',message,400); };
+  const required = (/** @type {any} */ v, max=200) => {
+    if (typeof v !== 'string' || !v.trim() || v.length>max) fail('内容为空或超出长度限制');
+    return v.trim();
+  };
+  const event = (/** @type {string} */ series, /** @type {string} */ action, /** @type {string} */ note) =>
+    db.prepare('INSERT INTO review_events(series,actor,action,note,created,owner) VALUES (?,?,?,?,?,?)').run(series,actor,action,note,now,row.actor);
+  const department = (/** @type {string} */ name) => users.find((/** @type {any} */ u) => u.username===name)?.department || '未分部门';
+  const skills = db.prepare('SELECT * FROM review_skills ORDER BY version DESC').all();
+  if (['files','attach','download'].includes(input.action)) {
+    const task=db.prepare('SELECT * FROM review_actions WHERE id=?').get(input.task);
+    if(!actor || !task || (!admin && task.assignee!==actor && task.owner!==actor))fail('无权访问整改附件');
+    if(input.action==='attach'){
+      if(task.state==='已关闭')fail('整改已关闭');
+      const name=required(input.name,120);
+      if(!/\.(pdf|png|jpe?g|txt|docx)$/i.test(name) || /[\\/]/.test(name))fail('附件格式不支持');
+      const bytes=Buffer.from(required(input.content,800000),'base64');
+      if(!bytes.length || bytes.length>524288)fail('附件上限 512 KB');
+      const scan=require('./file-scan.cjs').scanAttachment(bytes,{filename:name});
+      if(!scan.ok)fail(scan.reason || '附件检查未通过');
+      db.prepare('INSERT INTO review_files VALUES (?,?,?,?,?,?)').run(crypto.randomUUID(),task.id,actor,name,bytes,now);
+      service.auditAction(actor,'上传整改附件',{task:task.id,bytes:bytes.length});
+    }
+    if(input.action==='download'){
+      const file=db.prepare('SELECT content FROM review_files WHERE id=? AND task=?').get(input.file,task.id);
+      if(!file)fail('附件不存在');
+      return {content:Buffer.from(file.content).toString('base64')};
+    }
+    return {files:db.prepare('SELECT id,name,actor,created FROM review_files WHERE task=?').all(task.id)};
+  }
+  if (['queue','enqueue','pause','resume','cancel'].includes(input.action)) {
+    return {jobs:require('./local-checks.cjs').queue(db,actor,input)};
+  }
+  if (input.action === 'list') {
+    const tasks = db.prepare('SELECT * FROM review_actions WHERE owner=? OR assignee=? OR ?=1 ORDER BY due').all(actor,actor,Number(admin));
+    const from = input.from || '0000-01-01';
+    const to = input.to || day;
+    const rows = db.prepare('SELECT actor,created,total,pending FROM office_checks WHERE (actor=? OR ?=1) AND substr(created,1,10) BETWEEN ? AND ? ORDER BY created')
+      .all(actor,Number(admin),from,to);
+    const days = new Map();
+    const heat = new Map();
+    const closures = new Map();
+    const events = db.prepare(`SELECT created,action FROM review_events WHERE (owner=? OR ?=1)
+      AND substr(created,1,10) BETWEEN ? AND ? AND (action='已关闭' OR action LIKE '分派给 %')`)
+      .all(actor,Number(admin),from,to);
+    for(const entry of events){
+      const date=entry.created.slice(0,10);
+      const totals=closures.get(date)||{date,assigned:0,closed:0};
+      if(entry.action==='已关闭')totals.closed++;
+      else totals.assigned++;
+      closures.set(date,totals);
+    }
+    const stats = new Map();
+    for (const row of rows) {
+      const name = department(row.actor);
+      const point = stats.get(name) || { name, count:0,total:0,pending:0 };
+      point.count++;
+      point.total+=row.total;
+      point.pending+=row.pending;
+      stats.set(name,point);
+      const dayKey=row.created.slice(0,10);
+      const cellKey=JSON.stringify([name,dayKey]);
+      const cell=heat.get(cellKey)||{name,date:dayKey,total:0,pending:0};
+      cell.total+=row.total;
+      cell.pending+=row.pending;
+      heat.set(cellKey,cell);
+      const date=row.created.slice(0,10);
+      const bucket=days.get(date)||{date,total:0,pending:0};
+      bucket.total+=row.total;
+      bucket.pending+=row.pending;
+      days.set(date,bucket);
+    }
+    const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+    for(const task of tasks){
+      if(task.state!=='已关闭' && task.due<=today)task.alert=task.due<today?'逾期升级':'今日到期';
+    }
+    return { actor,admin,skills,tasks,heat:[...heat.values()],closures:[...closures.values()].sort((a,b)=>a.date.localeCompare(b.date)),days:[...days.values()],stats:[...stats.values()], users:users.filter((/** @type {any} */ u) =>
+      ['管理员','员工'].includes(u.role)).map((/** @type {any} */ u)=>u.username) };
+  }
+  if (input.action === 'search') {
+    const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
+    const docs = [];
+    for (const row of db.prepare('SELECT * FROM office_standards WHERE expires>=?').all(day)) {
+      if (!visible.has(row.doc) || (input.category && input.category!==row.category)) continue;
+      const file = service.getDocument(row.doc,context);
+      if (file.body && !file.tainted && file.level!=='机密' && file.documentHash===row.digest) docs.push({...row,title:file.title,body:file.body});
+    }
+    return {hits:search(required(input.query,200000),docs)};
+  }
+  if (input.action === 'publish') {
+    if (!admin) throw new ErrorType('FORBIDDEN','限管理员发布',403);
+    const name = required(input.name,50);
+    const phrase = required(input.phrase,120);
+    const advice = required(input.advice,300);
+    const template = required(input.template,500);
+    const version = (skills.find((/** @type {any} */ skill)=>skill.name===name)?.version || 0)+1;
+    if (input.version !== version-1) fail('版本已更新，请刷新');
+    db.prepare('INSERT INTO review_skills VALUES (?,?,?,?,?,?,?)').run(name,version,phrase,advice,template,actor,now);
+    service.auditAction(actor,'发布共享审查技能',{name,version});
+    return {version};
+  }
+  const row = db.prepare('SELECT c.*,d.series,d.findings FROM office_checks c JOIN office_check_detail d ON c.id=d.id WHERE c.id=?').get(input.id || '');
+  const task = db.prepare('SELECT * FROM review_actions WHERE id=?').get(input.task || '');
+  if (!row || !(admin || row.actor===actor || (task && task.check_id===row.id && task.assignee===actor))) {
+    throw new ErrorType('FORBIDDEN','无权操作此审查记录',403);
+  }
+  const series = row.series;
+  const history = db.prepare('SELECT c.id,c.created,c.total,c.pending,c.operation,c.digest FROM office_checks c JOIN office_check_detail d ON c.id=d.id WHERE d.series=? AND c.actor=? ORDER BY c.rowid').all(series,row.actor);
+  const timeline = () => {
+    const log = db.prepare('SELECT actor,action,note,created FROM review_events WHERE series=? AND owner=? ORDER BY seq').all(series,row.actor);
+    for (const check of history) {
+      log.push({actor:row.actor,action:'登记复审',note:check.id+' · 待处理 '+check.pending,created:check.created});
+      if (check.operation) {
+        const sent = service.store.getOutboxByOperation(check.operation);
+        if (sent) log.push({actor:row.actor,action:'投递 · '+sent.state,note:sent.messageId || sent.outboxId,created:sent.updatedAt || check.created});
+        const archived = db.prepare("SELECT id,created FROM writing_finals WHERE owner=? AND json_extract(snapshot,'$.receipt.operationId')=?").all(row.actor,check.operation);
+        for (const item of archived) log.push({actor:row.actor,action:'定稿归档',note:item.id,created:item.created});
+        const op = service.store.getOperation(check.operation);
+        for (const transition of service.store.listEvents().filter((/** @type {any} */ entry)=>entry.operationId===check.operation)) {
+          log.push({actor:transition.actor || row.actor,action:'审批节点 · '+(transition.type || transition.state || transition.event || '状态变更'),
+            note:check.operation,created: String(transition.createdAt || transition.at || check.created)});
+        }
+        if (op) log.push({actor:row.actor,action:'送审 · '+op.state,note:check.operation,created:op.createdAt || check.created});
+      }
+    }
+    return log.sort((/** @type {any} */ a,/** @type {any} */ b)=>a.created.localeCompare(b.created));
+  };
+  if (input.action==='timeline') return {series,events:timeline()};
+  if (!actor) fail('请登录后操作');
+  if (input.action==='seal') {
+    if (!admin || row.pending || history.at(-1).id!==row.id) fail('请管理员选择已完成的最新复审记录');
+    if (db.prepare("SELECT 1 FROM review_actions WHERE series=? AND owner=? AND state<>'已关闭'").get(series,row.actor)) fail('仍有整改未关闭');
+    const skill = skills.find((/** @type {any} */ item)=>item.name===input.name && item.version===input.version);
+    const report = { series,check:row.id,subject:skill?.template || '企业审查报告',skill:skill?.name,version:skill?.version,
+      digest:row.digest,findings:JSON.parse(row.findings),events:timeline(),signedBy:actor,signedAt:now };
+    const key = process.env.SAFE_OFFICE_REPORT_SIGN_KEY;
+    if (!key) fail('请先配置 SAFE_OFFICE_REPORT_SIGN_KEY 服务端签章私钥');
+    const privateKey = crypto.createPrivateKey(String(key).replace(/\\n/g,'\n'));
+    if (privateKey.asymmetricKeyType!=='ed25519') fail('签章需要 Ed25519 私钥');
+    const signature = crypto.sign(null,Buffer.from(JSON.stringify(report)),privateKey).toString('base64');
+    const publicKey = crypto.createPublicKey(privateKey).export({format:'pem',type:'spki'}).toString();
+    event(series,'报告签章',row.id);
+    return {report,signature,publicKey};
+  }
+  const note = required(input.note,500);
+  let target = '';
+  service.store._transaction(()=>{
+    if (input.action==='assign') {
+      if (!admin && row.actor!==actor) fail('仅作者或管理员可分派');
+      if (db.prepare('SELECT 1 FROM review_actions WHERE check_id=? AND issue=?').get(row.id,input.key)) fail('该问题已分派');
+      const issue = JSON.parse(row.findings).find((/** @type {any} */ f)=>f.key===input.key);
+      if (!issue || !users.some((/** @type {any} */ u)=>u.username===input.assignee && ['员工','管理员'].includes(u.role))) fail('请选择有效问题及责任人');
+      if (!/^\d{4}-\d\d-\d\d$/.test(input.due) || input.due<day || !Number.isFinite(Date.parse(input.due)) ||
+        new Date(input.due).toISOString().slice(0,10)!==input.due) fail('请指定有效期限');
+      if (db.prepare('SELECT 1 FROM review_actions WHERE check_id=? AND issue=?').get(row.id,issue.key)) fail('问题已分派');
+      target = input.assignee;
+      db.prepare('INSERT INTO review_actions VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+        .run(crypto.randomUUID(),row.id,series,row.actor,issue.key,issue.label,target,input.due,'待整改',note,now);
+      event(series,'分派给 '+target+' · '+input.due,issue.label+' · '+note);
+      return;
+    }
+    if (!task || task.check_id!==row.id || task.state==='已关闭') fail('任务无效或已结束');
+    const owner = actor===task.owner || admin;
+    let state = task.state;
+    target = task.assignee;
+    if (input.action==='submit' && task.assignee===actor && state==='待整改') {
+      state='待复核';
+      target=task.owner;
+    } else if (input.action==='close' && owner && actor!==task.assignee && state==='待复核') {
+      state='已关闭';
+      event(series,'复核签字 · '+actor,task.label+' · '+note);
+    } else if (input.action==='return' && owner && state==='待复核') state='待整改';
+    else if (input.action!=='remind' || !owner) fail('操作权限不足或状态已变更');
+    db.prepare('UPDATE review_actions SET state=?,note=?,updated=? WHERE id=?').run(state,note,now,task.id);
+    event(series,input.action==='remind'?'催办':state,task.label+' · '+note);
+  });
+  if (target) require('./writing-push.cjs').notify(db,[target]);
+  return {ok:true};
+}
+module.exports={handle,search};

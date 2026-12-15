@@ -742,11 +742,33 @@ function createConsoleServer({
           const decision = await guard?.checkInput(content);
           service.auditAction(context.actor, '智能写作请求', { sources: ids, semantic: decision?.level || '未启用' });
           if (decision?.level === 'block') throw new ConsoleError('BAD_REQUEST', '输入语义检查未通过');
-          const result = await service.chat(body.messages);
+          const second = body.action === '专业审查' && body.second === true;
+          const alternate = process.env.SAFE_OFFICE_REVIEW_MODEL;
+          if (second && (!alternate || alternate === process.env.SAFE_OFFICE_LLM_MODEL ||
+            body.messages[0].content.length > 4000 || body.messages[0].role !== 'user')) {
+            throw new ConsoleError('BAD_REQUEST', '请配置不同的复核模型并检查输入');
+          }
+          const secondary = second ? require('./src/llm.cjs').createLlmFromEnv({
+            ...process.env, SAFE_OFFICE_LLM_MODEL: alternate,
+          }) : null;
+          if (second && (!secondary || !('chat' in secondary))) throw new ConsoleError('CHAT_UNAVAILABLE', '复核模型不可用', 503);
+          let result;
+          if (secondary && 'chat' in secondary) {
+            try {
+              result = { reply: String(await secondary.chat(body.messages)).slice(0, 4000) };
+            } catch {
+              throw new ConsoleError('CHAT_FAILED', '复核模型暂时无法回复，请稍后重试。', 502);
+            }
+          } else {
+            result = await service.chat(body.messages);
+          }
           checkWritingSources(service, context, body);
           const review = await guard?.checkOutput(result.reply, { level: '内部' });
           const evidence = content.endsWith(marker + originalText) ? originalText : '';
-          const checked = require('./src/writing-facts.cjs').constrainWritingReply(evidence, result.reply, isAssessment);
+          const { constrainWritingReply } = require('./src/writing-facts.cjs');
+          const checked = body.action === '专业审查'
+            ? require('./src/review-opinions.cjs').validate(evidence, result.reply)
+            : constrainWritingReply(evidence, result.reply, isAssessment);
           service.auditAction(context.actor, '智能写作生成', {
             sources: ids, semantic: review?.level || '未启用', factFiltered: checked.filtered,
           });
@@ -971,6 +993,81 @@ function createConsoleServer({
           throw new ConsoleError('BAD_REQUEST', '请检查推送服务配置与浏览器订阅');
         }
         return sendJson(res, 200, { ok: true });
+      }
+      if (pathname === '/api/writing/center' && method === 'POST') {
+        requireRole(req,ROLE_STAFF,'审查管理');
+        const input = await readJson(req,1024*1024);
+        return sendJson(res,200,{ok:true,...require('./src/review-center.cjs').handle(service,userContext(req),auth,input,ConsoleError)});
+      }
+      if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '审查工作台');
+        const context = userContext(req);
+        const actor = context.actor || '';
+        const admin = context.role === '管理员';
+        const db = service.store.db;
+        const today = new Date().toISOString().slice(0, 10);
+        if (method === 'POST') {
+          const input = await readJson(req, 4 * 1024 * 1024);
+          if (input.action === 'history') {
+            if (!admin || typeof input.doc !== 'string') throw new ConsoleError('FORBIDDEN','仅管理员可回看制度',403);
+            const file = service.getDocument(input.doc,context);
+            if (!file.body || file.tainted || file.level === '机密' || !service.listDocuments(context).some((/** @type {any} */ d) => d.id === input.doc && !d.deleted)) {
+              throw new ConsoleError('FORBIDDEN','资料不可用',403);
+            }
+            const versions = db.prepare('SELECT revision,category,expires,editor,digest,published FROM office_standard_history WHERE doc=? ORDER BY revision DESC').all(input.doc);
+            const version = Number.isSafeInteger(input.revision) ? db.prepare('SELECT snapshot FROM office_standard_history WHERE doc=? AND revision=?').get(input.doc,input.revision) : null;
+            return sendJson(res,200,{ok:true,versions,version});
+          }
+          if (input.action === 'publish') {
+            if (!admin) throw new ConsoleError('FORBIDDEN', '只有管理员可维护制度库', 403);
+            const { doc, category, expires, revision } = input;
+            if (!['企业制度','法规','业务模板'].includes(category) || typeof doc !== 'string'
+              || typeof expires !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(expires)
+              || !Number.isFinite(Date.parse(expires)) || new Date(expires).toISOString().slice(0,10) !== expires) {
+              throw new ConsoleError('BAD_REQUEST', '请填写类别与有效期');
+            }
+            checkWritingSources(service, context, input);
+            const file = service.getDocument(doc, context);
+            if (!file.body || file.tainted || file.level === '机密' || input.sourceHashes?.[doc] !== file.documentHash ||
+                !input.sources?.includes(doc)) throw new ConsoleError('CONFLICT', '请重新读取资料', 409);
+            db.exec('BEGIN IMMEDIATE');
+            try {
+            const saved = !revision
+              ? db.prepare('INSERT OR IGNORE INTO office_standards VALUES (?,?,?,?,1,?)').run(doc,file.documentHash,category,expires,actor)
+              : db.prepare('UPDATE office_standards SET digest=?,category=?,expires=?,revision=revision+1,editor=? WHERE doc=? AND revision=?')
+                .run(file.documentHash,category,expires,actor,doc,revision);
+            if (!saved.changes) throw new ConsoleError('CONFLICT', '制度版本已更新，请刷新', 409);
+            db.prepare(`INSERT INTO office_standard_history(doc,revision,digest,category,expires,editor,published,snapshot)
+              SELECT doc,revision,digest,category,expires,editor,?,? FROM office_standards WHERE doc=?`)
+              .run(new Date().toISOString(),file.body,doc);
+            db.exec('COMMIT');
+            } catch (error) { db.exec('ROLLBACK'); throw error; }
+            service.auditAction(actor, '发布审查依据', { doc, category, expires, revision: (revision || 0) + 1 });
+            return sendJson(res, 200, { ok: true });
+          }
+          const { body, title, total, pending, roles } = input;
+          if (input.action !== 'record' || typeof body !== 'string' || typeof title !== 'string'
+            || !Number.isSafeInteger(total) || !Number.isSafeInteger(pending) || pending < 0 || total < pending ||
+            !Array.isArray(roles) || roles.length > 8 || roles.some((/** @type {any} */ role) => typeof role !== 'string' || role.length > 20)) {
+            throw new ConsoleError('BAD_REQUEST', '审查记录格式错误');
+          }
+          checkWritingSources(service, context, input);
+          const saved = await require('./src/office-workbench.cjs').record(db,actor,input,ConsoleError);
+          service.auditAction(actor,'记录文稿审查',saved);
+          return sendJson(res,200,{ ok:true,...saved });
+        }
+        const visible = service.listDocuments(context).filter((/** @type {any} */ d) => !d.deleted);
+        const standards = db.prepare('SELECT * FROM office_standards').all().flatMap((/** @type {any} */ row) => {
+          if (!visible.some((/** @type {any} */ d) => d.id === row.doc)) return [];
+          const file = service.getDocument(row.doc,context);
+          return [{ ...row, valid: row.expires >= today && !!file.body && !file.tainted && file.level !== '机密' && file.documentHash === row.digest }];
+        });
+        const history = admin
+          ? db.prepare('SELECT * FROM office_checks ORDER BY created DESC LIMIT 100').all()
+          : db.prepare('SELECT * FROM office_checks WHERE actor=? ORDER BY created DESC LIMIT 100').all(actor);
+        const stats = require('./src/office-workbench.cjs').statistics(db,history);
+        const second = !!process.env.SAFE_OFFICE_REVIEW_MODEL && process.env.SAFE_OFFICE_REVIEW_MODEL !== process.env.SAFE_OFFICE_LLM_MODEL;
+        return sendJson(res,200,{ ok:true,admin,standards,history,stats,second,required:process.env.SAFE_OFFICE_REQUIRE_REVIEW === '1' });
       }
       if (pathname === '/api/writing/counts' && method === 'GET') {
         requireRole(req, ROLE_STAFF, '消息中心');
@@ -1435,7 +1532,14 @@ function createConsoleServer({
         if (commandRateLimited(req)) throw new ConsoleError('RATE_LIMITED', '任务次数已达上限', 429);
         const input = await readJson(req, 900 * 1024);
         checkWritingSources(service, userContext(req), input);
-        return sendJson(res, 200, await service.submitWritingMail(input, userContext(req)));
+        const actor = req.user?.username || '';
+        require('./src/office-workbench.cjs').enforce(service.store.db,actor,input,ConsoleError);
+        const result = await service.submitWritingMail(input, userContext(req));
+        if (input.checkId) {
+          service.store.db.prepare('UPDATE office_checks SET operation=? WHERE id=? AND actor=?').run(result.operationId,input.checkId,actor);
+          service.auditAction(actor,'关联审查与送审',{ id:input.checkId, operationId:result.operationId });
+        }
+        return sendJson(res, 200, result);
       }
       if (pathname === '/api/mail/inbox' && method === 'GET') {
         requireRole(req, ROLE_AUDIT, '读取收件箱');
@@ -2149,6 +2253,14 @@ async function startServer({
     const listen = () => {
       server.once('error', reject);
       server.listen(port, host, () => {
+        const localChecks = require('./src/local-checks.cjs');
+        localChecks.prepare(instance.store.db);
+        const timer = setInterval(() => {
+          try { localChecks.tick(instance.store.db); }
+          catch { console.warn('本地预检暂时不可用'); }
+        },500);
+        timer.unref();
+        server.once('close',()=>clearInterval(timer));
         const address = server.address();
         const actualPort = typeof address === 'object' && address ? address.port : port;
         // 临时端口恰好落在 fetch 禁用列表：关掉重试，避免测试偶发 bad port

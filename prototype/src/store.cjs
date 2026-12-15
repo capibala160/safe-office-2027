@@ -81,6 +81,36 @@ class OperationStore {
       CREATE TABLE IF NOT EXISTS writing_push (
         endpoint TEXT PRIMARY KEY, actor TEXT NOT NULL, subscription TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS office_standards (
+        doc TEXT PRIMARY KEY, digest TEXT NOT NULL, category TEXT NOT NULL,
+        expires TEXT NOT NULL, revision INTEGER NOT NULL, editor TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS office_standard_history (
+        doc TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, category TEXT NOT NULL,
+        expires TEXT NOT NULL, editor TEXT NOT NULL, published TEXT NOT NULL, snapshot TEXT,
+        PRIMARY KEY(doc,revision)
+      );
+      INSERT OR IGNORE INTO office_standard_history(doc,revision,digest,category,expires,editor,published)
+        SELECT doc,revision,digest,category,expires,editor,'' FROM office_standards;
+      CREATE TABLE IF NOT EXISTS office_check_detail (
+        id TEXT PRIMARY KEY, series TEXT NOT NULL, sources TEXT NOT NULL, findings TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS office_check_series ON office_check_detail(series);
+      CREATE TABLE IF NOT EXISTS review_skills (
+        name TEXT,version INTEGER,phrase TEXT,advice TEXT,template TEXT,editor TEXT,created TEXT,PRIMARY KEY(name,version)
+      );
+      CREATE TABLE IF NOT EXISTS review_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,series TEXT,actor TEXT,action TEXT,note TEXT,created TEXT,owner TEXT
+      );
+      CREATE TABLE IF NOT EXISTS review_actions (
+        id TEXT PRIMARY KEY,check_id TEXT,series TEXT,owner TEXT,issue TEXT,label TEXT,assignee TEXT,due TEXT,state TEXT,note TEXT,updated TEXT,
+        UNIQUE(check_id,issue)
+      );
+      CREATE TABLE IF NOT EXISTS office_checks (
+        id TEXT PRIMARY KEY, actor TEXT NOT NULL, digest TEXT NOT NULL, created TEXT NOT NULL,
+        total INTEGER NOT NULL, pending INTEGER NOT NULL, roles TEXT NOT NULL, operation TEXT
+      );
+      CREATE INDEX IF NOT EXISTS office_checks_actor ON office_checks(actor,created);
       CREATE TABLE IF NOT EXISTS writing_seen (
         actor TEXT, notice TEXT, PRIMARY KEY(actor,notice)
       );

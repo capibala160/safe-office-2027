@@ -123,3 +123,44 @@
 #w-sheet td { padding: 6px; min-width: 3em; }
 #w-sheet img { display: block; margin: 8px auto; }
 #w-render { color: var(--studio-accent); font-weight: 600; }
+dialog.office-review { width: min(780px, 94vw); max-height: 86vh; overflow: auto; }
+.office-review .w-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+.office-review .card { margin: 12px 0; padding: 14px; }
+.office-review .card p, .office-review [data-history] { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+.office-review .card button { margin-right: 8px; }
+.office-review select.input { width: auto; }
+
+
+.review-center details { padding: 12px 0; border-bottom: 1px solid #8995a733; }
+.review-center summary { cursor: pointer; font-weight: 600; }
+.review-center .input:not([type=checkbox]), .review-center select { width: auto; max-width: 100%; margin: 6px; padding: 7px; }
+.review-center input[type=checkbox] { width: auto; }
+.review-center label { display: block; padding: 6px; }
+.review-center p { overflow-wrap: anywhere; }
+.review-center progress { accent-color: #08786b; max-width: 100%; }
+
+
+@media (max-width: 700px) {
+  .review-center, .office-review { overflow-wrap: anywhere; min-width: 0; }
+  .review-center button, .office-review button, #view [data-approve] { min-height: 44px; margin: 4px; }
+  .review-center input, .review-center select { max-width: 100%; font-size: 16px; }
+  .review-center details { min-width: 0; }
+}
+
+
+.review-heat { overflow-x: auto; margin: 10px 0; }
+.review-heat table { border-spacing: 3px; font-variant-numeric: tabular-nums; }
+.review-heat th, .review-heat td { min-width: 60px; padding: 8px; text-align: center; white-space: nowrap; }
+.review-heat th:first-child { position: sticky; left: 0; background: Canvas; color: CanvasText; }
+@media (max-width: 700px) {
+  .review-center button, .office-review button { min-height: 44px; margin: 3px; }
+  .review-center pre, .office-review pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+@media print {
+  body:has(.review-heat) * { visibility:hidden; }
+  body:has(.review-heat) .review-center > details:first-child,
+  body:has(.review-heat) .review-center > details:first-child * { visibility:visible; }
+  body:has(.review-heat) .review-center > details:first-child { position:absolute; inset:0; }
+  body:has(.review-heat) .review-center button { display:none; }
+  .review-heat { print-color-adjust: exact; }
+}

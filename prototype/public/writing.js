@@ -146,7 +146,7 @@ window.Views.writing = async function writing(root, { store }) {
       </section>
       <section class="card w-paper">
         <div class="spread"><span id="w-status" role="status"></span>
-          <button class="btn ghost small" id="w-history">历史版本</button></div>
+          <button class="btn small" id="w-check-center">智能审查</button><button class="btn ghost small" id="w-history">历史版本</button></div>
         <button id="w-merge" class="btn ghost" hidden>合并服务器版本并保留本地副本</button>
         <div class="w-actions"><button id="w-star" class="btn ghost small">收藏</button>
           <button id="w-trash" class="btn ghost small">移入回收站</button></div>
@@ -892,10 +892,15 @@ window.Views.writing = async function writing(root, { store }) {
     send.disabled = true;
     get('feedback').textContent = '正在送审…';
     try {
+      const policy = await window.API.get('/api/writing/workbench');
+      if ((policy.required || current.reviewRequired) && !current.checkId) throw new Error('请完成当前稿件复审并处理待核实事项');
       const result = await window.API.post('/api/writing/mail', {
-        to: get('to').value.trim(), title: title.value, body: body.value, sourceHashes: current.sourceHashes, sources: current.sources || [],
+        checkId: current.checkId,
+        to: get('to').value.trim(), title: title.value, body: body.value, sourceHashes: current.checkEvidence?.sourceHashes || current.sourceHashes, sources: current.checkEvidence?.sources || current.sources || [],
       });
       draft.operations = [result.operationId, ...(draft.operations || [])];
+      delete draft.checkId;
+      delete draft.checkEvidence;
       persist();
       const link = document.createElement('a');
       link.href = '#/approvals';
@@ -972,6 +977,7 @@ window.Views.writing = async function writing(root, { store }) {
     }
     checkpoint = force;
     current.layout = layout;
+    if (current.checkId && (current.title !== title.value || current.body !== body.value)) delete current.checkId;
     Object.assign(current, { title: title.value, body: body.value, time: Date.now(), font, size, sources, sourceHashes, citations: citations.filter(item => body.value.includes(item.paragraph)) });
     drafts.unshift(current);
     persist(!force);
@@ -1066,6 +1072,23 @@ window.Views.writing = async function writing(root, { store }) {
     };
     dialog.showModal();
   }
+  get('check-center').onclick = () => {
+    if (!current.archived) update();
+    window.openOfficeReview({
+      draft: current, body, title, save: () => persist(),
+      locate(start, length) {
+        if (body.hidden) get('render').click();
+        body.focus();
+        body.setSelectionRange(start, start + length);
+        const line = body.value.slice(0, start).split('\n').length;
+        body.scrollTop = Math.max(0, (line - 3) * (parseFloat(getComputedStyle(body).lineHeight) || 24));
+      },
+      apply(start, length, replacement) {
+        body.setRangeText(replacement, start, start + length, 'select');
+        update(true);
+      },
+    });
+  };
   get('history').onclick = () => preview();
   get('cancel').onclick = () => dialog.close();
 
@@ -1227,5 +1250,15 @@ window.Views.writing = async function writing(root, { store }) {
   notices();
   if (imported) persist();
   else if (dirty || (!remote.version && drafts.length)) sync();
+  if (window.officeReviewTarget) {
+    const target = window.officeReviewTarget;
+    delete window.officeReviewTarget;
+    const match = drafts.find(d => d.title === target.title && d.time === target.time && d.body === target.body);
+    if (match) {
+      open(match);
+      get('check-center').click();
+    } else window.UI.toast('文稿已更新，请从列表重新选择', 'error');
+  }
+
 };
 
