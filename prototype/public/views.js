@@ -1691,7 +1691,7 @@
       <section class="card">
         <div class="card-head"><h2>导入真实资料</h2><span class="sub">.txt / .md / .docx，单个 ≤5MB</span></div>
         <div class="btn-row">
-          <input type="file" id="doc-file" accept=".txt,.md,.markdown,.docx" />
+          <input type="file" multiple id="doc-file" accept=".txt,.md,.markdown,.docx" />
           <select id="doc-level" class="select"><option value="内部">内部</option><option value="公开">公开</option><option value="机密">机密</option></select>
           <button class="btn small" id="doc-import">导入</button>
         </div>
@@ -1709,12 +1709,19 @@
       </section>
       <section class="card">
         <div class="card-head"><h2>文件列表</h2><span class="sub">${docs.length} 项</span></div>
+        <div class="w-actions" id="file-tools">
+          <input class="input" type="search" placeholder="搜索标题、标签、已读取正文">
+          <select class="input" aria-label="文件夹"><option>全部文件夹</option></select>
+          <button class="btn ghost small" data-all>全选 / 取消</button>
+          <button class="btn ghost small" data-set="folder">批量移动</button>
+          <button class="btn ghost small" data-set="tags">批量标签</button><button class="btn ghost small" data-export>导出已读正文</button><button class="btn ghost small" data-originals>导出本人原件 ZIP</button><span role="status"></span>
+        </div>
         <div class="table-wrap"><table class="table"><thead><tr><th>ID</th><th>类型</th><th>标题</th><th>密级</th><th>归属</th><th>状态</th><th>操作</th></tr></thead><tbody>
           ${docs.map((d) => {
             const canShare = d.type === 'document' && d.owner && !d.deleted && c.store.authUser
               && (d.owner === c.store.authUser.username || c.store.authUser.role === '管理员');
             const ownerLabel = d.sharedWithMe ? `${d.owner}（共享给我）` : (d.owner || '共享');
-            return `<tr><td class="mono">${esc(d.id)}</td><td>${esc(d.type)}</td><td>${esc(d.title)}</td><td>${badge(d.level)}</td><td>${esc(ownerLabel)}</td><td>${esc(d.status)}</td><td class="row-actions"><button class="btn ghost small" data-doc="${esc(d.id)}">查看</button>${d.type === 'document' && !d.deleted ? `<button class="btn ghost small" data-doc-task="minutes" data-id="${esc(d.id)}" data-title="${esc(d.title)}">整理纪要</button><button class="btn ghost small" data-doc-task="email" data-id="${esc(d.id)}" data-title="${esc(d.title)}">起草邮件</button>` : ''}${canShare ? `<button class="btn ghost small" data-share="${esc(d.id)}">共享</button>` : ''}</td></tr>`;
+            return `<tr><td class="mono">${esc(d.id)}</td><td>${esc(d.type)}</td><td>${esc(d.title)}</td><td>${badge(d.level)}</td><td>${esc(ownerLabel)}</td><td>${esc(d.status)}</td><td class="row-actions"><button class="btn ghost small" data-doc="${esc(d.id)}">查看</button>${d.type === 'document' && !d.deleted ? `<button class="btn ghost small" data-doc-task="minutes" data-id="${esc(d.id)}" data-title="${esc(d.title)}">整理纪要</button><button class="btn ghost small" data-doc-task="email" data-id="${esc(d.id)}" data-title="${esc(d.title)}">起草邮件</button><a class="btn ghost small" href="#/writing?ref=${encodeURIComponent(d.id)}">智能写作</a>` : ''}${d.id.startsWith('IMP-') && !d.deleted && (d.owner || '') === (c.store.authUser?.username || '') ? `<button class="btn ghost small" data-versions="${esc(d.id)}">版本</button>` : ''}${canShare ? `<button class="btn ghost small" data-share="${esc(d.id)}">共享</button>` : ''}</td></tr>`;
           }).join('')}
         </tbody></table></div>
         <div class="btn-row mt12"><button class="btn danger small" id="files-delete">删除周例会纪要（M2）</button><button class="btn ghost small" id="files-rollback">回滚最近快照</button></div>
@@ -1722,6 +1729,7 @@
       </section>
       <div id="files-detail"></div><div id="files-result"></div>`;
     const detail = root.querySelector('#files-detail');
+    window.setupFileManager(root);
     root.querySelectorAll('[data-doc]').forEach((btn) => btn.addEventListener('click', () => showDocDetail(detail, c, btn.dataset.doc)));
     root.querySelectorAll('[data-share]').forEach((btn) => btn.addEventListener('click', () => showSharePanel(detail, c, btn.dataset.share)));
     // 从文件页直接发起任务：带上当前文档授权跳转到命令台
@@ -1746,21 +1754,33 @@
       const btn = ev.currentTarget;
       const input = root.querySelector('#doc-file');
       const level = root.querySelector('#doc-level').value;
-      const file = input.files && input.files[0];
-      if (!file) { toast('先选一个文件', 'info'); return; }
-      if (file.size > 5 * 1024 * 1024) { toast('文件超过 5MB', 'error'); return; }
-      btn.disabled = true;
+      const files = Array.from(input.files);
+      if (!files.length) { toast('请先选择文件', 'info'); return; }
+      const failed = [];
+      btn.disabled = input.disabled = true;
       try {
-        const contentBase64 = await fileToBase64(file);
-        const res = await API.post('/api/documents/import', { filename: file.name, level, contentBase64 });
-        toast(`已导入 ${res.document.id}：${res.document.title}`, 'ok');
-        // 导入后必须刷新全局 bootstrap，否则命令台的授权文档列表看不到新资料
-        await c.refreshBootstrap();
-        c.rerender();
+        for (const [index, file] of files.entries()) {
+          btn.textContent = '导入 ' + (index + 1) + '/' + files.length;
+          try {
+            if (file.size > 5 * 1024 * 1024) throw new Error('文件超过 5MB');
+            const contentBase64 = await fileToBase64(file);
+            await API.post('/api/documents/import', { filename: file.name, level, contentBase64 });
+          } catch (err) {
+            failed.push(file.name + ' · ' + c.errorText(err));
+          }
+        }
+        const success = files.length - failed.length;
+        toast('已导入 ' + success + ' 份，失败 ' + failed.length + ' 份', failed.length ? 'error' : 'ok');
+        if (failed.length) window.alert(failed.join('\n'));
+        if (success) {
+          await c.refreshBootstrap();
+          if (btn.isConnected) c.rerender();
+        }
       } catch (err) {
         toast(c.errorText(err), 'error');
       } finally {
-        btn.disabled = false;
+        btn.disabled = input.disabled = false;
+        btn.textContent = '导入';
       }
     });
     root.querySelector('#audio-transcribe').addEventListener('click', async (ev) => {
@@ -1894,7 +1914,7 @@
           ? `批准会签（${op.mailApproval.approvedBy.length}/${op.mailApproval.required.length}）`
           : op.mailApproval?.mode === 'sequential'
             ? `批准本级（${op.mailApproval.approvedBy.length}/${op.mailApproval.required.length}）`
-            : '批准并发送'}</button><button type="button" class="btn ghost" id="mail-transfer">转交审批</button></div>` : ''}
+            : '批准并发送'}</button><button type="button" class="btn ghost" id="mail-transfer">转交审批</button><button type="button" class="btn ghost" id="mail-return">退回修改</button></div>` : ''}
         ${op.mailApprover && username && (op.mailApproval?.approvedBy || []).includes(username) && op.state === 'frozen' ? '<div class="sub-text mt8">你已批准该邮件，等待其他审批人。</div>' : ''}
       </section>` : ''}
       ${canEdit && ['frozen', 'executed'].includes(op.state) && op.action === 'sendExternalEmail' ? `<details class="advanced mt12"><summary>${op.state === 'frozen' ? '修改收件人与附件' : '以此为参考新建外发任务'}</summary>
@@ -1979,6 +1999,22 @@
       } catch (err) {
         toast(c.errorText(err), 'error');
         c.rerender();
+      }
+    });
+    root.querySelector('#mail-return')?.addEventListener('click', async event => {
+      const reason = window.prompt('请填写退回原因，作者将在智能写作中看到此意见');
+      if (!reason?.trim()) return;
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await API.post('/api/operations/' + encodeURIComponent(selectedOperation.operationId) + '/return-mail', {
+          reason, operationHash: selectedOperation.operationHash,
+        });
+        toast('已退回作者', 'ok');
+        c.rerender();
+      } catch (error) {
+        button.disabled = false;
+        toast(errorText(error), 'error');
       }
     });
     root.querySelector('#mail-transfer')?.addEventListener('click', async () => {

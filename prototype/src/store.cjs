@@ -46,6 +46,68 @@ class OperationStore {
 
   _migrate() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS writing_templates (
+        id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+        body TEXT NOT NULL, version INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS writing_finals (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL,
+        snapshot TEXT NOT NULL, created TEXT NOT NULL, UNIQUE(owner,digest)
+      );
+      CREATE TABLE IF NOT EXISTS writing_notes (
+        review_id TEXT PRIMARY KEY REFERENCES writing_reviews(id),
+        parent_id TEXT, annotations TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE TABLE IF NOT EXISTS writing_shared (
+        id TEXT PRIMARY KEY REFERENCES writing_reviews(id), body TEXT NOT NULL, version INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS writing_shared_versions (
+        id TEXT REFERENCES writing_reviews(id), version INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,version)
+      );
+      CREATE TABLE IF NOT EXISTS writing_presence (
+        id TEXT REFERENCES writing_reviews(id), actor TEXT, position INTEGER, stamp INTEGER, PRIMARY KEY(id,actor)
+      );
+      CREATE TABLE IF NOT EXISTS file_organizer (
+        actor TEXT, doc TEXT, folder TEXT, tags TEXT, PRIMARY KEY(actor,doc)
+      );
+      CREATE TABLE IF NOT EXISTS writing_review_sources (
+        review_id TEXT PRIMARY KEY REFERENCES writing_reviews(id), sources TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS writing_message_readers (
+        seq INTEGER REFERENCES writing_messages(seq) ON DELETE CASCADE,
+        actor TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(seq,actor)
+      );
+      CREATE INDEX IF NOT EXISTS writing_reader_inbox ON writing_message_readers(actor,seen);
+      CREATE TABLE IF NOT EXISTS writing_push (
+        endpoint TEXT PRIMARY KEY, actor TEXT NOT NULL, subscription TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS writing_seen (
+        actor TEXT, notice TEXT, PRIMARY KEY(actor,notice)
+      );
+      CREATE TABLE IF NOT EXISTS writing_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        review_id TEXT NOT NULL REFERENCES writing_reviews(id),
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL,
+        created TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0,
+        request_id TEXT NOT NULL, UNIQUE(sender,request_id)
+      );
+      CREATE INDEX IF NOT EXISTS writing_messages_thread ON writing_messages(review_id,seq);
+      CREATE INDEX IF NOT EXISTS writing_messages_inbox ON writing_messages(recipient,seen);
+      CREATE TABLE IF NOT EXISTS writing_reviews (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, reviewer TEXT NOT NULL,
+        title TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL,
+        comment TEXT, decision TEXT, suggestion TEXT
+      );
+      CREATE TABLE IF NOT EXISTS writing_editors (
+        review_id TEXT REFERENCES writing_reviews(id), actor TEXT NOT NULL, PRIMARY KEY(review_id,actor)
+      );
+      CREATE TABLE IF NOT EXISTS writing_drafts (
+        owner TEXT REFERENCES writing_spaces(owner) ON DELETE CASCADE,
+        position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(owner,position)
+      );
+      CREATE TABLE IF NOT EXISTS writing_spaces (
+        owner TEXT PRIMARY KEY, version INTEGER NOT NULL, data TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS operations (
         operation_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,

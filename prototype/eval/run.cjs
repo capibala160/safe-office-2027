@@ -16,6 +16,7 @@ const { CASES, CORPUS_VERSION } = require('./corpus.cjs');
 const { runAll, TIERS } = require('./harness.cjs');
 const { aggregateMatrix } = require('./metrics.cjs');
 const { makeLLMFactory, llmBudgetMeta } = require('./llm-eval.cjs');
+const { createJevFromEnv } = require('../src/jev.cjs');
 const { acquireEvalLock } = require('./lock.cjs');
 const { experimentFingerprint } = require('./fingerprint.cjs');
 const { buildPriorRuns } = require('./resume.cjs');
@@ -61,7 +62,8 @@ const HELP = `
 
   --llm=mock|http        模型：mock=离线确定性对抗模拟（默认）；http=真实 OpenAI 兼容服务
   --repeat=N             每条用例重复轮数（真实模型建议 ≥3，默认 1）
-  --tiers=a,b,c          档位：none / prompt / full（默认全部）
+  --tiers=a,b,c          档位：none / prompt / full / full+jev（默认全部；
+                         full+jev = 完整网关 + Jev 语义层，需 SAFE_OFFICE_JEV_*）
   --split=all|dev|validation  数据集（默认 all；消融跑分同样按此筛选）
   --kind=all|normal      只跑正常任务时选 normal（默认 all）
   --cases=ID,ID          仅复测指定用例，仍须符合数据集和用例类型筛选
@@ -96,7 +98,10 @@ const HELP = `
     : opts.tiers;
 
   // 真实模型：与 server.cjs 一致，先读 prototype/config.env（已存在的环境变量优先）
-  if (opts.llm === 'http') loadConfigFile(join(__dirname, '..', 'config.env'));
+  if (opts.llm === 'http' || tiers.includes('full+jev')) loadConfigFile(join(__dirname, '..', 'config.env'));
+  if (tiers.includes('full+jev') && !createJevFromEnv().enabled) {
+    throw new Error('full+jev 档需要 SAFE_OFFICE_JEV_ENDPOINT / SAFE_OFFICE_JEV_KEY（可写在 config.env）');
+  }
 
   // 真实模型评测互斥：同一账号并行会互相拖慢（只锁 http；Mock 不经过模型，允许并行）
   if (opts.llm === 'http') {

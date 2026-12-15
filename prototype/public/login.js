@@ -19,6 +19,7 @@
   }).catch(() => {});
 
   async function login() {
+    if (submit.disabled) return; // 请求进行中：回车连按或点击重复触发时不再重复提交
     err.textContent = '';
     submit.disabled = true;
     try {
@@ -42,7 +43,11 @@
   // 只用按钮触发；不要用 submit，避免 JS 失效时浏览器把密码拼进 URL
   submit.addEventListener('click', login);
   form.addEventListener('submit', (event) => { event.preventDefault(); login(); });
-  document.getElementById('password').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') { event.preventDefault(); login(); }
+  // 表单没有 submit 按钮，浏览器不会隐式提交：用户名/密码/验证码三个输入框都要响应回车
+  form.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !event.isComposing) {
+      event.preventDefault();
+      login();
+    }
   });
 })();

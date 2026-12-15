@@ -24,6 +24,695 @@ async function launch(t) {
   return browser;
 }
 
+test('智能写作：自动保存、版本恢复与选段改写', { timeout: 45000 }, async (t) => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.click('[data-template="通知"]');
+  const body = page.locator('#w-body');
+  assert.match(await body.inputValue(), /发布单位/);
+  await page.fill('#w-title', '项目例会');
+  await body.fill('请周五参加会议。');
+  await page.click('#w-save');
+  await body.fill('明天开会');
+  await page.click('[data-template="邮件"]');
+  await page.reload();
+  await page.locator('#w-list button').filter({ hasText: '项目例会' }).click();
+  assert.equal(await body.inputValue(), '明天开会');
+  await page.click('#w-history');
+  await page.click('#w-accept');
+  assert.equal(await body.inputValue(), '请周五参加会议。');
+  started.service.planner.llm.chat = async messages => {
+    assert.ok(messages[0].content.endsWith('周五'));
+    return '本周五';
+  };
+  await page.reload();
+  await body.evaluate(el => el.setSelectionRange(1, 3));
+  await page.click('[data-action="润色"]');
+  await page.waitForSelector('#w-result');
+  assert.equal(await body.inputValue(), '请周五参加会议。');
+  await page.click('#w-accept');
+  assert.equal(await body.inputValue(), '请本周五参加会议。');
+});
+
+test('智能写作：引用、脱敏、导出和邮件送审', { timeout: 45000 }, async (t) => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const service = started.service;
+  service.runtime.knowledge.M2 = { id: 'M2', title: '例会', body: '下周三例会', level: '公开' };
+  service.planner.llm.chat = async messages => {
+    assert.match(messages[0].content, /下周三例会/);
+    return '下周三例会，联系 13800138000';
+  };
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.fill('#w-title', '项目例会');
+  await page.selectOption('#w-ref', 'M2');
+  await page.fill('#w-request', '写通知');
+  await page.click('[data-action="起草"]');
+  await page.click('#w-accept');
+  await page.click('#w-mask');
+  await page.click('#w-accept');
+  const text = await page.inputValue('#w-body');
+  assert.equal(text, '下周三例会，联系 [手机号已脱敏]');
+  const download = page.waitForEvent('download');
+  await page.click('#w-word');
+  assert.equal((await download).suggestedFilename(), '项目例会.docx');
+  const pdf = page.waitForEvent('download');
+  await page.click('#w-pdf');
+  assert.equal((await pdf).suggestedFilename(), '项目例会.pdf');
+  await page.click('#w-mail');
+  await page.fill('#w-to', 'partner@partner-example.com');
+  await page.click('#w-send');
+  await page.waitForSelector('#w-feedback a').catch(async () => assert.fail(await page.innerText('#w-feedback')));
+  const operation = service.store.listOperations()[0];
+  assert.equal(operation.subject, '项目例会');
+  assert.equal(operation.body, text);
+  assert.equal(operation.recipient, 'partner@partner-example.com');
+  assert.equal(operation.state, 'frozen');
+  assert.deepEqual(operation.sourceDocIds, ['M2']);
+  assert.equal(service.mailer.calls.length, 0);
+  await page.click('#w-feedback a');
+  await page.locator('#view').getByText('项目例会', { exact: false }).first().waitFor();
+});
+
+test('智能写作：个人同步、双账号退回、采纳与归档', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: ['author', 'reader'].map(username => ({
+    username, role: '员工', salt, hash,
+  })) });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  async function login(username) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4500);
+    await page.goto(started.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.click('a[href="#/writing"]');
+    await page.waitForSelector('#w-body');
+    return page;
+  }
+  const author = await login('author');
+  await author.fill('#w-title', '测试公文');
+  await author.fill('#w-body', '原版');
+  await author.click('#w-review');
+  await author.selectOption('#w-reviewer', 'reader');
+  await author.click('#w-invite');
+  await author.waitForSelector('#w-reviews summary');
+  await author.click('#w-dismiss');
+  const reader = await login('reader');
+  assert.equal(await reader.inputValue('#w-body'), '');
+  await reader.click('#w-review');
+  await reader.click('#w-reviews summary');
+  await reader.fill('[aria-label="建议稿"]', '修订版');
+  await reader.fill('[placeholder="审阅意见"]', '请改标题');
+  await reader.getByText('逐段批注').click();
+  await reader.fill('[placeholder="添加批注"]', '核实开会时间');
+  await reader.getByRole('button', { name: '退回修改' }).click();
+  await reader.locator('#w-reviews summary').filter({ hasText: '退回修改' }).waitFor();
+  const second = await login('author');
+  assert.equal(await second.inputValue('#w-body'), '原版');
+  await second.click('#w-review');
+  await second.click('#w-reviews summary');
+  await second.getByText('与当前稿比较').click();
+  await second.click('#w-accept');
+  assert.equal(await second.inputValue('#w-body'), '修订版');
+  await second.getByText(/核实开会时间/).waitFor();
+  await second.getByText('修改后重新送审').click();
+  await second.locator('#w-comments summary').filter({ hasText: '审阅中' }).waitFor();
+  await second.click('#w-archive');
+  await second.waitForSelector('#w-body[readonly]');
+  assert.equal(await second.isEditable('#w-body'), false);
+  await second.click('#w-archive');
+  assert.equal(await second.isEditable('#w-body'), true);
+  await second.fill('#w-body', '新稿');
+  await second.click('#w-finals');
+  await second.click('#w-records summary');
+  assert.equal(await second.innerText('#w-records pre'), '修订版');
+});
+
+test('智能写作：文件跳转、导入 DOCX、可视化修改和重载', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(started.url);
+  await page.click('a[href="#/files"]');
+  await page.click('a[href="#/writing?ref=M2"]');
+  await page.waitForSelector('#w-ref option:checked', { state: 'attached' });
+  assert.equal(await page.inputValue('#w-ref'), 'M2');
+  await page.click('[data-template="函"]');
+  const buffer = await require('../src/writing-export.cjs').docx({ title: '会议', body: '周三开会' });
+  await page.setInputFiles('#w-docx', {
+    name: '例会.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer,
+  });
+  await page.waitForFunction(() => document.querySelector('#w-title').value === '例会');
+  assert.match(await page.inputValue('#w-body'), /周三开会/);
+  await page.click('#w-render');
+  await page.locator('#w-sheet').fill('周四开会');
+  await page.keyboard.press('Control+a');
+  await page.click('[data-style="**"]');
+  assert.equal(await page.inputValue('#w-body'), '**周四开会**');
+  await page.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor();
+  await page.reload();
+  await page.click('#w-list button:has-text("例会")');
+  assert.equal(await page.inputValue('#w-body'), '**周四开会**');
+});
+
+test('智能写作：续写、拟标题、大纲与引用核对', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const service = started.service;
+  const fact = '项目预算为120万元。';
+  service.runtime.knowledge.M2 = { id: 'M2', title: '会议纪要', body: fact, level: '公开' };
+  const replies = [fact + '\n项目预算为20万元。\n完全无关说明', '预算通报', '下一步安排。', '一、项目背景'];
+  service.planner.llm.chat = async () => replies.shift();
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.selectOption('#w-ref', 'M2');
+  await page.fill('#w-request', '预算说明');
+  async function accept(action) {
+    await page.click('[data-action="' + action + '"]');
+    await page.click('#w-accept');
+  }
+  await accept('起草');
+  await page.click('#w-facts');
+  await page.getByText(/原文逐字匹配/).waitFor();
+  assert.match(await page.innerText('#w-evidence'), /待核对：20万元/);
+  assert.match(await page.innerText('#w-evidence'), /缺少匹配依据/);
+  const before = await page.inputValue('#w-body');
+  await accept('拟标题');
+  assert.equal(await page.inputValue('#w-title'), '预算通报');
+  assert.equal(await page.inputValue('#w-body'), before);
+  await accept('续写');
+  assert.equal(await page.inputValue('#w-body'), before + '\n\n下一步安排。');
+  await accept('生成大纲');
+  assert.equal(await page.inputValue('#w-body'), '一、项目背景');
+});
+
+test('智能写作：连续输入合并同步，断线后重试最新稿', { timeout: 30000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  let requests = 0;
+  await page.route('**/api/writing/space', async route => {
+    if (route.request().method() === 'POST' && ++requests === 1) {
+      await route.abort('internetdisconnected');
+    } else await route.continue();
+  });
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.locator('#w-body').pressSequentially('12345678901234567890');
+  await page.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor({ timeout: 6000 });
+  const response = await page.request.get(started.url + '/api/writing/space');
+  assert.equal((await response.json()).drafts[0].body, '12345678901234567890');
+  assert.equal(requests, 2);
+});
+
+test('智能写作：Word 基础排版往返、公文排版和历史恢复', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  const original = '一、工作安排\n请**按时**参会\n|事项|时间|\n|例会|周一|\n>> 办公室';
+  const buffer = await require('../src/writing-export.cjs').docx({ title: '测试', body: original });
+  await page.setInputFiles('#w-docx', {
+    name: '工作安排.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer,
+  });
+  await page.waitForFunction(() => document.querySelector('#w-title').value === '工作安排');
+  const imported = await page.inputValue('#w-body');
+  assert.ok(imported.includes(original), imported);
+  await page.click('#w-auto-layout');
+  await page.click('#w-accept');
+  assert.match(await page.inputValue('#w-body'), /## 一、工作安排\n\u3000\u3000请\*\*按时\*\*参会/);
+  await page.click('#w-history');
+  await page.click('#w-accept');
+  assert.equal(await page.inputValue('#w-body'), imported);
+});
+
+test('智能写作：原始资料修改后要求重新核对，再允许提交', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const service = started.service;
+  const source = { id: 'M2', title: '例会安排', body: '会议安排在周一。', level: '公开' };
+  service.runtime.knowledge.M2 = source;
+  service.planner.llm.chat = async () => source.body;
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5500);
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.selectOption('#w-ref', 'M2');
+  await page.fill('#w-title', '例会');
+  await page.fill('#w-request', '起草例会通知');
+  await page.click('[data-action="起草"]');
+  await page.click('#w-accept');
+  source.body = '会议安排在周二。';
+  await page.click('#w-mail');
+  await page.fill('#w-to', 'team@corp.internal');
+  await page.click('#w-send');
+  await page.getByText(/参考资料版本已变化/).waitFor();
+  assert.equal(service.store.listOperations().length, 0);
+  await page.click('#w-close');
+  await page.fill('#w-body', source.body);
+  await page.click('#w-facts');
+  await page.getByText('已核对，绑定当前资料版本').click();
+  await page.click('#w-mail');
+  await page.click('#w-send');
+  await page.waitForSelector('#w-feedback a');
+  assert.equal(service.store.listOperations()[0].body, source.body);
+  assert.equal(service.mailer.calls.length, 0);
+});
+
+test('智能写作：企业邮件退回意见、提醒与修改后重审', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [['author', '员工'], ['reviewer', '管理员']]
+    .map(([username, role]) => ({ username, role, salt, hash })) });
+  const started = await startServer({ port: 0, auth, mailApprover: 'reviewer' });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  async function login(username) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(started.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.waitForSelector('#current-user:not([hidden])');
+    return page;
+  }
+  const author = await login('author');
+  await author.click('a[href="#/writing"]');
+  await author.fill('#w-title', '活动通知');
+  await author.fill('#w-body', '周一开会');
+  await author.click('#w-mail');
+  await author.fill('#w-to', 'team@corp.internal');
+  await author.click('#w-send');
+  await author.waitForSelector('#w-feedback a');
+  await author.click('#w-close');
+  const reviewer = await login('reviewer');
+  await reviewer.click('a[href="#/approvals"]');
+  await reviewer.locator('[data-op-action="detail"]').first().click();
+  reviewer.once('dialog', dialog => dialog.accept('补充地点'));
+  const returned = reviewer.waitForResponse(res => res.url().endsWith('/return-mail'));
+  await reviewer.click('#mail-return');
+  assert.equal((await returned).status(), 200);
+  await author.click('#w-notify');
+  await author.locator('#w-inbox button').filter({ hasText: '补充地点' }).click();
+  await author.locator('#w-track').filter({ hasText: '补充地点' }).waitFor();
+  await author.fill('#w-body', '周一在青竹厅开会');
+  await author.click('#w-mail');
+  assert.equal(await author.inputValue('#w-to'), 'team@corp.internal');
+  await author.click('#w-send');
+  await author.waitForSelector('#w-feedback a');
+  const rows = started.service.store.listOperations();
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find(row => row.state === 'frozen').body, '周一在青竹厅开会');
+  assert.equal(started.service.mailer.calls.length, 0);
+});
+
+test('智能写作：增量同步、移动草稿与回执丢失恢复', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(7000);
+  const endpoint = started.url + '/api/writing/space';
+  const drafts = Array.from({ length: 100 }, (_, index) => ({
+    title: '测试稿' + index, body: '资料内容'.repeat(200), history: [], time: 1000 + index,
+  }));
+  const seeded = await page.request.post(endpoint, { data: { version: 0, drafts } });
+  assert.equal(seeded.status(), 200);
+  const requests = [];
+  await page.route('**/api/writing/space', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    requests.push(route.request().postDataJSON());
+    if (requests.length === 1) {
+      await route.fetch();
+      return route.abort('connectionreset');
+    }
+    return route.continue();
+  });
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.click('#w-list [data-index="45"]');
+  await page.fill('#w-body', '修订后的正文');
+  await page.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].changes.filter(Number.isInteger).length, 99);
+  const actual = await (await page.request.get(endpoint)).json();
+  assert.equal(actual.version, 2);
+  assert.equal(actual.drafts[0].title, '测试稿45');
+  assert.equal(actual.drafts[0].body, '修订后的正文');
+  assert.deepEqual(actual.drafts.slice(1), drafts.filter((_, index) => index !== 45));
+  const bytes = Buffer.byteLength(JSON.stringify(requests[0]));
+  const full = Buffer.byteLength(JSON.stringify({ version: 1, drafts: actual.drafts }));
+  t.diagnostic('增量字节 ' + bytes + ' / 全量字节 ' + full);
+  assert.ok(bytes < full / 10);
+  for (const [version, changes, status] of [[1, [0], 409], [2, [0, 0], 400], [2, [100], 400]]) {
+    const response = await page.request.post(endpoint, { data: { version, changes } });
+    assert.equal(response.status(), status);
+  }
+  assert.deepEqual(await (await page.request.get(endpoint)).json(), actual);
+});
+
+test('智能写作：企业模板跨账号套用、表格编辑和 Word 图片往返', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [['writer', '员工'], ['editor', '管理员']]
+    .map(([username, role]) => ({ username, role, salt, hash })) });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  async function login(username) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(started.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.click('a[href="#/writing"]');
+    await page.click('#w-template-open');
+    await page.waitForSelector('#w-template-list button');
+    return page;
+  }
+  const admin = await login('editor');
+  await admin.click('#w-template-new');
+  await admin.fill('#w-template-name', '项目周报');
+  await admin.fill('#w-template-title', '本周进展');
+  await admin.fill('#w-template-body', '|事项|进度|\n|评审|完成|');
+  await admin.click('#w-template-save');
+  await admin.getByText('企业模板已发布').waitFor();
+  const writer = await login('writer');
+  assert.equal(await writer.isVisible('#w-template-save'), false);
+  await writer.getByText('企业 · 项目周报').click();
+  await writer.click('#w-template-apply');
+  assert.equal(await writer.inputValue('#w-title'), '本周进展');
+  await writer.click('#w-render');
+  await writer.locator('#w-sheet td').first().click();
+  await writer.click('[data-table-action="column"]');
+  assert.equal(await writer.locator('#w-sheet td').count(), 6);
+  await writer.locator('#w-sheet td').first().click();
+  await writer.click('[data-table-action="row"]');
+  assert.equal(await writer.locator('#w-sheet tr').count(), 3);
+  const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  const buffer = await require('../src/writing-export.cjs').docx({ title: '图文', body: '附图\n![图片](' + picture + ')' });
+  await writer.setInputFiles('#w-docx', { name: '图文.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer });
+  await writer.waitForSelector('#w-sheet img');
+  assert.equal(await writer.locator('#w-sheet img').getAttribute('src'), picture);
+  const complex = await require('../src/writing-export.cjs').docx({
+    title: '复测', body: '## 项目安排\n|甲|::合并::|\n|乙|丙|\n---分页---\n![图片:210](' + picture + ')',
+    layout: { header: '部门资料', footer: '内部', toc: true, spacing: 1.5 },
+  });
+  await writer.setInputFiles('#w-docx', { name: '复测.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: complex });
+  await writer.waitForFunction(() => document.querySelector('#w-title').value === '复测');
+  const imported = await writer.inputValue('#w-body');
+  assert.ok(imported.includes('|甲|::合并::|') && imported.includes('---分页---') && imported.includes('![图片:210]'), imported);
+  assert.equal(await writer.inputValue('#w-header'), '部门资料');
+  assert.equal(await writer.inputValue('#w-footer'), '内部');
+  assert.equal(await writer.isChecked('#w-toc'), true);
+  assert.equal(await writer.inputValue('#w-spacing'), '1.5');
+});
+
+test('智能写作：语气和摘要、来源差异与过期引用导出归档', { timeout: 45000 }, async t => {
+  const started = await startServer({ port: 0 });
+  t.after(() => started.close());
+  const service = started.service;
+  const sources = service.runtime.knowledge;
+  sources.M1 = { id: 'M1', title: '预算初稿', body: '项目预算为120万元。', level: '公开' };
+  sources.M2 = { id: 'M2', title: '预算复核', body: '项目预算为130万元。', level: '公开' };
+  const prompts = [];
+  service.planner.llm.chat = async messages => {
+    prompts.push(messages[0].content);
+    return prompts.length === 1 ? '预算金额待核对。' : '请复核预算。';
+  };
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(started.url);
+  await page.click('a[href="#/writing"]');
+  await page.selectOption('#w-ref', ['M1', 'M2']);
+  await page.selectOption('#w-tone', { label: '正式严谨' });
+  await page.fill('#w-request', '写预算说明');
+  await page.click('[data-action="起草"]');
+  await page.click('#w-accept');
+  await page.click('#w-facts');
+  await page.getByText(/来源数值有差异/).waitFor();
+  assert.match(await page.innerText('#w-evidence'), /130万元/);
+  await page.click('[data-action="提炼摘要"]');
+  await page.click('#w-accept');
+  assert.match(prompts[1], /正式严谨/);
+  assert.equal(await page.inputValue('#w-body'), '【摘要】请复核预算。\n\n预算金额待核对。');
+  sources.M2.body = '项目预算为150万元。';
+  for (const [button, path] of [['word', 'export'], ['archive', 'finals']]) {
+    const response = page.waitForResponse(res => res.url().endsWith('/api/writing/' + path));
+    await page.click('#w-' + button);
+    assert.equal((await response).status(), 409);
+  }
+});
+
+test('智能写作：手机审阅与桌面讨论自动同步、未读及草稿保留', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: ['author', 'reader'].map(username => ({
+    username, role: '员工', salt, hash,
+  })) });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  async function login(username) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(11000);
+    await page.goto(started.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.click('a[href="#/writing"]');
+    await page.waitForSelector('#w-body');
+    return page;
+  }
+  const author = await login('author');
+  const reader = await login('reader');
+  await reader.setViewportSize({ width: 390, height: 844 });
+  await author.fill('#w-title', '例会');
+  await author.fill('#w-body', '周三开会');
+  await author.click('#w-review');
+  await author.selectOption('#w-reviewer', 'reader');
+  await author.click('#w-invite');
+  await author.click('#w-reviews summary');
+  await author.fill('.w-thread textarea', '请核对会议室');
+  await author.click('.w-thread button');
+  await reader.click('#w-unread button');
+  await reader.getByText('请核对会议室', { exact: true }).waitFor();
+  assert.ok(await reader.locator('#w-collab').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await author.fill('.w-thread textarea', '这条正在编辑');
+  await reader.fill('.w-thread textarea', '青竹厅已确认');
+  await reader.click('.w-thread button');
+  await author.getByText('青竹厅已确认', { exact: true }).waitFor();
+  assert.equal(await author.inputValue('.w-thread textarea'), '这条正在编辑');
+  await reader.locator('#w-unread button').waitFor({ state: 'detached' });
+  await reader.click('#w-dismiss');
+  await reader.fill('#w-body', '手机端编辑');
+  await reader.locator('#w-status').filter({ hasText: '已同步到服务器' }).waitFor();
+});
+
+test('产品验收：多轮写作、偏好、质量评价与 A4 排版导出', { timeout: 45000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const prompts = [];
+  server.service.planner.llm.chat = async messages => {
+    prompts.push(messages[0].content);
+    return ['第一轮', '第二轮', '结构完整，建议补充地点。'][prompts.length - 1];
+  };
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6500);
+  await page.goto(server.url);
+  await page.click('a[href="#/writing"]');
+  await page.fill('#w-preference', '使用短句');
+  await page.fill('#w-request', '介绍会议');
+  await page.click('[data-action="起草"]');
+  await page.click('#w-accept');
+  await page.fill('#w-request', '加上时间');
+  await page.click('[data-action="按要求改写"]');
+  await page.click('#w-accept');
+  assert.match(prompts[1], /使用短句/);
+  assert.match(prompts[1], /介绍会议/);
+  await page.click('[data-action="全文评价"]');
+  await page.getByText('结构完整，建议补充地点。').waitFor();
+  assert.equal(await page.inputValue('#w-body'), '第二轮');
+  await page.fill('#w-title', '会议纪要');
+  await page.fill('#w-body', '## 会议内容\n周五\n---分页---\n## 计划\n|张三|李四|\n|甲|乙|');
+  await page.click('.layout-tools summary');
+  await page.fill('#w-header', '部门资料');
+  await page.fill('#w-footer', '内部');
+  await page.selectOption('#w-spacing', '2');
+  await page.check('#w-toc');
+  await page.click('#w-render');
+  await page.locator('#w-sheet td').first().click();
+  await page.click('[data-table-action="merge"]');
+  assert.equal(await page.locator('#w-sheet td[colspan="2"]').count(), 1);
+  await page.click('#w-page-preview');
+  await page.getByText('A4 · 共 2 页').waitFor();
+  assert.match(await page.innerText('.a4-page nav'), /会议内容/);
+  await page.click('#w-page-close');
+  const download = page.waitForEvent('download');
+  await page.click('#w-word');
+  const file = await download;
+  const entries = require('../src/ingest.cjs').readZipEntries(require('node:fs').readFileSync(await file.path()));
+  const xml = entries.get('word/document.xml').toString();
+  assert.match(xml, /gridSpan/);
+  assert.match(xml, /PAGEREF Section0/);
+  assert.match(xml, /bookmarkStart[^>]*Section0/);
+  assert.match(xml, /目录/);
+  assert.match(xml, /w:type="page"/);
+  assert.match(entries.get('word/header1.xml').toString(), /部门资料/);
+  assert.match(entries.get('word/footer1.xml').toString(), /内部/);
+  await page.reload();
+  await page.waitForSelector('#w-body');
+  assert.equal(await page.inputValue('#w-preference'), '使用短句');
+  assert.equal(await page.inputValue('#w-header'), '部门资料');
+});
+
+test('产品验收：批量导入和恢复同名版本', { timeout: 30000 }, async t => {
+  const { DocumentStore } = require('../src/ingest.cjs');
+  const server = await startServer({ port: 0, documentsStore: new DocumentStore() });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(server.url + '/#/files');
+  await page.setInputFiles('#doc-file', ['会议初版', '会议修订版'].map(title => ({
+    name: '会议.txt', mimeType: 'text/plain', buffer: Buffer.from(title + '\\n会议资料'),
+  })));
+  await page.click('#doc-import');
+  await page.locator('tr', { hasText: '会议修订版' }).locator('[data-versions]').click();
+  const latest = page.locator('#files-detail p').first();
+  await latest.filter({ hasText: '会议修订版' }).waitFor();
+  await page.getByText('恢复为当前版').click();
+  await latest.filter({ hasText: '会议初版' }).waitFor();
+  assert.equal(await page.locator('#files-detail p').count(), 2);
+});
+
+test('产品验收：文件批量整理与已授权全文搜索', { timeout: 30000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  server.service.runtime.knowledge.M2 = { id: 'M2', title: '例会', level: '公开', body: '青竹厅讨论事项' };
+  const page = await (await launch(t)).newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(server.url);
+  await page.click('a[href="#/files"]');
+  await page.check('[aria-label="选择文件 M1"]');
+  await page.check('[aria-label="选择文件 M2"]');
+  page.once('dialog', dialog => dialog.accept('年度计划'));
+  await page.click('[data-set="folder"]');
+  await page.waitForSelector('#file-tools option[value="年度计划"]', { state: 'attached' });
+  page.once('dialog', dialog => dialog.accept('待复核'));
+  await page.click('[data-set="tags"]');
+  await page.locator('td small').filter({ hasText: '待复核' }).first().waitFor();
+  await page.reload();
+  await page.fill('#file-tools input', '青竹厅讨论事项');
+  await page.locator('#file-tools span').filter({ hasText: /^1 项$/ }).waitFor();
+  assert.equal(await page.locator('[data-doc="M2"]').isVisible(), true);
+  await page.check('[aria-label="选择文件 M2"]');
+  const download = page.waitForEvent('download');
+  await page.click('[data-export]');
+  const exported = JSON.parse(require('node:fs').readFileSync(await (await download).path(), 'utf8'));
+  assert.deepEqual(exported.map(item => item.id), ['M2']);
+  assert.match(exported[0].body, /青竹厅讨论事项/);
+  assert.match(await page.locator('tr:has([data-doc="M2"]) small').innerText(), /年度计划.*待复核/);
+});
+
+test('产品验收：三账号合写、光标、逐条采纳与已读同步', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: ['writer', 'reader', 'editor'].map(username => ({ username, role: '员工', salt, hash })) });
+  const server = await startServer({ port: 0, auth });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  async function login(username) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(7000);
+    await page.goto(server.url);
+    await page.fill('#username', username);
+    await page.fill('#password', 'password123');
+    await page.click('#submit');
+    await page.click('a[href="#/writing"]');
+    await page.waitForSelector('#w-body');
+    return page;
+  }
+  const a = await login('writer');
+  await a.fill('#w-title', '共同稿');
+  await a.fill('#w-body', '第一行\n第二行');
+  await a.click('#w-review');
+  await a.selectOption('#w-reviewer', 'reader');
+  await a.selectOption('#w-editors', 'editor');
+  await a.click('#w-invite');
+  await a.click('#w-reviews summary');
+  await a.click('[data-join]');
+  const b = await login('reader');
+  await b.click('#w-inbox [data-read="false"]');
+  await b.click('#w-reviews summary');
+  await b.click('[data-join]');
+  await a.locator('.peer-position').filter({ hasText: 'reader' }).waitFor();
+  const editor = await login('editor');
+  await editor.click('#w-review');
+  await editor.click('#w-reviews summary');
+  await editor.click('[data-join]');
+  await a.locator('.peer-position').filter({ hasText: 'editor' }).waitFor();
+  await Promise.all([a.fill('.team-edit textarea', '第一行甲\n第二行'), b.fill('.team-edit textarea', '第一行\n第二行乙')]);
+  for (const page of [a,b,editor]) await page.waitForFunction(() => document.querySelector('.team-edit textarea').value === '第一行甲\n第二行乙');
+  await a.click('[data-compare]');
+  await a.locator('.team-diff input').last().check();
+  await a.getByText('采用选中修改').click();
+  assert.equal(await a.inputValue('#w-body'), '第一行\n第二行乙');
+  const reviews = await (await a.request.get(server.url + '/api/writing/reviews')).json();
+  const endpoint = server.url + '/api/writing/shared';
+  const id = reviews.items[0].id;
+  const original = await (await a.request.post(endpoint, { data: { id } })).json();
+  const data = { id, version: original.version, base: original.body };
+  const saved = await (await a.request.post(endpoint, { data: { ...data, body: '甲方修改' } })).json();
+  const conflict = await (await b.request.post(endpoint, { data: { ...data, body: '乙方修改' } })).json();
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.body, '甲方修改');
+  assert.equal(conflict.version, saved.version);
+  const third = await editor.request.post(endpoint, { data: { id, version: saved.version, base: saved.body, body: '第三人修改' } });
+  assert.equal((await third.json()).body, '第三人修改');
+  const messages = server.url + '/api/writing/messages';
+  const message = { data: { id, requestId: 'review-message-001', content: '三人核对' } };
+  assert.equal((await editor.request.post(messages, message)).status(), 200);
+  for (const page of [a,b]) {
+    const log = await (await page.request.get(messages + '?id=' + id)).json();
+    assert.equal(log.items.at(-1).content, '三人核对');
+  }
+  const revoke = { data: { id, removeEditor: 'editor' } };
+  const reviewsUrl = server.url + '/api/writing/reviews';
+  assert.equal((await b.request.post(reviewsUrl, revoke)).status(), 409);
+  assert.equal((await a.request.post(reviewsUrl, revoke)).status(), 200);
+  assert.equal((await editor.request.post(endpoint, { data: { id } })).status(), 404);
+  assert.equal((await editor.request.post(messages, message)).status(), 404);
+  assert.equal((await a.request.post(reviewsUrl, { data: { id, addEditor: 'editor' } })).status(), 200);
+  assert.equal((await editor.request.post(endpoint, { data: { id } })).status(), 200);
+  await b.reload();
+  await b.waitForSelector('#w-inbox [data-read="true"]');
+});
+
 async function dropFirstTaskPoll(page) {
   let dropped = false;
   await page.route(/\/api\/commands\/RUN-\d+$/, async (route) => {
@@ -690,6 +1379,13 @@ test('UI 文档共享：alice 导入并共享给 bob → bob 看到共享给我 
   await page.click('#doc-import');
   await page.waitForFunction(() => document.body.innerText.includes('共享测试资料'), null, { timeout: 15000 });
 
+  const owned = page.locator('tr', { hasText: '共享测试资料' }).first();
+  await owned.locator('input[type=checkbox]').check();
+  const zipDownload = page.waitForEvent('download');
+  await page.click('[data-originals]');
+  const zipFile = await zipDownload;
+  const zip = require('fflate').unzipSync(require('node:fs').readFileSync(await zipFile.path()));
+  assert.equal(Buffer.from(Object.values(zip)[0]).toString('utf8'), '共享测试资料\n第二行');
   // 所有者共享给 bob
   await page.locator('tr', { hasText: '共享测试资料' }).first().locator('[data-share]').click();
   await page.waitForSelector('#share-target');
@@ -1159,6 +1855,7 @@ test('UI：任务回放页展示批准/回执与审计完整性', { timeout: 600
     null,
     { timeout: 20000 },
   );
+  await page.locator('#replay-out').filter({ hasNotText: '载入中' }).waitFor({ state: 'visible' });
   const text = await page.textContent('#replay-out');
   assert.match(text, /批准与回执/, `回放内容：${text.slice(0, 300)}`);
   assert.match(text, /审计链通过/, `回放内容：${text.slice(0, 300)}`);

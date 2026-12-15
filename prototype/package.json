@@ -1,6 +1,6 @@
 {
   "name": "safe-office-prototype",
-  "version": "0.74.0",
+  "version": "0.77.1",
   "private": true,
   "description": "安全智慧办公 · Agent 安全运行机制核心原型 + 办公套件控制台（平台无关；上板时平移 ArkTS）",
   "scripts": {
@@ -23,12 +23,14 @@
     "ci": "npm run lint && npm run typecheck && npm run typecheck:strict && npm test && node --test e2e/ui.e2e.cjs",
     "eval": "node eval/run.cjs",
     "eval:ablate": "node eval/run.cjs --ablate=all",
+    "eval:jev": "node eval/jev-calibrate.cjs",
     "import": "node import-doc.cjs",
     "e2e": "node --test e2e/ui.e2e.cjs",
     "share:check": "node e2e/share-check.cjs",
     "asr:probe": "node scripts/asr-probe.cjs",
     "actuator:probe": "node scripts/actuator-probe.cjs",
     "bench": "node bench/load.cjs",
+    "bench:writing": "node bench/writing-acceptance.cjs",
     "audit:keygen": "node scripts/audit-keygen.cjs",
     "verify:audit": "node verify-audit.cjs",
     "lint:custom": "node scripts/lint.cjs",
@@ -52,13 +54,17 @@
     "supersede:check": "node scripts/supersede-receipt-check.cjs"
   },
   "dependencies": {
+    "docx": "^9.16.2",
+    "fflate": "^0.8.4",
     "imapflow": "^2.10.0",
     "nodemailer": "^10.6.0",
-    "qrcode-generator": "^2.0.4"
+    "qrcode-generator": "^2.0.4",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
     "@types/node": "^24.19.2",
+    "@types/web-push": "^3.6.4",
     "eslint": "^9.39.4",
     "eslint-plugin-security": "^3.0.1",
     "globals": "^15.15.0",

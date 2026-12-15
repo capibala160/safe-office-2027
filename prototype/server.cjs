@@ -6,6 +6,7 @@
 //   npm start → http://127.0.0.1:7812
 // ============================================================
 const http = require('node:http');
+const nodeNet = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -307,6 +308,24 @@ function applyUserToCommand(req, body) {
   body.operator = req.user.username;
 }
 
+function checkWritingSources(/** @type {any} */ service, /** @type {any} */ context, /** @type {any} */ input) {
+  const ids = input.sources || [];
+  if (!Array.isArray(ids) || ids.length > 50) throw new ConsoleError('BAD_REQUEST', '参考资料列表无效');
+  if (!ids.length) return;
+  const visible = service.listDocuments(context);
+  for (const id of ids) {
+    const listed = visible.some((/** @type {any} */ item) => item.id === id && !item.deleted);
+    const doc = listed && service.getDocument(id, context);
+    if (!doc?.body || doc.tainted || doc.level === '机密') {
+      throw new ConsoleError('FORBIDDEN', '参考资料已不可用，请重新核对授权', 403);
+    }
+    if (!doc.documentHash || input.sourceHashes?.[id] !== doc.documentHash) {
+      throw new ConsoleError('CONFLICT', '参考资料版本已变化或未记录，请重新核对引用后再试', 409);
+    }
+  }
+}
+
+
 /**
  * @param {any} [options]
  */
@@ -324,7 +343,7 @@ function createConsoleServer({
   productMode = false,
 } = {}) {
   const AUTH_PUBLIC = new Set([
-    '/login.html', '/login.css', '/login.js', '/api/login', '/api/logout', '/api/me', '/api/health',
+    '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
     '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
     '/api/phone/pair', '/api/phone/state', '/api/phone/decision',
   ]);
@@ -402,10 +421,30 @@ function createConsoleServer({
   const SESSION_TTL_MS = 10 * 60 * 1000;
   const PAIR_LIMIT = 5;
   const DECISION_LIMIT = 10;
-  const clientIp = (/** @type {any} */ req) => (req.socket && req.socket.remoteAddress) || 'unknown';
+  const clientIp = (/** @type {any} */ req) => {
+    const peer = (req.socket && req.socket.remoteAddress) || 'unknown';
+    // 反向代理场景：套接字地址永远是代理本身（如 127.0.0.1），按它限流会让所有用户共用一个桶，
+    // 任何人试错 5 次就把全站挡在登录外。仅在显式声明可信代理时读代理头：
+    //   X-Real-IP（nginx 用 $remote_addr 覆盖，客户端无法伪造）优先；
+    //   否则取 X-Forwarded-For 最右一段（代理追加的；最左一段由客户端控制，不可信）。
+    // 取到的值必须是合法 IP，否则回落到套接字地址。
+    if (!/^(1|true|yes|on)$/i.test(String(process.env.SAFE_OFFICE_TRUST_PROXY || ''))) return peer;
+    const realIp = String(req.headers['x-real-ip'] || '').trim();
+    if (nodeNet.isIP(realIp)) return realIp;
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').pop()?.trim() || '';
+    if (nodeNet.isIP(forwarded)) return forwarded;
+    return peer;
+  };
 
+  const RATE_MAP_SWEEP_AT = 2000;
   function rateLimited(/** @type {any} */ map, /** @type {any} */ key, /** @type {any} */ max, windowMs = 60 * 1000) {
     const now = Date.now();
+    // 键只增不减会随来源 IP 数无限增长（IPv6 尤其容易）：条目多时顺手清掉窗口外的键
+    if (map.size >= RATE_MAP_SWEEP_AT) {
+      for (const [k, times] of map) {
+        if (!times.length || now - times[times.length - 1] >= windowMs) map.delete(k);
+      }
+    }
     const list = (map.get(key) || []).filter((/** @type {any} */ t) => now - t < windowMs);
     list.push(now);
     map.set(key, list);
@@ -675,6 +714,45 @@ function createConsoleServer({
           throw new ConsoleError('RATE_LIMITED', `对话次数已达上限：每小时最多 ${limit} 次`, 429);
         }
         const body = await readJson(req, 384 * 1024);
+        if (body.writing === true) {
+          requireRole(req, ROLE_STAFF, '智能写作');
+          const context = userContext(req);
+          const ids = body.sources;
+          if (!Array.isArray(ids) || ids.length > 50 || body.messages?.length !== 1
+            || typeof body.messages[0]?.content !== 'string') throw new ConsoleError('BAD_REQUEST', '写作输入无效');
+          checkWritingSources(service, context, body);
+          const cloud = service.getState(context).model?.location === 'cloud';
+          const visible = service.listDocuments(context);
+          for (const id of ids) {
+            const doc = visible.some((/** @type {any} */ item) => item.id === id && !item.deleted)
+              && service.getDocument(id, context);
+            if (!doc || !doc.body || doc.tainted || doc.level === '机密' || (cloud && doc.level !== '公开')) {
+              throw new ConsoleError('FORBIDDEN', '参考资料不可用于当前模型', 403);
+            }
+          }
+          const content = body.messages[0].content;
+          const isAssessment = body.action === '全文评价' || (!body.action && content.includes('请全文评价'));
+          const marker = '待修改原文：\n';
+          const originalText = typeof body.originalText === 'string'
+            ? body.originalText : (content.includes(marker) ? content.slice(content.lastIndexOf(marker) + marker.length) : '');
+          if (isAssessment && (!originalText.trim() || !content.endsWith(marker + originalText))) {
+            throw new ConsoleError('BAD_REQUEST', '请提供本次评价对应的原文');
+          }
+          const guard = service.runtime.jevSemantic;
+          const decision = await guard?.checkInput(content);
+          service.auditAction(context.actor, '智能写作请求', { sources: ids, semantic: decision?.level || '未启用' });
+          if (decision?.level === 'block') throw new ConsoleError('BAD_REQUEST', '输入语义检查未通过');
+          const result = await service.chat(body.messages);
+          checkWritingSources(service, context, body);
+          const review = await guard?.checkOutput(result.reply, { level: '内部' });
+          const evidence = content.endsWith(marker + originalText) ? originalText : '';
+          const checked = require('./src/writing-facts.cjs').constrainWritingReply(evidence, result.reply, isAssessment);
+          service.auditAction(context.actor, '智能写作生成', {
+            sources: ids, semantic: review?.level || '未启用', factFiltered: checked.filtered,
+          });
+          if (review?.level === 'block') throw new ConsoleError('BAD_REQUEST', '建议稿语义检查未通过');
+          return sendJson(res, 200, { ok: true, ...result, reply: checked.reply });
+        }
         return sendJson(res, 200, { ok: true, ...await service.chat(body?.messages) });
       }
       if (pathname === '/api/commands/preview' && method === 'POST') {
@@ -810,6 +888,533 @@ function createConsoleServer({
       if (pathname === '/api/emails' && method === 'GET') {
         requireRole(req, ROLE_STAFF, '读取邮件列表');
         return sendJson(res, 200, { ok: true, ...service.listEmails(userContext(req)) });
+      }
+      if (pathname === '/api/writing/templates' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '读取企业模板');
+        const db = service.store.db;
+        if (method === 'GET') {
+          const items = db.prepare('SELECT * FROM writing_templates ORDER BY name').all();
+          return sendJson(res, 200, { ok: true, items });
+        }
+        requireRole(req, ROLE_ADMIN, '维护企业模板');
+        if (!req.user) throw new ConsoleError('FORBIDDEN', '请用管理员账号发布模板', 403);
+        const input = await readJson(req, 256 * 1024);
+        const { name, title, body, version } = input;
+        const id = input.id || crypto.randomUUID();
+        if (typeof name !== 'string' || !name.trim() || name.length > 60 || typeof title !== 'string'
+          || title.length > 160 || typeof body !== 'string' || !body.trim() || body.length > 50000) {
+          throw new ConsoleError('BAD_REQUEST', '请填写模板名称和正文，正文限 50000 字');
+        }
+        let result;
+        if (input.remove) {
+          result = db.prepare('DELETE FROM writing_templates WHERE id=? AND version=?').run(id, version);
+        } else if (input.id) {
+          result = db.prepare('UPDATE OR IGNORE writing_templates SET name=?,title=?,body=?,version=version+1 WHERE id=? AND version=?')
+            .run(name.trim(), title, body, id, version);
+        } else {
+          result = db.prepare('INSERT OR IGNORE INTO writing_templates VALUES (?,?,?,?,1)').run(id, name.trim(), title, body);
+        }
+        if (!result.changes) throw new ConsoleError('CONFLICT', '模板同名或版本已变化，请重新打开模板中心核对', 409);
+        service.auditAction(req.user.username, input.remove ? '移除企业模板' : '发布企业模板', { id });
+        return sendJson(res, 200, { ok: true, id });
+      }
+      if (pathname === '/api/writing/finals' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '定稿档案');
+        const owner = req.user?.username || '';
+        const db = service.store.db;
+        if (method === 'GET') {
+          const items = db.prepare('SELECT id,digest,created,snapshot FROM writing_finals WHERE owner=? ORDER BY created DESC').all(owner);
+          return sendJson(res, 200, { ok: true, items });
+        }
+        const draft = await readJson(req, 5 * 1024 * 1024);
+        checkWritingSources(service, userContext(req), draft);
+        if (typeof draft.title !== 'string' || typeof draft.body !== 'string' || !draft.body.trim()) {
+          throw new ConsoleError('BAD_REQUEST', '请填写定稿正文');
+        }
+        let receipt;
+        if (draft.operationId !== undefined) {
+          if (typeof draft.operationId !== 'string') throw new ConsoleError('BAD_REQUEST', '邮件编号无效');
+          const { operation: op } = service.getOperation(draft.operationId, userContext(req));
+          if (op.createdBy !== owner || op.protocolAction !== 1 || !op.verify.ok ||
+              op.state !== 'executed' || op.outbox?.state !== 'sent' ||
+              op.subject !== draft.title || op.body !== draft.body) {
+            throw new ConsoleError('CONFLICT', '请核对发件人、发送状态和实际发送的标题与正文', 409);
+          }
+          receipt = { operationId: op.operationId, operationHash: op.operationHash, bodyHash: op.bodyHash,
+            recipient: op.recipient, messageId: op.outbox.messageId, outboxId: op.outbox.outboxId };
+        }
+        const snapshot = JSON.stringify({
+          receipt, layout: draft.layout,
+          sourceHashes: draft.sourceHashes || {},
+          title: draft.title, body: draft.body, kind: draft.kind, font: draft.font,
+          size: draft.size, sources: draft.sources, citations: draft.citations,
+        });
+        const digest = crypto.createHash('sha256').update(snapshot).digest('hex');
+        const result = db.prepare('INSERT OR IGNORE INTO writing_finals VALUES (?,?,?,?,?)')
+          .run(crypto.randomUUID(), owner, digest, snapshot, new Date().toISOString());
+        const item = /** @type {any} */ (db.prepare('SELECT id,created FROM writing_finals WHERE owner=? AND digest=?').get(owner, digest));
+        if (result.changes) service.auditAction(owner, '文稿定稿归档', { id: item.id, digest });
+        return sendJson(res, 200, { ok: true, ...item, digest });
+      }
+      if (pathname === '/api/writing/shared' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '共同编辑');
+        if (!req.user) throw new ConsoleError('FORBIDDEN', '请登录后合写', 403);
+        const input = await readJson(req, 2 * 1024 * 1024);
+        return sendJson(res, 200, require('./src/writing-team.cjs').edit(service, req.user.username, input, ConsoleError));
+      }
+      if (pathname === '/api/writing/push' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '离线提醒');
+        if (!req.user) throw new ConsoleError('FORBIDDEN', '请先登录', 403);
+        const push = require('./src/writing-push.cjs');
+        if (method === 'GET') return sendJson(res, 200, { ok: true, publicKey: push.config()?.publicKey || null });
+        if (!push.subscribe(service.store.db, req.user.username, await readJson(req, 8192))) {
+          throw new ConsoleError('BAD_REQUEST', '请检查推送服务配置与浏览器订阅');
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (pathname === '/api/writing/counts' && method === 'GET') {
+        requireRole(req, ROLE_STAFF, '消息中心');
+        const actor = req.user?.username || '';
+        const db = service.store.db;
+        const pending = /** @type {any} */ (db.prepare(`SELECT COUNT(*) AS total FROM writing_reviews
+          WHERE decision IS NULL AND (reviewer=? OR id IN
+            (SELECT review_id FROM writing_editors WHERE actor=?))`).get(actor, actor));
+        const messages = /** @type {any} */ (db.prepare(`SELECT (SELECT COUNT(*) FROM writing_messages WHERE recipient=? AND seen=0)
+          + (SELECT COUNT(*) FROM writing_message_readers WHERE actor=? AND seen=0) AS total`).get(actor, actor));
+        const approvals = service.listOperations(userContext(req)).items.filter((/** @type {any} */ op) =>
+          op.state === 'frozen' && op.mailApproval?.required?.includes(actor) && !op.mailApproval.approvedBy?.includes(actor));
+        const expired = approvals.filter((/** @type {any} */ op) => op.expired).length;
+        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total });
+      }
+      if (pathname === '/api/writing/seen' && ['GET','POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '消息中心');
+        const actor = req.user?.username || '';
+        const db = service.store.db;
+        if (method === 'POST') {
+          const { ids, seen } = await readJson(req);
+          if (!Array.isArray(ids) || ids.length > 1000 || ids.some((/** @type {any} */ id) => typeof id !== 'string' || id.length > 256)) {
+            throw new ConsoleError('BAD_REQUEST', '消息列表无效');
+          }
+          const statement = db.prepare(seen ? 'INSERT OR IGNORE INTO writing_seen VALUES (?,?)' : 'DELETE FROM writing_seen WHERE actor=? AND notice=?');
+          for (const id of ids) statement.run(actor, id);
+        }
+        return sendJson(res, 200, { ok: true, items: db.prepare('SELECT notice FROM writing_seen WHERE actor=?').all(actor) });
+      }
+      if (pathname === '/api/files/versions' && method === 'POST') {
+        requireRole(req, ROLE_DOC_WRITE, '文件版本');
+        const { id, restore, expected } = await readJson(req);
+        const library = service.documentsStore;
+        const actor = req.user?.username || '';
+        const doc = library && typeof id === 'string' && library.get(id);
+        if (!doc || doc.owner !== actor || !doc.sourcePath) throw new ConsoleError('NOT_FOUND', '没有可管理的版本', 404);
+        const visible = new Set(service.listDocuments(userContext(req))
+          .filter((/** @type {any} */ row) => !row.deleted).map((/** @type {any} */ row) => row.id));
+        if (!visible.has(id)) throw new ConsoleError('NOT_FOUND', '文件已移除', 404);
+        const db = library.db;
+        const versions = () => db.prepare(`SELECT d.doc_id AS id,d.title,d.imported_at AS importedAt,
+          MAX(r.restored_at) AS restoredAt FROM documents d
+          LEFT JOIN document_restores r ON r.doc_id=d.doc_id AND r.owner=d.owner
+            AND r.source_path=d.source_path AND r.level=d.level
+          WHERE d.owner=? AND d.source_path=? AND d.level=? GROUP BY d.doc_id
+          ORDER BY MAX(d.imported_at,COALESCE(MAX(r.restored_at),'')) DESC,MAX(r.seq) DESC,d.rowid DESC`)
+          .all(actor, doc.sourcePath, doc.level).filter((/** @type {any} */ row) => visible.has(row.id));
+        if (restore !== undefined) {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const items = versions();
+            if (items[0]?.id !== expected || !items.some((/** @type {any} */ row) => row.id === restore)) {
+              throw new ConsoleError('CONFLICT', '版本已变化，请刷新列表', 409);
+            }
+            if (restore !== expected) {
+              db.prepare('INSERT INTO document_restores(doc_id,owner,source_path,level,restored_at) VALUES (?,?,?,?,?)')
+                .run(restore, actor, doc.sourcePath, doc.level, new Date().toISOString());
+            }
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+          service.auditAction(actor, '切换文件当前版本', { id, restore, expected });
+        }
+        return sendJson(res, 200, { ok: true, items: versions() });
+      }
+      if (pathname === '/api/files/export' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '批量导出');
+        const { ids, originals } = await readJson(req);
+        if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some((/** @type {any} */ id) => typeof id !== 'string')) {
+          throw new ConsoleError('BAD_REQUEST', '请选择 1 到 100 份文件');
+        }
+        const context = userContext(req);
+        const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ doc) => !doc.deleted).map((/** @type {any} */ doc) => doc.id));
+        if (originals) {
+          requireRole(req, ROLE_DOC_WRITE, '导出自己的原件');
+          const library = service.documentsStore;
+          if (!library || !req.user) throw new ConsoleError('FORBIDDEN', '请登录后导出本人上传的文件', 403);
+          const query = library.db.prepare('SELECT original,source_path,sha256 FROM documents WHERE doc_id=? AND owner=?');
+          const files = /** @type {Record<string,Uint8Array>} */ (Object.create(null));
+          let bytes = 0;
+          for (const id of new Set(ids)) {
+            if (!visible.has(id)) throw new ConsoleError('FORBIDDEN', '存在不可访问的文件', 403);
+            const doc = service.getDocument(id, context);
+            const row = query.get(id, req.user.username);
+            if (!row?.original || doc.tainted || doc.level === '机密' ||
+                crypto.createHash('sha256').update(row.original).digest('hex') !== row.sha256) {
+              throw new ConsoleError('BAD_REQUEST', '该文件没有可导出的本人原件，请核对上传记录与密级：' + id);
+            }
+            bytes += row.original.length;
+            if (bytes > 24 * 1024 * 1024) throw new ConsoleError('PAYLOAD_TOO_LARGE', '原件合计超过 24 MB，请分批导出', 413);
+            const name = path.win32.basename(row.source_path).replace(/[<>:"|?*]/g, '_');
+            if (!/\.(txt|md|markdown|docx)$/i.test(name)) throw new ConsoleError('BAD_REQUEST', '原件类型无效');
+            files[id + '-' + name] = row.original;
+          }
+          const archive = require('fflate').zipSync(files, { level: 0 });
+          service.auditAction(context.actor, '批量导出原件', { ids });
+          return sendJson(res, 200, { ok: true, archive: Buffer.from(archive).toString('base64') });
+        }
+        const items = [];
+        for (const id of new Set(ids)) {
+          if (!visible.has(id)) throw new ConsoleError('FORBIDDEN', '存在不可访问的文件', 403);
+          const doc = service.getDocument(id, context);
+          if (!doc.body || doc.tainted || doc.level === '机密') {
+            throw new ConsoleError('BAD_REQUEST', '请移除未读取、受污染或机密文件：' + id);
+          }
+          items.push({ id, title: doc.title, level: doc.level, body: doc.body });
+        }
+        service.auditAction(context.actor, '批量导出正文', { ids });
+        return sendJson(res, 200, { ok: true, items });
+      }
+      if (pathname === '/api/files/organize' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '文件整理');
+        const context = userContext(req);
+        const actor = context.actor || '';
+        const db = service.store.db;
+        const { ids, folder, tags, query } = await readJson(req);
+        const visible = service.listDocuments(context).filter((/** @type {any} */ doc) => !doc.deleted);
+        if (ids !== undefined) {
+          if (!Array.isArray(ids) || ids.some((/** @type {any} */ id) => !visible.some((/** @type {any} */ doc) => doc.id === id))
+            || [folder,tags].some(value => value !== undefined && (typeof value !== 'string' || value.length > 150))) {
+            throw new ConsoleError('BAD_REQUEST', '请核对文件、文件夹和标签');
+          }
+          const write = db.prepare(`INSERT INTO file_organizer VALUES (?,?,?,?) ON CONFLICT(actor,doc)
+            DO UPDATE SET folder=COALESCE(excluded.folder,folder),tags=COALESCE(excluded.tags,tags)`);
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            for (const id of ids) write.run(actor, id, folder ?? null, tags ?? null);
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+        }
+        const meta = db.prepare('SELECT folder,tags FROM file_organizer WHERE actor=? AND doc=?');
+        const term = String(query || '').trim().toLowerCase();
+        const items = visible.map((/** @type {any} */ doc) => {
+          const fields = /** @type {any} */ (meta.get(actor, doc.id) || {});
+          let body = '';
+          if (term) {
+            const detail = service.getDocument(doc.id, context);
+            body = detail.body || '';
+          }
+          const match = [doc.title, doc.id, fields.folder, fields.tags, body].join(' ').toLowerCase().includes(term);
+          return { id: doc.id, ...fields, match };
+        });
+        return sendJson(res, 200, { ok: true, items });
+      }
+      if (pathname === '/api/writing/messages' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '文稿讨论');
+        const actor = req.user?.username;
+        if (!actor) throw new ConsoleError('FORBIDDEN', '请登录后查看讨论', 403);
+        const db = service.store.db;
+        const params = new URL(req.url, 'http://localhost').searchParams;
+        const input = method === 'POST' ? await readJson(req, 16384) : null;
+        const id = input ? input.id : params.get('id');
+        if (method === 'GET' && !id) {
+          const items = db.prepare(`SELECT m.review_id AS id,r.title,m.sender,COUNT(*) AS unread
+            FROM writing_messages m JOIN writing_reviews r ON r.id=m.review_id
+            LEFT JOIN writing_message_readers a ON a.seq=m.seq AND a.actor=?
+            WHERE (m.recipient=? AND m.seen=0) OR a.seen=0 GROUP BY m.review_id ORDER BY MAX(m.seq) DESC`).all(actor, actor);
+          return sendJson(res, 200, { ok: true, items });
+        }
+        const review = /** @type {any} */ (db.prepare('SELECT owner,reviewer FROM writing_reviews WHERE id=? AND (owner=? OR reviewer=? OR id IN (SELECT review_id FROM writing_editors WHERE actor=?))')
+          .get(id, actor, actor, actor));
+        if (!review) throw new ConsoleError('NOT_FOUND', '找不到该审阅记录', 404);
+        if (input) {
+          if (Number.isSafeInteger(input.seen) && input.seen > 0) {
+            db.prepare('UPDATE writing_messages SET seen=1 WHERE review_id=? AND recipient=? AND seq<=? AND seen=0')
+              .run(id, actor, input.seen);
+            db.prepare('UPDATE writing_message_readers SET seen=1 WHERE actor=? AND seq IN (SELECT seq FROM writing_messages WHERE review_id=? AND seq<=?)')
+              .run(actor, id, input.seen);
+          } else {
+            if (typeof input.content !== 'string' || !input.content.trim() || input.content.length > 1000
+              || typeof input.requestId !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(input.requestId)) {
+              throw new ConsoleError('BAD_REQUEST', '请填写 1 至 1000 字的讨论内容');
+            }
+            const recipient = actor === review.owner ? review.reviewer : review.owner;
+            const targets = /** @type {string[]} */ ([]);
+            service.store._transaction(() => {
+              const result = db.prepare(`INSERT OR IGNORE INTO writing_messages
+                (review_id,sender,recipient,content,created,request_id) VALUES (?,?,?,?,?,?)`)
+                .run(id, actor, recipient, input.content.trim(), new Date().toISOString(), input.requestId);
+              if (!result.changes) return;
+              targets.push(recipient);
+              const recipients = db.prepare('SELECT actor FROM writing_editors WHERE review_id=? UNION SELECT ? AS actor').all(id, review.reviewer);
+              for (const row of recipients) {
+                if (row.actor !== actor && row.actor !== recipient) {
+                  targets.push(row.actor);
+                  db.prepare('INSERT INTO writing_message_readers(seq,actor) VALUES (?,?)').run(result.lastInsertRowid, row.actor);
+                }
+              }
+            });
+            if (targets.length) {
+              require('./src/writing-push.cjs').notify(db, targets);
+              service.auditAction(actor, '文稿讨论', { reviewId: id, recipient });
+            }
+          }
+          return sendJson(res, 200, { ok: true });
+        }
+        const after = Number(params.get('after') || 0);
+        if (!Number.isSafeInteger(after) || after < 0) throw new ConsoleError('BAD_REQUEST', '无效的消息序号');
+        const items = db.prepare(`SELECT m.seq,m.sender,m.content,m.created,COALESCE(a.seen,m.seen) AS seen
+          FROM writing_messages m LEFT JOIN writing_message_readers a ON a.seq=m.seq AND a.actor=?
+          WHERE m.review_id=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR a.actor IS NOT NULL)
+          ORDER BY m.seq LIMIT 100`).all(actor, id, after, actor, actor);
+        return sendJson(res, 200, { ok: true, items });
+      }
+      if (pathname === '/api/writing/reviews') {
+        requireRole(req, ROLE_STAFF, '文稿协同审阅');
+        const actor = req.user?.username;
+        if (!auth || !actor) throw new ConsoleError('CONFLICT', '协同审阅需要登录账号', 409);
+        const db = service.store.db;
+        if (method === 'GET') {
+          const items = db.prepare(`SELECT r.*, n.parent_id, n.annotations, (SELECT json_group_array(actor) FROM writing_editors e WHERE e.review_id=r.id) AS editors FROM writing_reviews r
+            LEFT JOIN writing_notes n ON n.review_id=r.id WHERE owner=? OR reviewer=?
+            OR EXISTS (SELECT 1 FROM writing_editors e WHERE e.review_id=r.id AND e.actor=?)
+            ORDER BY created DESC`).all(actor, actor, actor);
+          return sendJson(res, 200, { ok: true, items });
+        }
+        if (method === 'POST') {
+          const input = await readJson(req, 1024 * 1024);
+          if (input.id && typeof input.addEditor === 'string') {
+            const name = input.addEditor;
+            const member = auth.listUsers().find((/** @type {any} */ u) => u.username === name && SHAREABLE_ROLES.has(u.role));
+            const source = /** @type {any} */ (db.prepare(`SELECT s.sources FROM writing_review_sources s
+              JOIN writing_reviews r ON r.id=s.review_id WHERE r.id=? AND r.owner=? AND r.reviewer<>? AND r.decision IS NULL`)
+              .get(input.id, actor, name));
+            if (!member || name === actor || !source) throw new ConsoleError('CONFLICT', '请由作者选择有效成员，旧版审阅请重新邀请', 409);
+            for (const id of JSON.parse(source.sources)) {
+              const doc = service.getDocument(id, userContext(req));
+              if (!doc.body || doc.tainted || doc.level === '机密') throw new ConsoleError('FORBIDDEN', '参考文件不可共享', 403);
+              service.getDocument(id, { actor: name, role: member.role });
+            }
+            const result = db.prepare('INSERT OR IGNORE INTO writing_editors VALUES (?,?)').run(input.id, name);
+            if (result.changes) service.auditAction(actor, '添加共同编辑人', { id: input.id, editor: name });
+            return sendJson(res, 200, { ok: true });
+          }
+          if (input.id && typeof input.removeEditor === 'string') {
+            service.store._transaction(() => {
+              const changed = db.prepare(`DELETE FROM writing_editors WHERE review_id=? AND actor=?
+                AND review_id IN (SELECT id FROM writing_reviews WHERE owner=? AND decision IS NULL)`)
+                .run(input.id, input.removeEditor, actor);
+              if (!changed.changes) throw new ConsoleError('CONFLICT', '仅作者可移除进行中审阅的共同编辑人', 409);
+              db.prepare('DELETE FROM writing_message_readers WHERE actor=? AND seq IN (SELECT seq FROM writing_messages WHERE review_id=?)')
+                .run(input.removeEditor, input.id);
+              db.prepare('DELETE FROM writing_presence WHERE id=? AND actor=?').run(input.id, input.removeEditor);
+            });
+            service.auditAction(actor, '移除共同编辑人', { id: input.id, editor: input.removeEditor });
+            return sendJson(res, 200, { ok: true });
+          }
+          if (input.id) {
+            if (!['同意', '退回修改'].includes(input.decision) || typeof input.comment !== 'string'
+              || !input.comment.trim() || input.comment.length > 2000 || typeof input.suggestion !== 'string') {
+              throw new ConsoleError('BAD_REQUEST', '请填写审阅意见');
+            }
+            const review = /** @type {any} */ (db.prepare('SELECT body FROM writing_reviews WHERE id=? AND reviewer=? AND decision IS NULL').get(input.id, actor));
+            if (!review) throw new ConsoleError('CONFLICT', '审阅已处理或不可用', 409);
+            const paragraphs = review.body.split('\n');
+            const notes = input.annotations || [];
+            if (!Array.isArray(notes) || notes.length > 100 || notes.some((/** @type {any} */ note) =>
+              !Number.isInteger(note?.line) || !paragraphs[note.line]?.trim() ||
+              typeof note.text !== 'string' || !note.text.trim() || note.text.length > 1000)) {
+              throw new ConsoleError('BAD_REQUEST', '请核对批注段落和内容');
+            }
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              const updated = db.prepare('UPDATE writing_reviews SET comment=?, decision=?, suggestion=? WHERE id=? AND reviewer=? AND decision IS NULL')
+                .run(input.comment, input.decision, input.suggestion, input.id, actor);
+              if (!updated.changes) throw new ConsoleError('CONFLICT', '审阅已处理或不可用', 409);
+              db.prepare('INSERT INTO writing_notes(review_id,annotations) VALUES (?,?) ON CONFLICT(review_id) DO UPDATE SET annotations=excluded.annotations')
+                .run(input.id, JSON.stringify(notes));
+              db.exec('COMMIT');
+            } catch (error) {
+              db.exec('ROLLBACK');
+              throw error;
+            }
+            service.auditAction(actor, '文稿审阅', { id: input.id, decision: input.decision });
+            return sendJson(res, 200, { ok: true });
+          }
+          checkWritingSources(service, userContext(req), input);
+          const { title, body, reviewer, sources } = input;
+          const target = auth.listUsers().find((/** @type {any} */ u) => u.username === reviewer && SHAREABLE_ROLES.has(u.role));
+          if (!target || reviewer === actor || typeof title !== 'string' || typeof body !== 'string'
+            || !body.trim() || !Array.isArray(sources)) throw new ConsoleError('BAD_REQUEST', '请核对审阅人和正文');
+          const editors = input.editors ?? [];
+          if (!Array.isArray(editors)) throw new ConsoleError('BAD_REQUEST', '请选择共同编辑人');
+          const users = auth.listUsers();
+          const members = [];
+          for (const name of new Set(editors)) {
+            if (name === reviewer || name === actor) continue;
+            const user = users.find((/** @type {any} */ u) => u.username === name && SHAREABLE_ROLES.has(u.role));
+            if (!user) throw new ConsoleError('BAD_REQUEST', '共同编辑人无效');
+            members.push(user);
+          }
+          for (const id of sources) {
+            const doc = service.getDocument(id, userContext(req));
+            if (!doc.body || doc.tainted || doc.level === '机密') throw new ConsoleError('FORBIDDEN', '参考文件不可共享', 403);
+            service.getDocument(id, { actor: reviewer, role: target.role });
+            for (const member of members) service.getDocument(id, { actor: member.username, role: member.role });
+          }
+          const id = crypto.randomUUID();
+          const parent = input.parent || null;
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            if (parent) {
+              const prior = /** @type {any} */ (db.prepare('SELECT * FROM writing_reviews WHERE id=? AND owner=? AND reviewer=?').get(parent, actor, reviewer));
+              if (!prior || prior.decision !== '退回修改' || (prior.body === body && prior.title === title)
+                || db.prepare('SELECT 1 FROM writing_notes WHERE parent_id=?').get(parent)) {
+                throw new ConsoleError('CONFLICT', '请在最新退回稿上修改标题或正文后再送审', 409);
+              }
+            }
+            db.prepare('INSERT INTO writing_reviews(id,owner,reviewer,title,body,created) VALUES (?,?,?,?,?,?)')
+              .run(id, actor, reviewer, title, body, new Date().toISOString());
+            for (const member of members) {
+              db.prepare('INSERT INTO writing_editors VALUES (?,?)').run(id, member.username);
+            }
+            db.prepare('INSERT INTO writing_review_sources VALUES (?,?)').run(id, JSON.stringify(sources));
+            db.prepare('INSERT INTO writing_notes(review_id,parent_id) VALUES (?,?)').run(id, parent);
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+          service.auditAction(actor, '邀请文稿审阅', { id, reviewer });
+          require('./src/writing-push.cjs').notify(db, [reviewer, ...members.map(member => member.username)]);
+          return sendJson(res, 200, { ok: true, id });
+        }
+      }
+      if (pathname === '/api/writing/space' && ['GET', 'POST'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '读写个人草稿');
+        const owner = req.user?.username || '';
+        const db = service.store.db;
+        // Migrate legacy arrays only on a successful versioned save.
+        const readSpace = () => /** @type {any} */ (db.prepare(`
+          SELECT version, CASE WHEN data='rows' THEN
+            (SELECT json_group_array(json(data)) FROM
+              (SELECT data FROM writing_drafts WHERE owner=? ORDER BY position))
+            ELSE data END AS data FROM writing_spaces WHERE owner=?`).get(owner, owner));
+        if (method === 'GET') {
+          const row = readSpace();
+          return sendJson(res, 200, { ok: true, version: row?.version || 0, drafts: JSON.parse(row?.data || '[]') });
+        }
+        const input = await readJson(req, 24 * 1024 * 1024);
+        const { version, changes } = input;
+        let drafts = input.drafts;
+        if (changes !== undefined) {
+          if (!Number.isSafeInteger(version) || version < 1 || !Array.isArray(changes) || drafts !== undefined) {
+            throw new ConsoleError('BAD_REQUEST', '草稿增量格式错误');
+          }
+          const row = readSpace();
+          if (!row || row.version !== version) throw new ConsoleError('CONFLICT', '其他设备已修改，请核对后合并', 409);
+          const previous = JSON.parse(row.data);
+          const used = new Set();
+          drafts = changes.map((/** @type {any} */ item) => {
+            if (typeof item !== 'number') return item;
+            if (!Number.isInteger(item) || item < 0 || item >= previous.length || used.has(item)) {
+              throw new ConsoleError('BAD_REQUEST', '草稿引用无效');
+            }
+            used.add(item);
+            return previous[item];
+          });
+        }
+        if (!Number.isSafeInteger(version) || version < 0 || !Array.isArray(drafts)
+          || drafts.some((/** @type {any} */ d) => typeof d?.title !== 'string' || typeof d.body !== 'string' || !Array.isArray(d.history))) {
+          throw new ConsoleError('BAD_REQUEST', '草稿数据格式错误');
+        }
+        const data = JSON.stringify(drafts);
+        if (Buffer.byteLength(data) > 24 * 1024 * 1024) {
+          throw new ConsoleError('PAYLOAD_TOO_LARGE', '草稿箱超过 24 MB，请整理后重试', 413);
+        }
+        service.store._transaction(() => {
+          const updated = version === 0
+            ? db.prepare('INSERT OR IGNORE INTO writing_spaces VALUES (?,1,?)').run(owner, 'rows')
+            : db.prepare('UPDATE writing_spaces SET version=version+1,data=? WHERE owner=? AND version=?').run('rows', owner, version);
+          if (!updated.changes) throw new ConsoleError('CONFLICT', '另一设备已修改草稿，请刷新并核对本地副本', 409);
+          const save = db.prepare(`INSERT INTO writing_drafts VALUES (?,?,?)
+            ON CONFLICT(owner,position) DO UPDATE SET data=excluded.data WHERE data<>excluded.data`);
+          for (const [position, draft] of drafts.entries()) save.run(owner, position, JSON.stringify(draft));
+          db.prepare('DELETE FROM writing_drafts WHERE owner=? AND position>=?').run(owner, drafts.length);
+        });
+        service.auditAction(owner, '写作保存', { version: version + 1, count: drafts.length });
+        return sendJson(res, 200, { ok: true, version: version + 1 });
+      }
+      if (pathname === '/api/writing/import' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '导入 Word 草稿');
+        const { contentBase64 } = await readJson(req, 8 * 1024 * 1024);
+        if (typeof contentBase64 !== 'string') throw new ConsoleError('BAD_REQUEST', '请选择 DOCX 文件');
+        const buffer = Buffer.from(contentBase64, 'base64');
+        if (buffer.length > 5 * 1024 * 1024) throw new ConsoleError('BAD_REQUEST', '文件超过 5 MB');
+        const scan = scanAttachment(buffer, { filename: 'draft.docx' });
+        if (!scan.ok) throw new ConsoleError('BAD_REQUEST', scan.reason);
+        let body;
+        let xml;
+        const { readZipEntries, xmlToText } = require('./src/ingest.cjs');
+        try {
+          const main = readZipEntries(buffer, { only: 'word/document.xml' }).get('word/document.xml');
+          if (!main) throw new Error('正文缺失');
+          xml = main.toString('utf8');
+          body = xmlToText(xml).trim();
+        } catch {
+          throw new ConsoleError('BAD_REQUEST', '无法读取此文件，请使用有效的 DOCX 文档');
+        }
+        if (!body.trim()) throw new ConsoleError('BAD_REQUEST', '文档没有可导入的正文');
+        service.auditAction(req.user?.username || '', 'Word 导入草稿', { bytes: buffer.length });
+        const images = [];
+        let relationships = '';
+        const entries = readZipEntries(buffer);
+        const header = entries.get('word/header1.xml')?.toString('utf8') || '';
+        const footer = entries.get('word/footer1.xml')?.toString('utf8') || '';
+        if (xml.includes(':blip')) {
+          relationships = entries.get('word/_rels/document.xml.rels')?.toString('utf8') || '';
+          let total = 0;
+          for (const [file, bytes] of entries) {
+            if (!/^word\/media\/[\w.-]+\.(png|jpe?g)$/i.test(file)) continue;
+            total += bytes.length;
+            if (total > 2500000) throw new ConsoleError('BAD_REQUEST', '内嵌图片合计超过 2.5 MB，请压缩后再导入');
+            const mime = file.toLowerCase().endsWith('.png') ? 'png' : 'jpeg';
+            images.push({ file, url: 'data:image/' + mime + ';base64,' + bytes.toString('base64') });
+          }
+        }
+        return sendJson(res, 200, { ok: true, body, xml, images, relationships, header, footer });
+      }
+      if (pathname === '/api/writing/export' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '导出文稿');
+        const draft = await readJson(req, 4 * 1024 * 1024);
+        checkWritingSources(service, userContext(req), draft);
+        if (typeof draft.title !== 'string' || typeof draft.body !== 'string' || !draft.body.trim()
+          || !['pdf', 'docx'].includes(draft.format)) throw new ConsoleError('BAD_REQUEST', '请核对正文和导出格式');
+        const exporter = require('./src/writing-export.cjs');
+        const pdf = draft.format === 'pdf';
+        const data = await (pdf ? exporter.pdf(draft) : exporter.docx(draft));
+        checkWritingSources(service, userContext(req), draft);
+        service.auditAction(req.user?.username || '', '写作导出', { format: draft.format, bytes: data.length });
+        return sendBinary(res, data, { filename: 'draft.' + draft.format,
+          mime: pdf ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+      }
+      if (pathname === '/api/writing/mail' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '写作邮件送审');
+        if (commandRateLimited(req)) throw new ConsoleError('RATE_LIMITED', '任务次数已达上限', 429);
+        const input = await readJson(req, 900 * 1024);
+        checkWritingSources(service, userContext(req), input);
+        return sendJson(res, 200, await service.submitWritingMail(input, userContext(req)));
       }
       if (pathname === '/api/mail/inbox' && method === 'GET') {
         requireRole(req, ROLE_AUDIT, '读取收件箱');
@@ -1004,6 +1609,14 @@ function createConsoleServer({
       if (opSend) requireRole(req, ROLE_APPROVE, '执行操作');
       if (opSend && method === 'POST') {
         return sendJson(res, 200, await service.sendOperation(decodeURIComponent(opSend[1]), userContext(req)));
+      }
+      const mailReturn = pathname.match(/^\/api\/operations\/([^/]+)\/return-mail$/);
+      if (mailReturn && method === 'POST') {
+        requireRole(req, ROLE_ADMIN, '退回企业邮件');
+        const body = await readJson(req);
+        return sendJson(res, 200, service.returnEnterpriseMail(decodeURIComponent(mailReturn[1]), {
+          ...userContext(req), reason: body.reason, operationHash: body.operationHash,
+        }));
       }
       const mailApproval = pathname.match(/^\/api\/operations\/([^/]+)\/approve-mail$/);
       if (mailApproval && method === 'POST') {

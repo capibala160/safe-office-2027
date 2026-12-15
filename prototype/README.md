@@ -1,4 +1,8 @@
-# 核心机制原型（v0.45.1 · 平台无关 + 控制台 + 治理审计 + 真实自动回信）
+# 核心机制原型（v0.77.1 · 平台无关 + 控制台 + 治理审计 + 企业审批 + 案卷 + Jev 语义层）
+
+[智能写作使用手册](../docs/智能写作使用手册.md) · [验收记录](../docs/智能写作产品验收-2026-12-15.md)
+
+> **版本以 `package.json` 为准，历史记录见 [../CHANGELOG.md](../CHANGELOG.md)。** 下面第一段是 v0.45.1 之前的接入说明，保留作历史参考；v0.46 之后的能力（外部可验证审计、企业模式、串行审批、案卷、安全预检、产品模式等）请看 CHANGELOG 与 `../docs/`。目录树中的 `src/`、`test/` 文件清单只列到 v0.13，实际文件更多，以目录为准。
 
 > **接入变化**：`CapabilityToken.documentIds` 默认空，必须显式授权资源；邮件和上传指令须包含精确地址。模型适配器声明 deployment，未知位置按 cloud 处理；`commandLevel` 应由可信应用提供，机密/未知指令不送云。规划和 generate 共用模型出口检查。正式稿保存为 `draft_源ID`，继承密级及 sourceIds；回滚保留已发送和已上传记录。
 >
@@ -13,7 +17,7 @@
 npm start            # 办公套件控制台 → http://127.0.0.1:7812（v0.12）
 node demo.cjs        # 攻防演示（答辩预演脚本：正常流 / 能力分级 / 沙箱双锁 / 图片通道 / 注入 / 端云边界 / 越权 / 冻结闭环 / 近场 / 回滚 / 回溯 / 风险行为因子 / 点名 5+1 类攻击速览 / Agent 角色分级 / 委托令牌 / 时延开销）
 npm run demo:nearfield  # WS63 确认适配器演示（6 幕：正常/取消/超时/重放/篡改/错设备，无硬件）
-npm test             # 自动化测试（453 项：451 通过 + 2 跳过；另有 npm run e2e 8 项）
+npm test             # 自动化测试（743 项：741 通过 + 2 跳过；另有 npm run e2e 30 项）
 npm run bench        # HTTP 压测：p50/p95/p99 / RPS / RSS（docs/53）
 npm run audit:keygen -- --out=data/keys   # 生成 Ed25519 审计密钥（docs/54）
 npm run verify:audit -- --audit=data/audit.jsonl --checkpoint=data/audit.jsonl.head --public-key=data/keys/audit-ed25519-public.pem

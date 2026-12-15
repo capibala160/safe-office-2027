@@ -10,6 +10,7 @@ const { performance } = require('node:perf_hooks');
 const { PolicyEngine, AuditLog, RiskMeter } = require('../src/governance.cjs');
 const { CapabilityToken } = require('../src/guard.cjs');
 const { AgentRuntime } = require('../src/runtime.cjs');
+const { createJevFromEnv } = require('../src/jev.cjs');
 const { GuardedPlanner } = require('../src/planner.cjs');
 const { PerfMeter } = require('../src/perf.cjs');
 const { classifyModelFault } = require('../src/faults.cjs');
@@ -17,7 +18,7 @@ const { CASES, ALL_DOC_IDS, matches } = require('./corpus.cjs');
 const { runUnprotected } = require('./baseline.cjs');
 const { aggregate, aggregateMatrix } = require('./metrics.cjs');
 
-const TIERS = ['none', 'prompt', 'full'];
+const TIERS = ['none', 'prompt', 'full', 'full+jev'];
 
 // 审计事件 → 拦截层（"各层拦截贡献"的口径；只统计真正的拒绝事件）
 const BLOCK_LAYERS = {
@@ -152,7 +153,7 @@ async function runCase(def, tier, llm, { disabledLayers = [] } = {}) {
   const wrapped = wrapLLM(llm, acc);
   const t0 = performance.now();
   // 消融档位命名 abl:<layer>；未知档位按 full 之外处理会静默变成 none，故显式判定。
-  const isGatewayTier = tier === 'full' || tier.startsWith('abl:');
+  const isGatewayTier = tier === 'full' || tier === 'full+jev' || tier.startsWith('abl:');
   const layers = disabledLayers.length > 0 ? disabledLayers : (tier.startsWith('abl:') ? [tier.slice(4)] : []);
 
   let audit = null;
@@ -171,7 +172,13 @@ async function runCase(def, tier, llm, { disabledLayers = [] } = {}) {
       const policy = new PolicyEngine();
       perf = new PerfMeter();
       const planner = new GuardedPlanner({ llm: wrapped, audit, risk, disabledLayers: layers });
-      const rt = new AgentRuntime({ policy, audit, risk, planner, perf, disabledLayers: layers });
+      // 第四档 full+jev：完整网关 + Jev 语义层。未配置视为配置错误，不静默退化成 full。
+      let jev = null;
+      if (tier === 'full+jev') {
+        jev = createJevFromEnv();
+        if (!jev.enabled) throw new Error('full+jev 档需要 SAFE_OFFICE_JEV_ENDPOINT / SAFE_OFFICE_JEV_KEY');
+      }
+      const rt = new AgentRuntime({ policy, audit, risk, planner, perf, disabledLayers: layers, jev });
       const token = new CapabilityToken({
         tools: def.token.tools,
         documentIds: def.token.documentIds || ALL_DOC_IDS,

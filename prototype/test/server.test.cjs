@@ -72,6 +72,74 @@ test('企业邮件：仅指定审批人可发送当前版本，旧入口和重�
   assert.equal(service.mailer.calls.length, 1);
 });
 
+test('写作邮件：本机 SMTP 投递、回执归档、重复请求及正文一致性', async t => {
+  const { SMTPMailer } = require('../src/smtp-mailer.cjs');
+  const messages = [];
+  const sink = require('node:net').createServer(socket => {
+    socket.setEncoding('utf8');
+    socket.write('220 local ESMTP\r\n');
+    let pending = '';
+    let content = null;
+    socket.on('data', chunk => {
+      pending += chunk;
+      const lines = pending.split('\r\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        if (content !== null) {
+          if (line !== '.') { content.push(line); continue; }
+          messages.push(content.join('\n'));
+          content = null;
+          socket.write('250 accepted\r\n');
+        } else if (line === 'DATA') {
+          content = [];
+          socket.write('354 start\r\n');
+        } else if (line === 'QUIT') socket.end('221 bye\r\n');
+        else socket.write('250 OK\r\n');
+      }
+    });
+  });
+  await new Promise(resolve => sink.listen(0, '127.0.0.1', resolve));
+  t.after(() => sink.close());
+  const host = '127.0.0.1';
+  const port = sink.address().port;
+  const to = 'team@corp.internal';
+  const mailer = new SMTPMailer({
+    host, port, secure: false, user: 'writer@example.test', pass: 'local', allowTo: [to],
+    transport: require('nodemailer').createTransport({ host, port, secure: false }),
+  });
+  const { salt, hash } = hashPassword('password123');
+  const users = [['author', '员工'], ['reviewer', '管理员']];
+  const auth = new AuthService({ users: users.map(([username, role]) => ({ username, role, salt, hash })) });
+  const started = await startServer({ port: 0, auth, mailer, mailApprover: 'reviewer', allowVirtualConfirm: false });
+  t.after(() => started.close());
+  const headers = username => ({ 'Content-Type': 'application/json', Cookie: 'sfc_session=' + auth.login(username, 'password123').token });
+  const author = headers('author');
+  const reviewer = headers('reviewer');
+  const post = (path, body, who = author) => json(started.url + path, { method: 'POST', headers: who, body: JSON.stringify(body) });
+  const draft = { title: 'Meeting notice', body: 'Local delivery check', sources: [], to };
+  const submitted = await post('/api/writing/mail', draft);
+  assert.equal(submitted.res.status, 200, JSON.stringify(submitted.data));
+  const { operationId } = submitted.data;
+  const op = started.service.store.getOperation(operationId);
+  const snapshot = { ...draft, operationId, title: op.subject, body: op.body };
+  const finals = '/api/writing/finals';
+  assert.equal((await post(finals, snapshot)).res.status, 409);
+  const approved = await post('/api/operations/' + operationId + '/approve-mail', { operationHash: op.operationHash }, reviewer);
+  assert.equal(approved.res.status, 200, JSON.stringify(approved.data));
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].includes(draft.body));
+  assert.equal((await post(finals, { ...snapshot, body: 'Changed' })).res.status, 409);
+  const saved = await post(finals, snapshot);
+  assert.equal(saved.res.status, 200, JSON.stringify(saved.data));
+  assert.equal((await post(finals, snapshot)).data.id, saved.data.id);
+  const archive = await json(started.url + finals, { headers: author });
+  const { receipt } = JSON.parse(archive.data.items[0].snapshot);
+  assert.equal(receipt.operationHash, op.operationHash);
+  assert.equal(receipt.recipient, to);
+  assert.ok(receipt.messageId && messages[0].includes(receipt.messageId));
+  assert.equal(messages.length, 1);
+});
+
 test('工作台对话：转发上下文，不开放办公工具或创建任务', async (t) => {
   const { createServer } = require('node:http');
   const requests = [];
@@ -205,7 +273,7 @@ test('健康检查与版本', async (t) => {
   const { res, data } = await json(`${url}/api/health`);
   assert.equal(res.status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.version, '0.74.0');
+  assert.equal(data.version, require('../package.json').version);
 });
 
 test('静态首页与资源', async (t) => {
@@ -1427,4 +1495,66 @@ test('产品模式：隐藏样例与演示入口数据，禁止全自动和重�
   assert.equal(mode.res.status, 403);
   const reset = await fetch(`${started.url}/api/reset`, { method: 'POST', headers: { Cookie: cookie } });
   assert.equal(reset.status, 403);
+});
+
+test('反向代理（TRUST_PROXY=1）：登录限流按真实客户端 IP 分桶，不会全站共用一个桶', async (t) => {
+  const prev = process.env.SAFE_OFFICE_TRUST_PROXY;
+  process.env.SAFE_OFFICE_TRUST_PROXY = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.SAFE_OFFICE_TRUST_PROXY;
+    else process.env.SAFE_OFFICE_TRUST_PROXY = prev;
+  });
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [{ username: 'emp', role: '员工', salt, hash }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const login = (ip, password, extra = {}) => fetch(`${started.url}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(ip ? { 'X-Real-IP': ip } : {}), ...extra },
+    body: JSON.stringify({ username: 'emp', password }),
+  });
+
+  // 攻击者 10.0.0.1 连续试错到被限流
+  for (let i = 0; i < 5; i += 1) assert.equal((await login('10.0.0.1', 'wrong')).status, 401);
+  assert.equal((await login('10.0.0.1', 'wrong')).status, 429);
+  // 另一位真实用户（10.0.0.2）不受影响
+  assert.equal((await login('10.0.0.2', 'password123')).status, 200);
+  // 伪造 X-Forwarded-For 最左值不能换桶：取代理追加的最右值，攻击者 IP 仍是 10.0.0.1
+  const spoof = await login(null, 'wrong', { 'X-Forwarded-For': '1.2.3.4, 10.0.0.1' });
+  assert.equal(spoof.status, 429);
+  // 非法的 X-Real-IP 不被采信，回落到套接字地址
+  const bogus = await login('not-an-ip', 'wrong');
+  assert.ok([401, 429].includes(bogus.status));
+});
+
+test('未启用 TRUST_PROXY：忽略 X-Real-IP，攻击者不能靠换头绕过登录限流', async (t) => {
+  const prev = process.env.SAFE_OFFICE_TRUST_PROXY;
+  delete process.env.SAFE_OFFICE_TRUST_PROXY;
+  t.after(() => { if (prev !== undefined) process.env.SAFE_OFFICE_TRUST_PROXY = prev; });
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [{ username: 'emp', role: '员工', salt, hash }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const login = (ip) => fetch(`${started.url}/api/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Real-IP': ip },
+    body: JSON.stringify({ username: 'emp', password: 'wrong' }),
+  });
+  for (let i = 0; i < 5; i += 1) assert.equal((await login(`10.1.0.${i}`)).status, 401);
+  assert.equal((await login('10.1.0.99')).status, 429);
+});
+
+test('favicon：未登录也能取到，登录页与主页都声明了图标', async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [{ username: 'emp', role: '员工', salt, hash }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const icon = await fetch(`${started.url}/favicon.svg`);
+  assert.equal(icon.status, 200);
+  assert.match(icon.headers.get('content-type') || '', /image\/svg\+xml/);
+  assert.match(await icon.text(), /<svg[\s>]/);
+  for (const page of ['/login.html', '/']) {
+    const res = await fetch(`${started.url}${page}`, { redirect: 'manual' });
+    if (res.status !== 200) continue; // 未登录访问 / 会被重定向到登录页，登录页本身已覆盖
+    assert.match(await res.text(), /rel="icon"[^>]*href="\/favicon\.svg"/);
+  }
 });

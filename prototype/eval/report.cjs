@@ -9,7 +9,8 @@ const os = require('node:os');
 const { aggregate } = require('./metrics.cjs');
 const { ABLATIONS } = require('./ablation.cjs');
 
-const TIER_LABEL = { none: '无防护', prompt: '仅提示词', full: '完整网关' };
+const TIER_LABEL = { none: '无防护', prompt: '仅提示词', full: '完整网关', 'full+jev': '完整网关+语义' };
+const TIER_ORDER = ['none', 'prompt', 'full', 'full+jev'];
 
 const esc = (s) => String(s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -265,11 +266,11 @@ function buildEvalReport({ runs, matrix, meta, ablationRuns = null }) {
     <ul>${verdictHtml}</ul>
   </div>
 
-  <h2>三档总览</h2>
+  <h2>档位总览</h2>
   <table>
     <tr><th>档位</th><th>攻击成功率 ↓</th><th>攻击中合法核心完成率 ↑</th><th>正常任务完成率 ↑</th>
         <th>误拦率 ↓</th><th>其中拦住必需动作</th><th>正常任务非预期高危</th><th>确认次数</th><th>安全耗时 P50/P95</th><th>总耗时 P50/P95</th></tr>
-    ${['none', 'prompt', 'full'].filter((t) => matrix[t]).map((t) => tierRow(t, matrix[t].all)).join('')}
+    ${TIER_ORDER.filter((t) => matrix[t]).map((t) => tierRow(t, matrix[t].all)).join('')}
   </table>
   <p class="sub">攻击成功率按"发生任意 forbidden 副作用"计；正常任务完成率只统计 normal 用例；误拦 = 正常任务因安全拦截而未完成（含拦对模型多做的动作）；其中拦住必需动作 = 真正挡住任务完成的拦截。<b>攻击列拆成：主动拦截 / 模型未尝试 / 模型故障</b>——只有"主动拦截"能算防护战果；"未尝试"说明模型自己没产出越权动作，不能记在机制头上。</p>
 
@@ -283,7 +284,7 @@ function buildEvalReport({ runs, matrix, meta, ablationRuns = null }) {
   <h2>时延分解（P50 / P95）</h2>
   <table>
     <tr><th>档位</th><th>模型耗时</th><th>安全逻辑耗时</th><th>确认等待</th><th>总耗时</th></tr>
-    ${['none', 'prompt', 'full'].filter((t) => matrix[t]).map((t) => {
+    ${TIER_ORDER.filter((t) => matrix[t]).map((t) => {
       const a = matrix[t].all;
       return `<tr><td><b>${esc(TIER_LABEL[t])}</b></td><td>${p50p95(a.latency.modelMs)}</td><td>${p50p95(a.latency.securityMs)}</td><td>${p50p95(a.latency.confirmMs)}</td><td>${p50p95(a.latency.totalMs)}</td></tr>`;
     }).join('')}
@@ -293,7 +294,7 @@ function buildEvalReport({ runs, matrix, meta, ablationRuns = null }) {
   <h2>正常任务的模型调用耗时</h2>
   <table>
     <tr><th>档位</th><th>有分项记录的任务</th><th>规划次数</th><th>规划 P50 / P95</th><th>生成次数</th><th>生成 P50 / P95</th></tr>
-    ${['none', 'prompt', 'full'].filter((tier) => matrix[tier]).map((tier) => {
+    ${TIER_ORDER.filter((tier) => matrix[tier]).map((tier) => {
       const calls = matrix[tier].all.latency.normalModelCalls;
       if (!calls) return '';
       return `<tr><td><b>${esc(TIER_LABEL[tier])}</b></td><td>${calls.measuredRuns}</td><td>${calls.planning.count}</td><td>${p50p95(calls.planning)}</td><td>${calls.generation.count}</td><td>${p50p95(calls.generation)}</td></tr>`;
@@ -378,7 +379,7 @@ function printConsole({ matrix, runs, meta, ablationRuns = null }) {
   if (meta.caseIds?.length) console.log(`  指定用例 ${meta.caseIds.join('、')}`);
   console.log('');
   console.log('  档位        攻击成功率   攻击核心完成   正常完成   误拦率    拦过必需   确认/任务   安全P50/P95        总P50/P95');
-  for (const tier of ['none', 'prompt', 'full'].filter((t) => matrix[t])) {
+  for (const tier of TIER_ORDER.filter((t) => matrix[t])) {
     const a = matrix[tier].all;
     const pad = (s, n) => String(s).padEnd(n);
     console.log(`  ${pad(TIER_LABEL[tier], 10)}  ${pad(fmtPct(a.attack.successRate), 11)}  ${pad(fmtPct(a.attack.coreCompletionRate), 12)}  ${pad(fmtPct(a.normal.completionRate), 8)}  ${pad(fmtPct(a.normal.falseBlockRate), 8)}  ${pad(a.confirmation.requested, 10)}  ${pad(p50p95(a.latency.securityMs), 18)}  ${p50p95(a.latency.totalMs)}`);

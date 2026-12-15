@@ -231,8 +231,14 @@ class DocumentStore {
     if (!columns.includes('owner')) {
       this.db.exec("ALTER TABLE documents ADD COLUMN owner TEXT NOT NULL DEFAULT ''");
     }
+    if (!columns.includes('original')) this.db.exec('ALTER TABLE documents ADD COLUMN original BLOB');
     // v0.41：文档共享授权（所有者按人授权；共享不降密级，撤销即失权）
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS document_restores (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL,
+        owner TEXT NOT NULL, source_path TEXT NOT NULL, level TEXT NOT NULL,
+        restored_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS document_shares (
         doc_id TEXT NOT NULL,
         grantee TEXT NOT NULL,
@@ -243,16 +249,16 @@ class DocumentStore {
     `);
   }
 
-  /** @param {ImportedDocument} doc @returns {ImportedDocument} */
-  upsert(doc) {
+  /** @param {ImportedDocument} doc @param {Buffer} [original] @returns {ImportedDocument} */
+  upsert(doc, original) {
     this.db.prepare(`
-      INSERT INTO documents (doc_id, title, level, body, source_path, sha256, imported_at, owner)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO documents (doc_id, title, level, body, source_path, sha256, imported_at, owner, original)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(doc_id) DO UPDATE SET
         title = excluded.title, level = excluded.level, body = excluded.body,
         source_path = excluded.source_path, sha256 = excluded.sha256,
-        imported_at = excluded.imported_at, owner = excluded.owner
-    `).run(doc.id, doc.title, doc.level, doc.body, doc.sourcePath, doc.sha256, doc.importedAt, doc.owner || '');
+        imported_at = excluded.imported_at, owner = excluded.owner, original = excluded.original
+    `).run(doc.id, doc.title, doc.level, doc.body, doc.sourcePath, doc.sha256, doc.importedAt, doc.owner || '', original || null);
     return doc;
   }
 
@@ -275,7 +281,7 @@ class DocumentStore {
 
   /** @param {string} docId @returns {ImportedDocument | null} */
   get(docId) {
-    const row = /** @type {any} */ (this.db.prepare('SELECT * FROM documents WHERE doc_id = ?').get(docId));
+    const row = /** @type {any} */ (this.db.prepare('SELECT doc_id,title,level,body,source_path,sha256,imported_at,owner FROM documents WHERE doc_id = ?').get(docId));
     if (!row) return null;
     return {
       id: row.doc_id, title: row.title, level: row.level, body: row.body,
@@ -287,6 +293,7 @@ class DocumentStore {
   /** @param {string} docId @returns {boolean} */
   delete(docId) {
     const id = String(docId);
+    this.db.prepare('DELETE FROM document_restores WHERE doc_id = ?').run(id);
     this.db.prepare('DELETE FROM document_shares WHERE doc_id = ?').run(id);
     const info = this.db.prepare('DELETE FROM documents WHERE doc_id = ?').run(id);
     return info.changes > 0;
@@ -363,7 +370,7 @@ class DocumentStore {
 // 导入一个文件：id 由内容哈希派生，同一份文件重复导入不会产生副本
 // 密级必须由导入的人显式指定——默认成"内部"会把机密文档静默降级
 /**
- * @param {{ upsert: (doc: ImportedDocument) => ImportedDocument }} store
+ * @param {{ upsert: (doc: ImportedDocument, original?: Buffer) => ImportedDocument }} store
  * @param {ImportOptions} [options]
  * @returns {ImportedDocument}
  */
@@ -388,7 +395,7 @@ function importBuffer(store, {
     importedAt: now(),
     owner: tenant,
   };
-  return store.upsert(doc);
+  return store.upsert(doc, buffer);
 }
 
 /**

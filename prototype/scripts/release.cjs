@@ -30,6 +30,8 @@ function keep(src) {
   const base = path.basename(src);
   if (EXCLUDE_NAMES.has(base)) return false;
   // config.env 的任何备份/变体（.bak-*、.local 等）同样含密钥，绝不入包
+  if (src === path.join(REPO, 'prototype', 'config.env.example')) return true;
+  if (/\.(?:pem|key|pfx|sqlite|db|sqlite-wal|sqlite-shm)$/i.test(base) || base.startsWith('.env.')) return false;
   if (base === 'config.env' || base.startsWith('config.env.')) return false;
   if (base.endsWith('.log') && base !== 'README.md') return false;
   return true;
@@ -52,7 +54,7 @@ function main() {
   try {
     const roots = [
       'README.md', 'Dockerfile', 'docker-compose.yml', '.github', '.gitignore', '.dockerignore',
-      'docs', 'ws63', 'prototype',
+      'docs', 'ws63', 'prototype', 'CHANGELOG.md', 'deploy',
     ];
     for (const rel of roots) {
       const src = path.join(REPO, rel);

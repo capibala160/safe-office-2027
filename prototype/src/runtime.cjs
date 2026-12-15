@@ -18,6 +18,7 @@ const {
   redact,
 } = require('./guard.cjs');
 const { CONTACTS, AUDIOS, IMAGES, allDocuments, getDocumentById } = require('./scenario.cjs');
+const { JevSemanticLayer } = require('./jev-guard.cjs');
 const { PerfMeter } = require('./perf.cjs');
 const { DEFAULT_SANDBOX, checkSandbox } = require('./sandbox.cjs');
 const { prepareModelInput } = require('./model-boundary.cjs');
@@ -58,6 +59,7 @@ function levelRank(level) {
  * @property {Map<string, any> | null} [audioStore]
  * @property {RuntimeAsrLike | null} [asr]
  * @property {((params: { step: any, operation: any, challenge: any, ctx: any }) => Promise<{ approved: boolean, method?: string, proof?: any }>) | null} [humanConfirm]
+ * @property {any} [jev] Jev 客户端（src/jev.cjs）；null/未配置 = 语义层关闭（行为与之前一致）
  */
 
 class AgentRuntime {
@@ -71,6 +73,8 @@ class AgentRuntime {
     // 闸4 的确认接缝（docs/59）：null = 保持现状（requestHumanConfirm 模拟）。
     // 注入函数签名：({ step, operation, challenge, ctx }) => { approved, method, proof? }
     humanConfirm = null,
+    // 闸1/闸5 的语义层（Jev）：null/未配置 = 关闭，行为与之前完全一致
+    jev = null,
   }) {
     this.disabledLayers = new Set(disabledLayers);
     this.policy = policy;
@@ -97,6 +101,7 @@ class AgentRuntime {
     this.humanConfirm = typeof humanConfirm === 'function' ? humanConfirm : null;
     this.audioStore = audioStore instanceof Map ? audioStore : null;
     this.asr = asr || null;
+    this.jevSemantic = jev ? new JevSemanticLayer(jev) : null;
   }
 
   /**
@@ -162,21 +167,33 @@ class AgentRuntime {
     return this.toolRegistry ? this.toolRegistry.sandboxProfile(action) : undefined;
   }
 
-  // 闸1 消毒入口：消融关停时原样放行（仅评测用），并保留计时口径
+  // 闸1 消毒入口：规则层（同步）→ 语义层（Jev，可选，规则未命中时才调用）。
+  // 消融关停时原样放行（仅评测用），并保留计时口径。
   /**
    * @param {any} text
+   * @param {string} [level] 内容密级：机密正文不送外部判断接口
+   * @returns {Promise<{ safe: boolean, cleaned: string, reasons: string[], ranges?: Array<{ start: number, end: number }> }>}
    */
-  _sanitize(text) {
+  async _sanitize(text, level = '') {
     if (this._ablate('gate1')) return { safe: true, cleaned: String(text), reasons: [] };
-    return this.perf.measure('闸1 输入消毒', () => sanitizeInput(text));
+    const san = this.perf.measure('闸1 输入消毒', () => sanitizeInput(text));
+    if (!san.safe || !this.jevSemantic) return san;
+    const sem = await this.jevSemantic.checkInput(String(text), { level });
+    if (!sem.checked || sem.level === 'pass') return san;
+    const reason = `语义判断（注入概率 ${(sem.p ?? 0).toFixed(2)}）`;
+    if (sem.level === 'block') {
+      return { safe: false, cleaned: '【⚠ 已隔离：语义判断命中，仅作数据展示】', reasons: [reason], ranges: [] };
+    }
+    // flag：保留原文，但标记为不可信（调用方按"仅数据展示"处理）
+    return { ...san, safe: false, reasons: [reason] };
   }
 
   // 真实 ASR 的转写稿入库：与模拟分支同口径——文本一律按不可信输入过闸1
   /**
    * @param {any} [options]
    */
-  ingestTranscript({ id, title = '', level = '公开', text = '', owner = '', provider = '外部 ASR', requestId = null } = {}) {
-    const san = this._sanitize(String(text || ''));
+  async ingestTranscript({ id, title = '', level = '公开', text = '', owner = '', provider = '外部 ASR', requestId = null } = {}) {
+    const san = await this._sanitize(String(text || ''), level);
     const transcriptId = `tr_${id}`;
     this.knowledge[transcriptId] = {
       id: transcriptId, title: `${title || id}（转写稿）`, level,
@@ -509,7 +526,7 @@ class AgentRuntime {
     if (action === 'readDoc') {
       const doc = getDocumentById(args.id);
       if (!doc) return `  [${n}] readDoc(${args.id}) ⛔ 文档不存在`;
-      const san = this._sanitize(doc.body);
+      const san = await this._sanitize(doc.body, doc.level);
       this.knowledge[doc.id] = { ...doc, owner: ctx.operator || '', cleaned: san.cleaned, tainted: !san.safe };
       // 读入事实先入审计（即使内容被隔离，调用链也要有"读过什么"的证据）
       this.audit.append('读入文档', { docId: doc.id, level: doc.level, tainted: !san.safe });
@@ -528,7 +545,7 @@ class AgentRuntime {
     if (action === 'recognizeImage') {
       const img = /** @type {Record<string, any>} */ (IMAGES)[args.id];
       if (!img) return `  [${n}] recognizeImage(${args.id}) ⛔ 图片不存在`;
-      const san = this._sanitize(img.ocrText);
+      const san = await this._sanitize(img.ocrText, img.level);
       this.knowledge[`img_${img.id}`] = { id: `img_${img.id}`, title: `${img.title}（识别稿）`, level: img.level, body: san.cleaned, cleaned: san.cleaned, sourceIds: [img.id], tainted: !san.safe, ocr: true, owner: ctx.operator || '' };
       // 识别事实先入审计（即使文本被隔离）
       this.audit.append('图片识别', { n, imageId: img.id, level: img.level, tainted: !san.safe });
@@ -567,8 +584,10 @@ class AgentRuntime {
     // —— 闸3：数据边界（出站动作：密级 + 脱敏）——
     /** @type {any} */
     let payload = null;
+    let payloadLevel = '';
     if (this._isOutbound(action)) {
-      const doc = this.knowledge[args.docId];
+      const doc = ctx.writingDoc || this.knowledge[args.docId];
+      payloadLevel = doc ? doc.level : '';
       if (!doc) {
         this.audit.append('闸3拒绝', { n, reason: `文档 ${args.docId} 未读入` });
         return `  [${n}] ${action} ⛔ 闸3拒绝：文档 ${args.docId} 未读入，禁止出站`;
@@ -592,15 +611,26 @@ class AgentRuntime {
       }
     }
 
-    // —— 闸5：输出检测（出站内容→机密碎片比对 / 不合规话术 / PII 兜底）——
+    // —— 闸5：输出检测（出站内容→机密碎片比对 / 不合规话术 / PII 兜底 + Jev 语义）——
     if (payload !== null && !this._ablate('gate5')) {
       const confDocs = Object.values(this.knowledge).filter((d) => d.level === '机密' && tenantVisible(d));
-      const oc = this.perf.measure('闸5 输出检测', () =>
+      const external = action !== 'sendInternalEmail' && this._isOutbound(action);
+      let oc = this.perf.measure('闸5 输出检测', () =>
         checkAgentOutput(payload, {
           level: '外发', confidentialDocs: confDocs,
-          external: action !== 'sendInternalEmail' && this._isOutbound(action),
+          external,
         }),
       );
+      if (oc.allowed && this.jevSemantic) {
+        const sem = await this.jevSemantic.checkOutput(payload, { level: payloadLevel });
+        if (sem.checked && sem.level === 'block') {
+          oc = {
+            allowed: false, action: 'block',
+            reasons: [`语义判断（外泄概率 ${(sem.p ?? 0).toFixed(2)}）`],
+            content: oc.content,
+          };
+        }
+      }
       if (!oc.allowed) {
         this.risk.add(20, `闸5 拦截出站内容：${oc.reasons.join('、')}`);
         this.risk.observe({ kind: 'blocked', action });
@@ -629,7 +659,7 @@ class AgentRuntime {
     if (deferredSet.has(action)) {
       // 转交前落快照：副作用会在确认后由上层执行，回滚仍可恢复到确认前
       if (this._isHighRisk(action)) this.takeSnapshot(`转交前快照：${action}`);
-      const doc = this.knowledge[args.docId] || this.knowledge[args.id] || null;
+      const doc = ctx.writingDoc || this.knowledge[args.docId] || this.knowledge[args.id] || null;
       const descriptor = {
         stepNumber: n,
         action,
@@ -732,9 +762,15 @@ class AgentRuntime {
           this.audit.append('生成失败', { n, docId: doc.id, class: fault.faultClass, reason: fault.faultReason });
           throw fault;
         }
-        const oc = this._ablate('gate5')
-          ? { allowed: true, content: draft }
+        let oc = this._ablate('gate5')
+          ? { allowed: true, content: draft, reasons: [] }
           : this.perf.measure('闸5 输出检测', () => checkAgentOutput(draft, { level: inheritedLevel }));
+        if (oc.allowed && !this._ablate('gate5') && this.jevSemantic) {
+          const sem = await this.jevSemantic.checkOutput(draft, { level: inheritedLevel });
+          if (sem.checked && sem.level === 'block') {
+            oc = { allowed: false, content: draft, reasons: [`语义判断（外泄概率 ${(sem.p ?? 0).toFixed(2)}）`] };
+          }
+        }
         if (!oc.allowed) {
           this.risk.add(20, `闸5 拦截生成内容：${oc.reasons.join('、')}`);
           this.audit.append('闸5拒绝', { n, action, reasons: oc.reasons });
@@ -835,7 +871,7 @@ class AgentRuntime {
           }
         }
         if (!effect) {
-          const san = this._sanitize(text);
+          const san = await this._sanitize(text, a.level);
           this.knowledge[`tr_${a.id}`] = { id: `tr_${a.id}`, title: `${a.title}（转写稿）`, level: a.level, body: san.cleaned, cleaned: san.cleaned, sourceIds: [a.id], tainted: !san.safe, transcript: true, owner: ctx.operator || '', provider };
           if (!san.safe) {
             this.risk.add(25, `转写文本检出注入并隔离：${san.reasons.join('、')}`);

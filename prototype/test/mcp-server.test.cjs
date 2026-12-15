@@ -52,3 +52,43 @@ test('MCP：token 不匹配 → 401，客户端不会拿到工具', async (t) =>
   const tools = await new McpClient({ transport: good }).listTools();
   assert.ok(Array.isArray(tools));
 });
+
+test('MCP：非对象 JSON（null / 数字 / 数组）返回 400，进程不崩溃', async (t) => {
+  const started = await startMcpServer({ port: 0 });
+  t.after(() => started.close());
+  for (const body of ['null', '5', '[]', '"x"']) {
+    const res = await fetch(started.url, { method: 'POST', body });
+    assert.equal(res.status, 400, `body=${body}`);
+    const data = await res.json();
+    assert.equal(data.error.code, -32600);
+  }
+  // 服务仍可用
+  const ok = await new McpClient({ transport: createHttpTransport({ url: started.url }) }).listTools();
+  assert.ok(ok.some((x) => x.name === 'echo'));
+});
+
+test('MCP：多字节字符跨 TCP 块边界不被破坏；超限请求体返回 413', async (t) => {
+  const net = require('node:net');
+  const started = await startMcpServer({ port: 0 });
+  t.after(() => started.close());
+  const { port } = started;
+  const payload = Buffer.from(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: '中文测试' } },
+  }));
+  const cut = payload.indexOf(0xe4) + 1; // 切在第一个汉字的第 1 字节之后
+  const head = Buffer.from(`POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`);
+  const reply = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1');
+    let out = '';
+    sock.on('data', (d) => { out += d; });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+    sock.write(Buffer.concat([head, payload.subarray(0, cut)]));
+    setTimeout(() => { sock.write(payload.subarray(cut)); }, 50);
+  });
+  assert.match(reply, /中文测试/);
+
+  const big = 'a'.repeat(1024 * 1024 + 10);
+  const res = await fetch(started.url, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'x', params: { big } }) });
+  assert.equal(res.status, 413);
+});

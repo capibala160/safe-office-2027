@@ -11,6 +11,8 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { isFetchBadPort } = require('./src/net-ports.cjs');
 
+const MAX_BODY_BYTES = 1024 * 1024;
+
 const TOOLS = [
   {
     name: 'wordCount',
@@ -61,13 +63,36 @@ function startMcpServer({ port = 0, host = '127.0.0.1', token = process.env.SAFE
         return res.end(JSON.stringify({ error: 'unauthorized' }));
       }
     }
-    let raw = '';
-    req.on('data', (c) => { raw += c; });
+    // 按 Buffer 累积再整体解码：字符串拼接会把跨块的多字节字符拆坏；同时限制请求体大小。
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (c) => {
+      if (tooLarge) return;
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        res.statusCode = 413;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request body too large' } }));
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('end', () => {
+      if (tooLarge) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
       let msg;
       try { msg = JSON.parse(raw); } catch {
         res.statusCode = 400;
         return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      }
+      // JSON.parse 可返回 null / 数字 / 数组：不是 JSON-RPC 对象就拒绝，避免读 msg.id 时抛错崩进程
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }));
       }
       // 通知没有 id：202 即可
       if (msg.id === undefined || msg.id === null) {

@@ -22,6 +22,7 @@
     { route: 'approvals', label: '审批与确认', icon: '⛨' },
     { route: 'replay', label: '任务回放', icon: '↺' },
     { route: 'files', label: '文件', icon: '▣' },
+    { route: 'writing', label: '智能写作', icon: '✎' },
     { route: 'minutes', label: '纪要中心', icon: '▤' },
     { route: 'mail', label: '邮件', icon: '✉' },
     { route: 'calendar', label: '日历', icon: '▦' },
@@ -35,6 +36,7 @@
     { route: 'demo', label: '演示场景', icon: '▶' },
   ];
   const TITLES = {
+    writing: '智能写作',
     dashboard: '工作台', command: '命令台', cases: '案卷', minutes: '纪要中心', mail: '邮件',
     calendar: '日历', contacts: '通讯录', files: '文件', approvals: '审批与确认',
     device: '设备', governance: '治理审计', replay: '任务回放', demo: '演示场景', office: '三维办公场景',
@@ -671,6 +673,75 @@
         if (accountName) accountName.textContent = who;
         if (accountRole) accountRole.textContent = meta;
         if (avatar) avatar.textContent = String(who).slice(0, 1).toUpperCase();
+        if (['员工', '管理员', '审计员'].includes(data.user.role)) {
+          const link = document.createElement('a');
+          link.href = '#/writing';
+          link.className = 'btn ghost small';
+          document.getElementById('current-user').before(link);
+          let last = 0;
+          const preference = 'writing-notify:' + data.user.username;
+          let enabled = localStorage.getItem(preference) === 'on' && 'Notification' in window && Notification.permission === 'granted';
+          if ('Notification' in window) {
+            const toggle = document.createElement('button');
+            toggle.className = 'btn ghost small';
+            toggle.textContent = enabled ? '关闭桌面提醒' : '桌面提醒';
+            toggle.onclick = async () => {
+              enabled = !enabled && await Notification.requestPermission() === 'granted';
+              localStorage.setItem(preference, enabled ? 'on' : 'off');
+              toggle.textContent = enabled ? '关闭桌面提醒' : '桌面提醒';
+              if (!enabled && Notification.permission === 'denied') toast('浏览器已禁用通知', 'error');
+            };
+            link.after(toggle);
+            if (window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window) {
+              const offline = document.createElement('button');
+              offline.className = 'btn ghost small';
+              offline.textContent = '关页提醒';
+              toggle.after(offline);
+              const path = '/api/writing/push';
+              const key = 'office-push:' + data.user.username;
+              if (localStorage.getItem(key)) offline.textContent = '关闭关页提醒';
+              offline.onclick = async () => {
+                offline.disabled = true;
+                try {
+                  const remove = Boolean(localStorage.getItem(key));
+                  if (!remove && await Notification.requestPermission() !== 'granted') throw new Error('浏览器未允许通知');
+                  const { publicKey } = await API.get(path);
+                  if (!remove && !publicKey) throw new Error('服务器尚未配置 VAPID 推送密钥');
+                  await navigator.serviceWorker.register('/office-sw.js');
+                  const registration = await navigator.serviceWorker.ready;
+                  const manager = registration.pushManager;
+                  const previous = await manager.getSubscription();
+                  if (remove) {
+                    if (previous) {
+                      await API.post(path, { endpoint: previous.endpoint, remove: true });
+                      await previous.unsubscribe();
+                    }
+                    localStorage.removeItem(key);
+                    offline.textContent = '关页提醒';
+                  } else {
+                    const subscription = previous || await manager.subscribe({ userVisibleOnly: true, applicationServerKey: publicKey });
+                    await API.post(path, subscription.toJSON());
+                    localStorage.setItem(key, 'on');
+                    offline.textContent = '关闭关页提醒';
+                  }
+                } catch (error) { toast(errorText(error), 'error'); }
+                finally { offline.disabled = false; }
+              };
+            }
+          }
+          const refreshCounts = async () => {
+            try {
+              const { pending, expired, unread } = await API.get('/api/writing/counts');
+              link.textContent = '待办 ' + pending + ' · 未读 ' + unread + (expired ? ' · 已过期 ' + expired : '');
+              if (enabled && pending + unread > last && document.hidden) {
+                new Notification('办公消息', { body: link.textContent });
+              }
+              last = pending + unread;
+            } catch { link.textContent = '消息中心'; }
+          };
+          refreshCounts();
+          setInterval(refreshCounts, 15000);
+        }
         const label = document.getElementById('current-user');
         label.textContent = data.user.username;
         label.title = `${who} · ${data.user.role}`;

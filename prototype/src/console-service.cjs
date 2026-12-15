@@ -15,6 +15,7 @@ const { PolicyEngine, AuditLog, RiskMeter } = require('./governance.cjs');
 const { createAuditSigner } = require('./audit-sign.cjs');
 const { GuardedPlanner } = require('./planner.cjs');
 const { createLlmFromEnv } = require('./llm.cjs');
+const { createJevFromEnv } = require('./jev.cjs');
 const { PerfMeter } = require('./perf.cjs');
 const { AgentRuntime } = require('./runtime.cjs');
 const { DEFAULT_SANDBOX } = require('./sandbox.cjs');
@@ -50,7 +51,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.74.0';
+const VERSION = '0.77.1';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -835,6 +836,8 @@ class ConsoleService {
       policy: this.policy, audit: this.audit, risk: this.risk, planner: this.planner, perf: this.perf,
       toolRegistry: this.toolRegistry, toolExecutors: this.toolExecutors,
       audioStore: this.audios, asr: this.asr,
+      // 闸1/闸5 语义层：未配置 SAFE_OFFICE_JEV_* 时 enabled=false，行为不变
+      jev: createJevFromEnv(),
       calendarWriter: createCalendarWriterFromEnv({
         ...process.env,
         ...(this.calendarDir ? { SAFE_OFFICE_CALENDAR_DIR: this.calendarDir } : {}),
@@ -2184,9 +2187,64 @@ class ConsoleService {
     return task;
   }
 
-  /**
-   * @param {any} [input]
-   */
+  /** @param {any} input @param {any} context */
+  submitWritingMail(input, context) {
+    const { actor, role } = context;
+    const { to, title, body, sources = [] } = input || {};
+    if (typeof to !== 'string' || to.length > 254 || !/^[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}$/.test(to)
+      || typeof title !== 'string' || !title.trim() || title.length > 160 || /[\r\n]/.test(title)
+      || typeof body !== 'string' || !body.trim() || body.length > 200000
+      || !Array.isArray(sources) || sources.length > 50) {
+      throw new ConsoleError('BAD_REQUEST', '请核对收件人、标题、正文和参考资料');
+    }
+    if (redact(title) !== title || !sanitizeInput(title + '\n' + body).safe) {
+      throw new ConsoleError('BAD_REQUEST', '请核对邮件标题和正文中的敏感内容');
+    }
+    return this._enqueue(async () => {
+      const generation = this.generation;
+      const domain = to.split('@')[1];
+      const action = domain === 'corp.internal' ? 'sendInternalEmail' : 'sendExternalEmail';
+      const command = '智能写作邮件送审 ' + to;
+      const ids = new Set();
+      let level = '公开';
+      for (const id of sources) {
+        if (typeof id !== 'string' || !this.listDocuments(context).some(d => d.id === id && !d.deleted)) {
+          throw new ConsoleError('BAD_REQUEST', '参考文件已不可用');
+        }
+        const doc = this.getDocument(id, context);
+        const provenance = this.runtime._provenanceOf(id);
+        if (!doc.body || provenance.tainted || provenance.maxLevel === '机密') {
+          throw new ConsoleError('BAD_REQUEST', '参考文件不可外发');
+        }
+        if (provenance.maxLevel === '内部') level = '内部';
+        for (const source of provenance.sources) ids.add(source);
+      }
+      const documentIds = Array.from(ids);
+      const options = this._normalizeCommandInput({
+        command, role: role || '员工', tools: [action], documentIds, domains: [domain],
+      });
+      const auditStart = this.audit.entries.length;
+      const { agent, token, deniedDocs } = this._issueAgentAndToken({ ...options, operator: actor });
+      if (deniedDocs.length) throw new ConsoleError('FORBIDDEN', '参考文件授权已失效', 403);
+      const runId = 'RUN-' + (++this.seq);
+      /** @type {any[]} */
+      const pending = [];
+      const result = await this.runtime.execStep({ action, args: { to } }, 1, {
+        role: agent.role, token, command, operator: actor, taskId: runId, sandbox: DEFAULT_SANDBOX,
+        writingDoc: { title, body, level, sourceIds: documentIds },
+        deferActions: new Set([action]),
+        onDeferred: (/** @type {any} */ entry) => pending.push(entry),
+      });
+      if (generation !== this.generation) throw new ConsoleError('CONFLICT', '工作区已重置', 409);
+      if (!pending.length) throw new ConsoleError('BAD_REQUEST', String(result));
+      const descriptor = pending[0];
+      descriptor.writingSubject = title;
+      const operation = this._freezeDeferred(runId, descriptor, auditStart, [], actor);
+      return { ok: true, operationId: operation.operationId, changed: operation.body !== body };
+    });
+  }
+
+  /** @param {any} [input] */
   runCommand(input = {}) {
     return this._enqueue(() => this._executeCommand(input));
   }
@@ -3055,7 +3113,7 @@ class ConsoleService {
         ? String(d.args.device || '')
         : String(d.args.id || '');
     const subject = isEmail
-      ? (d.docTitle ? `发送：${d.docTitle}` : '邮件外发')
+      ? (d.writingSubject || (d.docTitle ? `发送：${d.docTitle}` : '邮件外发'))
       : isDevice
         ? `设备控制：${recipient} ${d.args.op || ''}`.trim()
         : `${PROTOCOL_ACTIONS[protocolAction] || action}：${d.docTitle || recipient}`;
@@ -4317,7 +4375,7 @@ class ConsoleService {
   }
 
   /** @param {string} id @param {{ actor?: string | null, role?: string | null, operationHash?: unknown }} [options] */
-  async approveEnterpriseMail(id, { actor = null, role = null, operationHash } = {}) {
+  _checkEnterpriseDecision(id, { actor = null, role = null, operationHash } = {}) {
     if (!this.mailApprover) throw new ConsoleError('NOT_FOUND', '未启用企业邮件审批', 404);
     if (!actor || role !== '管理员') {
       throw new ConsoleError('FORBIDDEN', '只有指定审批人可审核企业邮件', 403);
@@ -4352,6 +4410,25 @@ class ConsoleService {
         throw new ConsoleError('CONFLICT', `尚未轮到该审批人（当前：${current || '无'}）`, 409);
       }
     }
+    return { operation, record, author };
+  }
+
+  /** @param {any} id @param {any} options */
+  returnEnterpriseMail(id, options) {
+    const reason = typeof options.reason === 'string' ? options.reason.trim() : '';
+    if (!reason || reason.length > 1000) throw new ConsoleError('BAD_REQUEST', '请填写 1 至 1000 字退回意见');
+    const { operation } = this._checkEnterpriseDecision(id, options);
+    const rejected = this.store.setOperationState(id, 'rejected', {
+      result: { reason, reviewer: options.actor, reviewedHash: operation.operationHash },
+    });
+    this._expireOperationChallenges(id, 'withdrawn');
+    this.auditAction(options.actor, '企业邮件退回', { operationId: id, operationHash: operation.operationHash });
+    return { ok: true, operation: this._operationView(rejected) };
+  }
+
+  /** @param {any} id @param {any} [options] */
+  async approveEnterpriseMail(id, { actor = null, role = null, operationHash } = {}) {
+    const { operation, record, author } = this._checkEnterpriseDecision(id, { actor, role, operationHash });
     for (const sourceId of operation.sourceDocIds) {
       const source = getDocumentById(sourceId);
       if (!source || this.business.deletedDocIds.has(sourceId) || !this._docRowVisible(source, operation.createdBy, author.role)) {
@@ -5088,7 +5165,7 @@ class ConsoleService {
     this._withAuditActor(actor, () => this.audit.append('录音转写', {
       audioId: a.id, bytes: a.bytes, provider: 'tencent', requestId: result.requestId,
     }));
-    const ingested = this.runtime.ingestTranscript({
+    const ingested = await this.runtime.ingestTranscript({
       id: a.id, title: a.title, level: a.level, text: result.text,
       owner: actor || a.owner || '', provider: '腾讯云 ASR', requestId: result.requestId,
     });
