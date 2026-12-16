@@ -34,13 +34,18 @@ async function encode(session,text) {
   return vector;
 }
 
-async function rank(session,query,passages) {
+async function queryVectors(session,query) {
   const queries = [];
   for (let start=0;start<query.length;start+=384) {
     const part = query.slice(start,start+416).trim();
     if (part) queries.push(await encode(session,'为这个句子生成表示以用于检索相关文章：'+part));
     if (start+416>=query.length) break;
   }
+  return queries;
+}
+
+async function rank(session,query,passages) {
+  const queries = await queryVectors(session,query);
   const scores = [];
   for (const passage of passages) {
     const vector = typeof passage==='string' ? await encode(session,passage) : passage;
@@ -58,8 +63,10 @@ async function rank(session,query,passages) {
 async function start() {
   const bytes = fs.readFileSync(path.join(workerData,'model.onnx'));
   const session = await ort.InferenceSession.create(bytes,{executionProviders:['wasm']});
-  parentPort.on('message',async ({query,passages})=>{
-    if (query===null) {
+  parentPort.on('message',async ({query,passages,embed})=>{
+    if (embed) {
+      parentPort.postMessage(await queryVectors(session,query));
+    } else if (query===null) {
       const vectors = [];
       for (const text of passages) vectors.push(await encode(session,text));
       parentPort.postMessage(vectors);

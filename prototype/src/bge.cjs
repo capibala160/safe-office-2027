@@ -38,7 +38,7 @@ let queue = Promise.resolve();
 let pending = 0;
 
 /** @param {string|null} query @param {(string|Float32Array)[]} passages @returns {Promise<any[]>} */
-function run(query,passages) {
+function run(query,passages,embed=false) {
   if (!enoughMemory()) return Promise.reject(new Error('可用内存不足，跳过本地语义模型'));
   if (!worker) {
     worker = new Worker(require.resolve('./bge-worker.cjs'),{workerData:directory});
@@ -69,7 +69,7 @@ function run(query,passages) {
     thread.once('message',done);
     thread.once('error',failed);
     thread.once('exit',failed);
-    thread.postMessage({query,passages});
+    thread.postMessage({query,passages,embed});
   });
 }
 
@@ -83,4 +83,14 @@ async function score(query,passages) {
   try { return await result; }
   finally { pending--; }
 }
-module.exports={ get available(){ return available(); }, hasModel, availableMemory, score };
+/** @param {string} query */
+async function encodeQuery(query) {
+  if (!available()) throw new Error('BGE 本地模型不可用或可用内存不足');
+  if (pending>=16) throw new Error('本地推理队列已满');
+  pending++;
+  const result = queue.then(()=>run(query,[],true));
+  queue = result.then(()=>{},()=>{});
+  try { return await result; }
+  finally { pending--; }
+}
+module.exports={ get available(){ return available(); }, hasModel, availableMemory, score, encodeQuery };

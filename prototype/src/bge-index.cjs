@@ -127,13 +127,24 @@ async function tick(service) {
 
 /** @param {any} db @param {string} query @param {any[]} rows */
 async function score(db,query,rows) {
+  const queryVectors = await bge.encodeQuery(query);
   const lookup = db.prepare('SELECT hash,vector FROM bge_segments WHERE doc=? AND vector IS NOT NULL');
   let previous;
   const vectors = new Map();
-  const inputs = [];
-  const positions = [];
+  const scores = new Array(rows.length*2).fill(0);
+  const pendingTexts = [];
   let missing = 0;
-  for (const row of rows) {
+  const bestDot = (/** @type {Float32Array} */ vector) => {
+    let best = 0;
+    for (const q of queryVectors) {
+      let dot = 0;
+      for (let i=0;i<vector.length;i++) dot+=vector[i]*q[i];
+      if (dot>best) best=dot;
+    }
+    return best;
+  };
+  for (let index=0; index<rows.length; index++) {
+    const row=rows[index];
     if (row.doc!==previous) {
       vectors.clear();
       previous=row.doc;
@@ -141,18 +152,27 @@ async function score(db,query,rows) {
         if (part.vector.byteLength===2048) vectors.set(part.hash,new Float32Array(part.vector.slice().buffer));
       }
     }
-    for (const text of [row.title.slice(0,384),row.quote]) {
-      const vector = vectors.get(fingerprint(text));
-      if (!vector) missing++;
-      // Small collections remain searchable immediately. Large backlogs stay off the request path.
-      if (vector || rows.length<=batchSize) {
-        positions.push(inputs.length);
-        inputs.push(vector || text);
-      } else positions.push(-1);
+    const texts=[row.title.slice(0,384),row.quote];
+    for (let side=0; side<2; side++) {
+      const text=texts[side];
+      const vector=vectors.get(fingerprint(text));
+      const position=index*2+side;
+      if (vector) scores[position]=bestDot(vector);
+      else {
+        missing++;
+        // Small collections remain searchable immediately. Large backlogs stay off the request path.
+        if (rows.length<=batchSize) pendingTexts.push({position,text});
+      }
     }
   }
-  const scores = inputs.length ? await bge.score(query,inputs) : [];
-  return {scores:positions.map(i=>i<0?0:scores[i]),missing};
+  if (pendingTexts.length) {
+    const embedded = await bge.score(null,pendingTexts.map(item=>item.text));
+    for (let i=0;i<pendingTexts.length;i++) {
+      const vector=embedded[i];
+      if (vector instanceof Float32Array) scores[pendingTexts[i].position]=bestDot(vector);
+    }
+  }
+  return {scores,missing};
 }
 
 /** @param {any} service */
@@ -179,4 +199,4 @@ function start(service) {
   return ()=>{ stopped=true; clearTimeout(timer); };
 }
 
-module.exports={sync,status,tick,score,start};
+module.exports={sync,status,tick,score,start,fingerprint,passages};
