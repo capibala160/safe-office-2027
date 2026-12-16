@@ -92,7 +92,11 @@ async function tick(service) {
       if (!docs.has(task.doc)) docs.set(task.doc,passages(read(service,lookup.get(task.doc))));
       const text = docs.get(task.doc).get(task.hash);
       if (text===undefined) db.prepare('DELETE FROM bge_segments WHERE doc=? AND hash=?').run(task.doc,task.hash);
-      else batch.push({...task,text});
+      else {
+        // Limit the amount of text in a worker turn so interactive queries can run between batches.
+        if (batch.length && batch.reduce((sum,row)=>sum+row.text.length,0)+text.length>1536) break;
+        batch.push({...task,text});
+      }
     }
     if (!batch.length) return true;
     let vectors;

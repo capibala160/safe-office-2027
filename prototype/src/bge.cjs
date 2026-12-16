@@ -76,7 +76,7 @@ function run(query,passages) {
 /** @param {string|null} query @param {(string|Float32Array)[]} passages */
 async function score(query,passages) {
   if (!available()) throw new Error('BGE 本地模型不可用或可用内存不足');
-  if (pending>=4) throw new Error('本地推理队列已满');
+  if (pending>=16 || pending>=4 && (query===null || query.length>416)) throw new Error('本地推理队列已满');
   pending++;
   const result = queue.then(()=>run(query,passages));
   queue = result.then(()=>{},()=>{});
