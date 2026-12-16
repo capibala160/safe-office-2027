@@ -7,11 +7,29 @@ const fs = require('node:fs');
 const directory = path.join(__dirname,'../models/bge-small-zh-v1.5');
 const hasModel = fs.existsSync(path.join(directory,'model.onnx'));
 
-// 低内存主机（如 2GB 云服务器）加载 ONNX 模型会被 OOM 杀死，内存不足时安全降级为词语检索。
+/** @param {string} text @param {string} key */
+function procValue(text, key) {
+  const line = text.split('\n').find(item => item.startsWith(key + ':'));
+  if (!line) return null;
+  const value = Number(line.slice(key.length + 1).trim().split(/\s+/)[0]);
+  return Number.isFinite(value) ? value * 1024 : null;
+}
+// 低内存主机（如 2GB 云服务器）加载 ONNX 模型会被 OOM 杀死；内存 + swap 不足时安全降级为词语检索。
+function availableMemory() {
+  if (process.platform === 'linux') {
+    try {
+      const info = fs.readFileSync('/proc/meminfo', 'utf8');
+      const memory = procValue(info, 'MemAvailable');
+      const swap = procValue(info, 'SwapFree');
+      if (memory !== null) return memory + (swap || 0);
+    } catch { /* 读取失败时退回 os.freemem */ }
+  }
+  return os.freemem();
+}
 function enoughMemory() {
   const configured = Number(process.env.SAFE_OFFICE_BGE_MIN_FREE_MB ?? 1024);
   const required = (Number.isFinite(configured) && configured >= 0 ? configured : 1024) * 1024 * 1024;
-  return !hasModel || os.freemem() >= required;
+  return !hasModel || availableMemory() >= required;
 }
 function available() { return hasModel && enoughMemory(); }
 /** @type {import('node:worker_threads').Worker | undefined} */
@@ -65,4 +83,4 @@ async function score(query,passages) {
   try { return await result; }
   finally { pending--; }
 }
-module.exports={ get available(){ return available(); }, hasModel, score };
+module.exports={ get available(){ return available(); }, hasModel, availableMemory, score };
