@@ -776,6 +776,34 @@
         closeAssistant();
       }
     });
+    // 已在命令台时，侧栏「新建任务」清空当前表单并聚焦输入框（否则同 hash 锚点不会触发 hashchange）
+    document.getElementById('studio-new-task')?.addEventListener('click', (event) => {
+      if (!location.hash.startsWith('#/command')) return;
+      event.preventDefault();
+      const cmd = document.getElementById('cmd-text');
+      if (cmd && !cmd.closest('[hidden]')) {
+        cmd.value = '';
+        document.querySelectorAll('#cmd-tools input, #cmd-docs input').forEach((box) => { box.checked = false; });
+        for (const [id, value] of [['cmd-files', ''], ['cmd-domains', ''], ['cmd-max', ''], ['cmd-case-id', ''], ['cmd-case-title', '']]) {
+          const field = document.getElementById(id);
+          if (field) field.value = value;
+        }
+        for (const id of ['cmd-result', 'cmd-preview-result']) {
+          const box = document.getElementById(id);
+          if (box) box.innerHTML = '';
+        }
+        cmd.dispatchEvent(new Event('input', { bubbles: true }));
+        history.replaceState(null, '', '#/command');
+        cmd.focus();
+        cmd.scrollIntoView({ block: 'center' });
+        toast('已新建空白任务，输入内容后点击「执行」', 'ok');
+      } else {
+        store.pendingSample = null;
+        store.pendingCommand = null;
+        if (location.hash === '#/command') renderRoute();
+        else location.hash = '#/command';
+      }
+    });
     document.getElementById('theme-toggle')?.addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       applyTheme(next);
