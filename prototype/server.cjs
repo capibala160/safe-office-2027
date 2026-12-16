@@ -1041,6 +1041,7 @@ function createConsoleServer({
             db.prepare(`INSERT INTO office_standard_history(doc,revision,digest,category,expires,editor,published,snapshot)
               SELECT doc,revision,digest,category,expires,editor,?,? FROM office_standards WHERE doc=?`)
               .run(new Date().toISOString(),file.body,doc);
+            require('./src/bge-index.cjs').sync(service,doc);
             db.exec('COMMIT');
             } catch (error) { db.exec('ROLLBACK'); throw error; }
             service.auditAction(actor, '发布审查依据', { doc, category, expires, revision: (revision || 0) + 1 });
@@ -2286,6 +2287,7 @@ async function startServer({
       server.listen(port, host, () => {
         const localChecks = require('./src/local-checks.cjs');
         localChecks.prepare(instance.store.db);
+        server.once('close',require('./src/bge-index.cjs').start(instance));
         const reviewJobs = require('./src/review-jobs.cjs');
         reviewJobs.prepare(instance.store.db);
         const jobsTimer = setInterval(() => {

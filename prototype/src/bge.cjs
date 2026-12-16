@@ -37,7 +37,7 @@ let worker;
 let queue = Promise.resolve();
 let pending = 0;
 
-/** @param {string} query @param {string[]} passages @returns {Promise<number[]>} */
+/** @param {string|null} query @param {(string|Float32Array)[]} passages @returns {Promise<any[]>} */
 function run(query,passages) {
   if (!enoughMemory()) return Promise.reject(new Error('可用内存不足，跳过本地语义模型'));
   if (!worker) {
@@ -61,7 +61,7 @@ function run(query,passages) {
       void thread.terminate();
       reject(new Error('BGE 本地推理失败或超时'));
     }
-    /** @param {number[]} scores */
+    /** @param {any[]} scores */
     function done(scores) {
       cleanup();
       resolve(scores);
@@ -73,7 +73,7 @@ function run(query,passages) {
   });
 }
 
-/** @param {string} query @param {string[]} passages */
+/** @param {string|null} query @param {(string|Float32Array)[]} passages */
 async function score(query,passages) {
   if (!available()) throw new Error('BGE 本地模型不可用或可用内存不足');
   if (pending>=4) throw new Error('本地推理队列已满');

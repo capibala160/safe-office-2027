@@ -76,15 +76,37 @@ function stats(values) {
 
 async function runSize(size) {
   const docs = buildCorpus(size);
-  const server = await startServer({ port: 0 });
+  const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'office-bge-'));
+  const storeFile=path.join(dir,'index.sqlite');
+  const server = await startServer({ port: 0,storeFile });
+  const indexer=require('../src/bge-index.cjs');
+  const byId=new Map(docs.map(doc=>[doc.id,doc]));
   try {
     server.service.listDocuments = () => docs;
     server.service.getDocument = id => {
-      const doc = docs.find(item => item.id === id);
+      const doc = byId.get(id);
       return doc ? { ...doc, documentHash: id, body: doc.body, title: doc.title, level: '公开' } : null;
     };
     const insert = server.service.store.db.prepare("INSERT OR REPLACE INTO office_standards VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
-    for (const doc of docs) insert.run(doc.id, doc.id);
+    const started=performance.now();
+    server.service.store._transaction(()=>{
+      for (const doc of docs) insert.run(doc.id, doc.id);
+    });
+    indexer.sync(server.service);
+    let state=indexer.status(server.service.store.db);
+    let logged=0;
+    while (state.ready<state.total) {
+      if (!require('../src/bge.cjs').hasModel || state.failed || performance.now()-started>1800000) throw new Error(JSON.stringify(state));
+      if (!state.available) await new Promise(resolve=>setTimeout(resolve,2000));
+      if (!await indexer.tick(server.service)) await new Promise(resolve=>setTimeout(resolve,100));
+      state=indexer.status(server.service.store.db);
+      if (state.ready>=logged+2000) {
+        logged=state.ready;
+        console.log(size,logged,state.total);
+      }
+    }
+    const buildMs=Math.round(performance.now()-started);
+    if (state.total!==size*2) throw new Error('索引数量不符 '+JSON.stringify(state));
     const post = async query => {
       const started = performance.now();
       const response = await fetch(server.url + '/api/writing/center', {
@@ -103,7 +125,7 @@ async function runSize(size) {
       const run = await post(query);
       latencies.push(run.elapsed);
       const engine = run.body.engine;
-      if (engine !== 'bge-small-zh-v1.5') fallback = true;
+      if (engine !== 'bge-small-zh-v1.5' || run.body.missing!==0) fallback = true;
       const top = run.body.hits?.[0];
       results.push({ query, expected, engine, status: run.status, ms: Number(run.elapsed.toFixed(1)),
         topDoc: top?.doc || null, topTitle: top?.title || null, hitAt1: top?.doc === expected,
@@ -111,7 +133,7 @@ async function runSize(size) {
       if (fallback) break; // 首个冷查询已超时降级：后续查询同样会冷启动，停止该规模，避免无意义耗时
     }
     return {
-      docs: size, queriesRun: results.length, fallback, engine: fallback ? 'fallback' : 'bge-small-zh-v1.5',
+      docs: size, buildMs, vectors:state.ready, queriesRun: results.length, fallback, engine: fallback ? 'fallback' : 'bge-small-zh-v1.5',
       coldMs: Number(latencies[0]?.toFixed(1) ?? 0), warm: stats(latencies.slice(1)),
       all: stats(latencies), hitAt1: results.filter(item => item.hitAt1).length,
       answered: results.length, results,
@@ -120,6 +142,8 @@ async function runSize(size) {
     };
   } finally {
     await server.close();
+    for (const suffix of ['','-wal','-shm']) fs.rmSync(storeFile+suffix,{force:true});
+    fs.rmdirSync(dir);
   }
 }
 
@@ -129,7 +153,7 @@ async function main() {
   for (const size of sizes) {
     const row = await runSize(size);
     rows.push(row);
-    console.log(JSON.stringify({ docs: row.docs, engine: row.engine, coldMs: row.coldMs, warm: row.warm,
+    console.log(JSON.stringify({ docs: row.docs,buildMs:row.buildMs,vectors:row.vectors, engine: row.engine, coldMs: row.coldMs, warm: row.warm,
       hitAt1: row.hitAt1, answered: row.answered, fallback: row.fallback, rssMB: row.rssMB, maxRssMB: row.maxRssMB }));
   }
   const outDir = path.join(__dirname, '..', 'out', 'bench');

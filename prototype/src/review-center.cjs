@@ -97,15 +97,15 @@ function search(query,documents,vectors=loadVectors()) {
   return rank(query,segments(documents,800),vectors);
 }
 
-/** @param {string} query @param {any[]} documents */
-async function retrieve(query,documents) {
+/** @param {string} query @param {any[]} documents @param {any} db */
+async function retrieve(query,documents,db) {
   const bge = require('./bge.cjs');
   if (!documents.length) return {hits:[],engine:'empty'};
   if (bge.available) {
     const rows = segments(documents,384);
     try {
-      const scores = await bge.score(query,rows.flatMap(row=>[row.title.slice(0,384),row.quote]));
-      return {hits:rank(query,rows,undefined,scores),engine:'bge-small-zh-v1.5'};
+      const {scores,missing} = await require('./bge-index.cjs').score(db,query,rows);
+      return {hits:rank(query,rows,undefined,scores),engine:'bge-small-zh-v1.5',missing};
     } catch {
       console.warn('BGE 检索暂不可用，已切换到本地词语检索');
     }
@@ -208,6 +208,18 @@ function handle(service, context, auth, input, ErrorType) {
       users:users.filter((/** @type {any} */ u) =>
       ['管理员','员工'].includes(u.role)).map((/** @type {any} */ u)=>u.username) };
   }
+  if (['index-status','index-pause','index-resume','index-retry'].includes(input.action)) {
+    if (!admin) throw new ErrorType('FORBIDDEN','限管理员管理向量索引',403);
+    const indexer=require('./bge-index.cjs');
+    if (input.action==='index-retry') {
+      indexer.sync(service);
+      db.exec('UPDATE bge_segments SET attempts=0,due=0 WHERE vector IS NULL');
+    }
+    if (input.action==='index-pause' || input.action==='index-resume') {
+      db.prepare('UPDATE bge_control SET paused=?').run(Number(input.action==='index-pause'));
+    }
+    return {index:indexer.status(db)};
+  }
   if (input.action === 'search') {
     const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
     const docs = [];
@@ -216,7 +228,7 @@ function handle(service, context, auth, input, ErrorType) {
       const file = service.getDocument(row.doc,context);
       if (file.body && !file.tainted && file.level!=='机密' && file.documentHash===row.digest) docs.push({...row,title:file.title,body:file.body});
     }
-    return retrieve(required(input.query,200000),docs).then(result=>{
+    return retrieve(required(input.query,200000),docs,db).then(result=>{
       // Access or policy revisions can change while the worker is encoding.
       const current = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
       const lookup=db.prepare('SELECT digest,revision,expires FROM office_standards WHERE doc=?');
@@ -349,4 +361,4 @@ function handle(service, context, auth, input, ErrorType) {
   if (target) require('./writing-push.cjs').notify(db,[target]);
   return {ok:true};
 }
-module.exports={handle,search};
+module.exports={handle,search,segments};

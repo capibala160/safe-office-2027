@@ -101,6 +101,32 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   draw(state.stats);
   click(board,'筛选',async()=>{report=await api('list',{from:from.value,to:to.value});draw(report.stats);});
   const knowledge=section('制度条款检索');
+  if (state.admin) {
+    const panel=section('知识库向量索引');
+    const meter=el(panel,'progress');
+    const detail=el(panel,'p');
+    detail.setAttribute('role','status');
+    let timer;
+    async function update(action='index-status') {
+      clearTimeout(timer);
+      const {index}=await api(action);
+      if (!panel.isConnected) return;
+      meter.max=index.total || 1;
+      meter.value=index.ready;
+      const phase=index.paused?'已暂停':!index.available?'模型不可用或内存不足':index.failed?'有失败任务':
+        index.ready===index.total?'索引就绪':index.running?'正在生成':'等待处理';
+      detail.textContent=phase+' · '+index.documents+' 篇 · 向量 '+index.ready+'/'+index.total+
+        ' · 重试中 '+index.retrying+' · 失败 '+index.failed;
+      if (panel.open) timer=setTimeout(()=>update().catch(error=>{detail.textContent=error.message;}),3000);
+    }
+    panel.ontoggle=()=>{
+      clearTimeout(timer);
+      if (panel.open) update().catch(error=>{detail.textContent=error.message;});
+    };
+    click(panel,'暂停索引',()=>update('index-pause'));
+    click(panel,'继续索引',()=>update('index-resume'));
+    click(panel,'重试失败任务',()=>update('index-retry'));
+  }
   const query=field(knowledge,'输入业务描述或条款关键词');
   const category=el(knowledge,'select');
   for(const value of ['','企业制度','法规','业务模板'])category.add(new Option(value || '全部分类',value));
@@ -109,6 +135,7 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     const response=await api('search',{query:query.value,category:category.value});
     hits.replaceChildren();
     if(response.engine==='bge-small-zh-v1.5')el(hits,'small','本地语义检索 · BGE-small-zh-v1.5');
+    if(response.missing)el(hits,'p','部分向量尚未就绪，未编码条款使用词语匹配。');
     if(response.engine==='fallback')el(hits,'small','BGE 暂不可用，已使用本地词语检索');
     for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+' · 第 '+item.line+' 行第 '+(item.offset+1)+' 列 · '+
       (item.semantic?'向量匹配':'词语匹配')+' · 有效至 '+item.expires+' · '+item.quote);

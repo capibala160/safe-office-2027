@@ -46,6 +46,17 @@ class OperationStore {
 
   _migrate() {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS bge_control (
+        id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT OR IGNORE INTO bge_control(id) VALUES (1);
+      CREATE TABLE IF NOT EXISTS bge_segments (
+        doc TEXT NOT NULL, hash TEXT NOT NULL, vector BLOB,
+        attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(doc,hash)
+      );
+      CREATE INDEX IF NOT EXISTS bge_pending ON bge_segments(due,doc)
+        WHERE vector IS NULL AND attempts<3;
       CREATE TABLE IF NOT EXISTS writing_templates (
         id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
         body TEXT NOT NULL, version INTEGER NOT NULL

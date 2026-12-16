@@ -42,8 +42,8 @@ async function rank(session,query,passages) {
     if (start+416>=query.length) break;
   }
   const scores = [];
-  for (const text of passages) {
-    const vector = await encode(session,text);
+  for (const passage of passages) {
+    const vector = typeof passage==='string' ? await encode(session,passage) : passage;
     let best = 0;
     for (const q of queries) {
       let dot = 0;
@@ -59,8 +59,13 @@ async function start() {
   const bytes = fs.readFileSync(path.join(workerData,'model.onnx'));
   const session = await ort.InferenceSession.create(bytes,{executionProviders:['wasm']});
   parentPort.on('message',async ({query,passages})=>{
-    const scores = await rank(session,query,passages);
-    parentPort.postMessage(scores);
+    if (query===null) {
+      const vectors = [];
+      for (const text of passages) vectors.push(await encode(session,text));
+      parentPort.postMessage(vectors);
+    } else {
+      parentPort.postMessage(await rank(session,query,passages));
+    }
   });
 }
 void start();

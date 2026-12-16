@@ -2123,6 +2123,7 @@ class ConsoleService {
       const fromDoc = id === docId || (Array.isArray(item.sourceIds) && item.sourceIds.includes(docId));
       if (fromDoc && item.owner === grantee) {
         delete this.runtime.knowledge[id];
+        this.store.db.prepare('DELETE FROM bge_segments WHERE doc=?').run(id);
         purged += 1;
       }
     }
@@ -5886,6 +5887,7 @@ class ConsoleService {
       if (this.documentsStore) this.documentsStore.delete(operation.recipient);
       unregisterDocument(operation.recipient);
       this.business.deletedDocIds.add(operation.recipient);
+      this.store.db.prepare('DELETE FROM bge_segments WHERE doc=?').run(operation.recipient);
       delete this.runtime.knowledge[operation.recipient];
       for (const [id, document] of Object.entries(this.runtime.knowledge)) {
         if (document.archived && document.sourceIds.includes(operation.recipient)) delete this.runtime.knowledge[id];
