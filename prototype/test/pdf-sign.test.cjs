@@ -8,9 +8,9 @@ const { signPdf, verifyPdf, loadSigner, loadTrust, signerInfo } = require('../sr
 const { startServer } = require('../server.cjs');
 
 const fixtures = path.join(__dirname, 'fixtures');
-const certPem = fs.readFileSync(path.join(fixtures, 'pdf-leaf.pem'), 'utf8');
+const certPem = fs.readFileSync(path.join(fixtures, 'pdf-leaf.crt'), 'utf8');
 const keyPem = "-----BEGIN PRIVATE KEY-----\n" + fs.readFileSync(path.join(fixtures, 'pdf-leaf.key.b64'), 'utf8').trim() + "\n-----END PRIVATE KEY-----\n";
-const rootPem = fs.readFileSync(path.join(fixtures, 'pdf-root.pem'), 'utf8');
+const rootPem = fs.readFileSync(path.join(fixtures, 'pdf-root.crt'), 'utf8');
 
 function tinyPdf() {
   const objects = [
@@ -73,10 +73,10 @@ test('PDF 签章证书配置：环境变量文件加载与 HTTP 验真接口', a
   });
   assert.equal(loadSigner(process.env), null);
   assert.equal(signerInfo(process.env).configured, false);
-  process.env.SAFE_OFFICE_PDF_SIGN_CERT = path.join(fixtures, 'pdf-leaf.pem');
+  process.env.SAFE_OFFICE_PDF_SIGN_CERT = path.join(fixtures, 'pdf-leaf.crt');
   process.env.SAFE_OFFICE_PDF_SIGN_KEY = keyPem.replace(/\n/g, '\\n');
-  process.env.SAFE_OFFICE_PDF_SIGN_CHAIN = path.join(fixtures, 'pdf-root.pem');
-  process.env.SAFE_OFFICE_PDF_SIGN_CA = path.join(fixtures, 'pdf-root.pem');
+  process.env.SAFE_OFFICE_PDF_SIGN_CHAIN = path.join(fixtures, 'pdf-root.crt');
+  process.env.SAFE_OFFICE_PDF_SIGN_CA = path.join(fixtures, 'pdf-root.crt');
   assert.ok(loadSigner(process.env));
   assert.equal(loadTrust(process.env).length, 1);
   assert.equal(signerInfo(process.env).configured, true);
