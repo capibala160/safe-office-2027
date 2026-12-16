@@ -1445,6 +1445,7 @@ function createConsoleServer({
             ? db.prepare('INSERT OR IGNORE INTO writing_spaces VALUES (?,1,?)').run(owner, 'rows')
             : db.prepare('UPDATE writing_spaces SET version=version+1,data=? WHERE owner=? AND version=?').run('rows', owner, version);
           if (!updated.changes) throw new ConsoleError('CONFLICT', '另一设备已修改草稿，请刷新并核对本地副本', 409);
+          require('./src/office-workbench.cjs').recordDrafts(db,owner,drafts);
           const save = db.prepare(`INSERT INTO writing_drafts VALUES (?,?,?)
             ON CONFLICT(owner,position) DO UPDATE SET data=excluded.data WHERE data<>excluded.data`);
           for (const [position, draft] of drafts.entries()) save.run(owner, position, JSON.stringify(draft));
@@ -2260,6 +2261,13 @@ async function startServer({
           catch { console.warn('本地预检暂时不可用'); }
         },500);
         timer.unref();
+        if (process.env.SAFE_OFFICE_REVIEW_REMINDERS === '1' && require('./src/writing-push.cjs').config()) {
+          const reminders = setInterval(() => {
+            localChecks.dispatch(instance.store.db).catch(()=>console.warn('整改通知暂时不可用'));
+          },30000);
+          reminders.unref();
+          server.once('close',()=>clearInterval(reminders));
+        }
         server.once('close',()=>clearInterval(timer));
         const address = server.address();
         const actualPort = typeof address === 'object' && address ? address.port : port;

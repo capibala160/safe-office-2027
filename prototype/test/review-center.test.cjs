@@ -11,6 +11,16 @@ test('制度同义词与条款定位',()=>{
   assert.equal(hits[0].line,2);
 });
 
+test('本地向量跨词匹配保留长条款原始位置',()=>{
+  const vectors=new Map([['薪酬',[1,0]],['工资',[0.95,0.05]],['差旅',[0,1]]]);
+  const body='差旅\n'+'甲'.repeat(880)+'工资';
+  const hits=search('薪酬',[{body}],vectors);
+  assert.equal(hits.length,1);
+  assert.equal(hits[0].semantic,true);
+  assert.equal(hits[0].offset,700);
+  assert.equal(hits[0].quote,body.split('\n')[1].slice(700));
+});
+
 test('共享技能、分派、退回、复核签字、时间线与签章验真',async t=>{
   const server=await startServer({port:0});
   t.after(()=>server.close());
@@ -38,6 +48,9 @@ test('共享技能、分派、退回、复核签字、时间线与签章验真',
   send('submit',fields,'writer');
   send('close',fields);
   assert.equal(send('list').tasks[0].state,'已关闭');
+  assert.equal(send('list').heat[0].pending,1);
+  assert.equal(send('list').closures[0].closed,1);
+  assert.equal(send('list',{},'writer').heat.length,0);
   const latest=await record(service.store.db,'manager',{...input,series:saved.series,body:'待付款。'},Error);
   assert.ok(send('timeline',{id:latest.id}).events.length>=6);
   const pair=crypto.generateKeyPairSync('ed25519');
@@ -96,5 +109,31 @@ test('预检任务按账号暂停、恢复和取消',()=>{
   assert.equal(update('cancel')[0].state,'取消');
   assert.equal(update('resume')[0].state,'取消');
   db.close();
+});
+
+test('到期提醒、逾期升级、失败重试与关闭去重',async t=>{
+  const server=await startServer({port:0});
+  t.after(()=>server.close());
+  const db=server.service.store.db;
+  const {dispatch}=require('../src/local-checks.cjs');
+  const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+  const calls=[];
+  t.mock.method(require('../src/writing-push.cjs'),'notify',async(_db,[actor],review)=>{
+    assert.equal(review,true);
+    calls.push(actor);
+    return actor==='owner' || calls.filter(a=>a==='writer').length>1;
+  });
+  for(const name of ['owner','writer'])db.prepare('INSERT INTO writing_push VALUES (?,?,?)').run(name,name,'{}');
+  db.prepare("INSERT INTO review_actions(id,owner,assignee,due,state) VALUES ('t','owner','writer',?,'待整改')").run(today);
+  await dispatch(db);
+  await dispatch(db);
+  assert.deepEqual(calls,['writer']);
+  db.exec("UPDATE review_actions SET due='2000-01-01'; UPDATE review_delivery SET retry=0");
+  await dispatch(db);
+  await dispatch(db);
+  assert.deepEqual(calls.sort(),['owner','writer','writer']);
+  db.exec("UPDATE review_actions SET state='已关闭'; DELETE FROM review_delivery");
+  await dispatch(db);
+  assert.equal(calls.length,3);
 });
 

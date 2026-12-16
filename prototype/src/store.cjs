@@ -102,6 +102,7 @@ class OperationStore {
       CREATE TABLE IF NOT EXISTS review_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,series TEXT,actor TEXT,action TEXT,note TEXT,created TEXT,owner TEXT
       );
+      CREATE INDEX IF NOT EXISTS review_event_history ON review_events(owner,series,seq);
       CREATE TABLE IF NOT EXISTS review_actions (
         id TEXT PRIMARY KEY,check_id TEXT,series TEXT,owner TEXT,issue TEXT,label TEXT,assignee TEXT,due TEXT,state TEXT,note TEXT,updated TEXT,
         UNIQUE(check_id,issue)

@@ -108,7 +108,8 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   click(knowledge,'查找条款',async()=>{
     const response=await api('search',{query:query.value,category:category.value});
     hits.replaceChildren();
-    for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+' · 第 '+item.line+' 行 · 有效至 '+item.expires+' · '+item.quote);
+    for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+' · 第 '+item.line+' 行第 '+(item.offset+1)+' 列 · '+
+      (item.semantic?'向量匹配':'词语匹配')+' · 有效至 '+item.expires+' · '+item.quote);
     if(!response.hits.length)hits.textContent='未找到匹配的生效条款';
   });
   const skills=section('共享技能与报告模板');

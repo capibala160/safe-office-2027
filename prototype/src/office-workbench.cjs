@@ -120,4 +120,20 @@ function statistics(db,history) {
   return { total,resolved,waived,trend:[...days.values()] };
 }
 
-module.exports = { record,enforce,statistics };
+/** Called inside the versioned workspace save transaction.
+ * @param {any} db @param {string} owner @param {any[]} drafts */
+function recordDrafts(db,owner,drafts) {
+  const last = db.prepare(`SELECT note FROM review_events WHERE owner=? AND series=?
+    AND action IN ('起草','修改文稿') ORDER BY seq DESC LIMIT 1`);
+  const save = db.prepare('INSERT INTO review_events(owner,series,actor,action,note,created) VALUES (?,?,?,?,?,?)');
+  const now = new Date().toISOString();
+  for (const draft of drafts) {
+    const series = draft.reviewSeries;
+    if (typeof series !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(series)) continue;
+    const previous = last.get(owner,series);
+    const note = 'SHA-256 ' + digest(draft);
+    if (previous?.note !== note) save.run(owner,series,owner,previous?'修改文稿':'起草',note,now);
+  }
+}
+
+module.exports = { record,enforce,statistics,recordDrafts };

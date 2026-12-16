@@ -550,6 +550,12 @@ test('审查工作台：登记结果、统计、返回原稿复审', { timeout: 
   await page.locator('.nav-item[href="#/reviewdesk"].active').waitFor();
   assert.equal(await page.textContent('#crumbs'), '审查工作台');
   await page.locator('[data-history]').filter({ hasText: '待处理 1 项' }).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  await page.locator('.review-heat').waitFor();
+  await page.getByText('业务时间线与签章',{exact:true}).click();
+  await page.locator('.review-center details details summary').last().click();
+  await page.getByText('查看时间线',{exact:true}).click();
+  await page.locator('.review-center p').filter({hasText:'起草 · SHA-256'}).waitFor();
   await page.locator('[data-drafts] a').first().click();
   await page.locator('.office-review').waitFor();
 });

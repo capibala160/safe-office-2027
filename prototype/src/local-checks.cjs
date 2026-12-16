@@ -6,6 +6,10 @@ function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS review_files (
     id TEXT PRIMARY KEY,task TEXT,actor TEXT,name TEXT,content BLOB,created TEXT
   );
+  CREATE TABLE IF NOT EXISTS review_delivery (
+    task TEXT,day TEXT,actor TEXT,attempts INTEGER DEFAULT 0,retry INTEGER DEFAULT 0,
+    accepted INTEGER DEFAULT 0,PRIMARY KEY(day,task,actor)
+  );
   CREATE TABLE IF NOT EXISTS review_notices (
     task TEXT,day TEXT,kind TEXT,PRIMARY KEY(task,day)
   );`);
@@ -16,11 +20,11 @@ function prepare(db) {
 function tick(db) {
   if (!db.isOpen) return;
   const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
-  if (lastDay.get(db)!==today) {
+  if ((nextScan.get(db)||0)<=Date.now()) {
     db.prepare(`INSERT OR IGNORE INTO review_notices(task,day,kind)
       SELECT id,?,CASE WHEN due<? THEN '逾期升级' ELSE '今日到期' END
       FROM review_actions WHERE due<=? AND state<>'已关闭'`).run(today,today,today);
-    lastDay.set(db,today);
+    nextScan.set(db,Date.now()+30000);
   }
   const task=db.prepare("SELECT * FROM local_checks WHERE state IN ('排队','重试') AND due<=? ORDER BY id LIMIT 1").get(Date.now());
   if(!task)return;
@@ -77,5 +81,35 @@ function queue(db,actor,input) {
   }
   return db.prepare("SELECT id,version,position,state,attempts,result FROM local_checks WHERE actor=? ORDER BY CASE WHEN state IN ('排队','重试','暂停') THEN 0 ELSE 1 END,id DESC LIMIT 100").all(actor);
 }
-const lastDay = new WeakMap();
-module.exports={prepare,tick,queue};
+const nextScan = new WeakMap();
+
+/** @param {any} db */
+async function dispatch(db) {
+  const now = Date.now();
+  const today = new Date(now+28800000).toISOString().slice(0,10);
+  db.prepare(`INSERT OR IGNORE INTO review_delivery(day,task,actor)
+    SELECT ?,id,assignee FROM review_actions WHERE due<=? AND state='待整改'
+    UNION SELECT ?,id,owner FROM review_actions WHERE state<>'已关闭'
+      AND (due<? OR (due=? AND state='待复核'))`).run(today,today,today,today,today);
+  const claim = db.prepare(`UPDATE review_delivery SET retry=?, attempts=attempts+1
+    WHERE day=? AND accepted=0 AND retry<=? AND attempts<6
+      AND EXISTS (SELECT 1 FROM review_actions a WHERE a.id=review_delivery.task
+        AND a.state<>'已关闭' AND a.due<=? AND
+        ((a.assignee=review_delivery.actor AND a.state='待整改') OR
+         (a.owner=review_delivery.actor AND (a.due<? OR a.state='待复核'))))
+      AND EXISTS (SELECT 1 FROM writing_push p WHERE p.actor=review_delivery.actor)
+    RETURNING actor,task,attempts`).all(now+120000,today,now,today,today);
+  const actors = new Set(claim.map((/** @type {any} */ row)=>row.actor));
+  for (const actor of actors) {
+    if (!db.isOpen) return;
+    const accepted = await require('./writing-push.cjs').notify(db,[actor],true);
+    if (!db.isOpen) return;
+    for (const row of claim) {
+      if (row.actor!==actor) continue;
+      db.prepare(`UPDATE review_delivery SET accepted=?,retry=?
+        WHERE day=? AND task=? AND actor=? AND attempts=?`)
+        .run(Number(accepted),Date.now()+60000*2**row.attempts,today,row.task,actor,row.attempts);
+    }
+  }
+}
+module.exports={prepare,tick,queue,dispatch};

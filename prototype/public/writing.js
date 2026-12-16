@@ -828,6 +828,7 @@ window.Views.writing = async function writing(root, { store }) {
         card.querySelector('button').onclick = () => {
           get('library-final').close();
           const copy = { ...snapshot, history: [], time: Date.now() };
+          resetSeries(copy);
           drafts.unshift(copy);
           open(copy);
           persist();
@@ -841,6 +842,7 @@ window.Views.writing = async function writing(root, { store }) {
     if (!current.body.trim()) return;
     if (current.archived) {
       const copy = { ...current, archived: false, finalId: null, operations: [], reviews: [], history: [], time: Date.now() };
+      resetSeries(copy);
       drafts.unshift(copy);
       open(copy);
       persist();
@@ -938,6 +940,11 @@ window.Views.writing = async function writing(root, { store }) {
   }
 
   function persist(defer = false) {
+    const series = new Set();
+    for (const draft of drafts) {
+      if (draft.reviewSeries && series.has(draft.reviewSeries)) resetSeries(draft);
+      series.add(draft.reviewSeries);
+    }
     try {
       if (localStorage.getItem(key) !== saved) {
         get('merge').hidden = false;
@@ -979,9 +986,16 @@ window.Views.writing = async function writing(root, { store }) {
     current.layout = layout;
     if (current.checkId && (current.title !== title.value || current.body !== body.value)) delete current.checkId;
     Object.assign(current, { title: title.value, body: body.value, time: Date.now(), font, size, sources, sourceHashes, citations: citations.filter(item => body.value.includes(item.paragraph)) });
+    if (!current.reviewSeries) resetSeries(current);
     drafts.unshift(current);
     persist(!force);
     refresh();
+  }
+
+  function resetSeries(draft) {
+    draft.reviewSeries = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    delete draft.checkId;
+    delete draft.checkEvidence;
   }
 
   function open(draft, kind = '自由写作') {

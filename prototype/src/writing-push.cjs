@@ -30,23 +30,26 @@ function subscribe(db, actor, input) {
   return true;
 }
 
-/** @param {any} db @param {string[]} actors */
-function notify(db, actors) {
+/** @param {any} db @param {string[]} actors @param {boolean} [review] */
+function notify(db, actors, review=false) {
   const vapidDetails = config();
-  if (!vapidDetails) return;
+  if (!vapidDetails) return Promise.resolve(false);
+  const pending = [];
   const webPush = require('web-push');
   for (const actor of new Set(actors)) {
     for (const row of db.prepare('SELECT subscription FROM writing_push WHERE actor=?').all(actor)) {
       const target = JSON.parse(row.subscription);
-      void Promise.resolve().then(() => webPush.sendNotification(target, undefined, {
+      pending.push(Promise.resolve().then(() => webPush.sendNotification(target, review?'review':undefined, {
         vapidDetails, TTL: 3600, timeout: 10000,
-      })).catch((/** @type {any} */ error) => {
+      })).then(()=>true).catch((/** @type {any} */ error) => {
         if ((error.statusCode === 404 || error.statusCode === 410) && db.isOpen) {
           db.prepare('DELETE FROM writing_push WHERE actor=? AND subscription=?').run(actor, row.subscription);
         }
-      });
+        return false;
+      }));
     }
   }
+  return Promise.all(pending).then(results=>results.some(Boolean));
 }
 
 module.exports = { config, subscribe, notify };

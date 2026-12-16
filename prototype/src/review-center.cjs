@@ -14,9 +14,44 @@ function terms(/** @type {string} */ text) {
   return set;
 }
 
-/** @param {string} query @param {any[]} documents */
-function search(query,documents) {
+// Optional local vocabulary: JSON object mapping Chinese terms to dense vectors.
+/** @type {Map<string,number[]> | undefined} */
+let vocabulary;
+function loadVectors() {
+  const path = process.env.SAFE_OFFICE_REVIEW_VECTORS;
+  if (!path) return;
+  if (vocabulary) return vocabulary;
+  const entries = Object.entries(JSON.parse(require('node:fs').readFileSync(path,'utf8')));
+  const dimensions = entries[0]?.[1]?.length;
+  if (!dimensions || dimensions>4096 || entries.some(([word,vector])=>
+    !word || word.length>32 || !Array.isArray(vector) || vector.length!==dimensions || !vector.every(Number.isFinite))) {
+    throw new Error('本地词向量格式无效');
+  }
+  vocabulary = new Map(entries);
+  return vocabulary;
+}
+
+/** @param {string} text @param {Map<string,number[]>} vectors */
+function embed(text,vectors) {
+  const normalized=text.normalize('NFKC').toLowerCase();
+  const sum = /** @type {number[]} */ ([]);
+  for (let i=0;i<normalized.length;i++) {
+    for (let n=Math.min(32,normalized.length-i);n>0;n--) {
+      const vector=vectors.get(normalized.slice(i,i+n));
+      if (!vector) continue;
+      vector.forEach((value,index)=>{ sum[index]=(sum[index]||0)+value; });
+      i+=n-1;
+      break;
+    }
+  }
+  const length=Math.hypot(...sum);
+  return length ? sum.map(value=>value/length) : [];
+}
+
+/** @param {string} query @param {any[]} documents @param {Map<string,number[]>} [vectors] */
+function search(query,documents,vectors=loadVectors()) {
   const wanted = terms(query);
+  const queryVector = vectors ? embed(query,vectors) : [];
   const hits = [];
   for (const doc of documents) {
     let line = 0;
@@ -26,10 +61,14 @@ function search(query,documents) {
       const paragraph=full.slice(offset,offset+800);
       if (!paragraph.trim()) continue;
       const words = terms(paragraph.slice(0,1200));
-      let score = 0;
-      for (const word of words) if (wanted.has(word)) score++;
+      let shared = 0;
+      for (const word of words) if (wanted.has(word)) shared++;
+      const lexical = shared ? shared/Math.sqrt(words.size*wanted.size) : 0;
+      const semantic = vectors && queryVector.length ? embed(paragraph,vectors)
+        .reduce((sum,value,index)=>sum+value*queryVector[index],0) : 0;
+      const score = semantic>=0.65 ? Math.max(lexical,0.8*semantic+0.2*lexical) : lexical;
       if (score) hits.push({ title:doc.title, doc:doc.doc, revision:doc.revision, category:doc.category,
-        expires:doc.expires, line, quote:paragraph.slice(0,1200), offset,score:score/Math.sqrt(words.size*wanted.size) });
+        expires:doc.expires, line, quote:paragraph, offset,score,semantic:semantic>=0.65 });
       }
     }
   }
@@ -163,7 +202,8 @@ function handle(service, context, auth, input, ErrorType) {
         for (const item of archived) log.push({actor:row.actor,action:'定稿归档',note:item.id,created:item.created});
         const op = service.store.getOperation(check.operation);
         for (const transition of service.store.listEvents().filter((/** @type {any} */ entry)=>entry.operationId===check.operation)) {
-          log.push({actor:transition.actor || row.actor,action:'审批节点 · '+(transition.type || transition.state || transition.event || '状态变更'),
+          const state = transition.detail?.to;
+          log.push({actor:transition.detail?.actor || '系统',action:'审批节点 · '+transition.kind+(state?' · '+state:''),
             note:check.operation,created: String(transition.createdAt || transition.at || check.created)});
         }
         if (op) log.push({actor:row.actor,action:'送审 · '+op.state,note:check.operation,created:op.createdAt || check.created});
