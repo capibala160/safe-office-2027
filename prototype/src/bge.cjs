@@ -1,10 +1,19 @@
 'use strict';
 
 const { Worker } = require('node:worker_threads');
+const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const directory = path.join(__dirname,'../models/bge-small-zh-v1.5');
-const available = fs.existsSync(path.join(directory,'model.onnx'));
+const hasModel = fs.existsSync(path.join(directory,'model.onnx'));
+
+// 低内存主机（如 2GB 云服务器）加载 ONNX 模型会被 OOM 杀死，内存不足时安全降级为词语检索。
+function enoughMemory() {
+  const configured = Number(process.env.SAFE_OFFICE_BGE_MIN_FREE_MB ?? 1024);
+  const required = (Number.isFinite(configured) && configured >= 0 ? configured : 1024) * 1024 * 1024;
+  return !hasModel || os.freemem() >= required;
+}
+function available() { return hasModel && enoughMemory(); }
 /** @type {import('node:worker_threads').Worker | undefined} */
 let worker;
 let queue = Promise.resolve();
@@ -12,6 +21,7 @@ let pending = 0;
 
 /** @param {string} query @param {string[]} passages @returns {Promise<number[]>} */
 function run(query,passages) {
+  if (!enoughMemory()) return Promise.reject(new Error('可用内存不足，跳过本地语义模型'));
   if (!worker) {
     worker = new Worker(require.resolve('./bge-worker.cjs'),{workerData:directory});
     worker.on('exit',()=>{ if (worker===thread) worker=undefined; });
@@ -47,6 +57,7 @@ function run(query,passages) {
 
 /** @param {string} query @param {string[]} passages */
 async function score(query,passages) {
+  if (!available()) throw new Error('BGE 本地模型不可用或可用内存不足');
   if (pending>=4) throw new Error('本地推理队列已满');
   pending++;
   const result = queue.then(()=>run(query,passages));
@@ -54,4 +65,4 @@ async function score(query,passages) {
   try { return await result; }
   finally { pending--; }
 }
-module.exports={available,score};
+module.exports={ get available(){ return available(); }, hasModel, score };
