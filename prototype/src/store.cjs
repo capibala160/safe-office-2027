@@ -103,6 +103,26 @@ class OperationStore {
         seq INTEGER PRIMARY KEY AUTOINCREMENT,series TEXT,actor TEXT,action TEXT,note TEXT,created TEXT,owner TEXT
       );
       CREATE INDEX IF NOT EXISTS review_event_history ON review_events(owner,series,seq);
+      CREATE TABLE IF NOT EXISTS review_versions (
+        seq INTEGER PRIMARY KEY REFERENCES review_events(seq) ON DELETE CASCADE,
+        owner TEXT NOT NULL, series TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+        body TEXT, digest TEXT NOT NULL, created TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS review_versions_series ON review_versions(owner,series,seq);
+      CREATE TABLE IF NOT EXISTS review_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, series TEXT,
+        title TEXT NOT NULL DEFAULT '', digest TEXT NOT NULL, state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+        roles TEXT NOT NULL, body TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0, models TEXT NOT NULL DEFAULT '', result TEXT,
+        error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS review_jobs_actor ON review_jobs(actor,state,id);
+      CREATE TABLE IF NOT EXISTS review_job_items (
+        job INTEGER NOT NULL, role TEXT NOT NULL, chunk INTEGER NOT NULL, model TEXT NOT NULL,
+        state TEXT NOT NULL, findings TEXT, error TEXT,
+        PRIMARY KEY(job,role,chunk,model)
+      );
       CREATE TABLE IF NOT EXISTS review_actions (
         id TEXT PRIMARY KEY,check_id TEXT,series TEXT,owner TEXT,issue TEXT,label TEXT,assignee TEXT,due TEXT,state TEXT,note TEXT,updated TEXT,
         UNIQUE(check_id,issue)

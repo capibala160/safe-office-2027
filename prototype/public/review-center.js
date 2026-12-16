@@ -108,9 +108,11 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   click(knowledge,'查找条款',async()=>{
     const response=await api('search',{query:query.value,category:category.value});
     hits.replaceChildren();
+    if(response.engine==='bge-small-zh-v1.5')el(hits,'small','本地语义检索 · BGE-small-zh-v1.5');
+    if(response.engine==='fallback')el(hits,'small','BGE 暂不可用，已使用本地词语检索');
     for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+' · 第 '+item.line+' 行第 '+(item.offset+1)+' 列 · '+
       (item.semantic?'向量匹配':'词语匹配')+' · 有效至 '+item.expires+' · '+item.quote);
-    if(!response.hits.length)hits.textContent='未找到匹配的生效条款';
+    if(!response.hits.length)el(hits,'p','未找到匹配的生效条款');
   });
   const skills=section('共享技能与报告模板');
   const selector=el(skills,'select');
@@ -175,7 +177,60 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     await refreshQueue();
   });
   await refreshQueue();
+  const bg=section('后台双模型会审');
+  const bgRoles=el(bg,'div');
+  const bgChoices=[];
+  for(const role of ['财务','事实核验','法务','合规','公文规范','信息安全','逻辑']){
+    const label=el(bgRoles,'label');
+    const box=el(label,'input');
+    box.type='checkbox';box.value=role;box.checked=true;
+    label.append(role);
+    bgChoices.push(box);
+  }
+  el(bg,'p',desk.second?'主模型 + 复核模型后台执行；仅单模型提出且本地规则未命中的争议自动忽略并留痕。':'未配置独立复核模型，将仅用主模型后台执行。');
+  const bgLog=el(bg,'div');
+  let bgTimer;
+  async function refreshBg(){
+    clearTimeout(bgTimer);
+    if(!root.isConnected||!bgLog.isConnected)return;
+    const {jobs}=await api('bg-jobs');
+    if(!root.isConnected||!bgLog.isConnected)return;
+    bgLog.replaceChildren();
+    for(const job of jobs){
+      const row=el(bgLog,'details');
+      el(row,'summary',(job.title||'任务 '+job.id)+' · '+job.state+' · '+job.done+'/'+job.total);
+      const control=(label,action)=>click(row,label,async()=>{
+        await api(action,{id:job.id});
+        await refreshBg();
+      });
+      if(['排队','重试'].includes(job.state))control('暂停','bg-pause');
+      if(['暂停','失败'].includes(job.state))control('恢复','bg-resume');
+      if(['排队','重试','暂停','失败','执行'].includes(job.state))control('取消任务','bg-cancel');
+      if(job.error)el(row,'p','错误：'+job.error);
+      if(job.result){
+        const s=job.result.stats;
+        el(row,'p','意见 '+s.findings+' 项 · 双模型一致 '+s.agreed+' · 争议采纳 '+s.adoptedByLocal+' · 自动忽略 '+s.dismissed+' · 本地规则 '+s.local);
+        for(const f of job.result.findings)el(row,'p',f.risk+' · '+f.role+' · 第 '+f.line+' 行 · '+f.issue+' · '+f.quote+' — '+f.basis);
+        if(job.result.disputes.length){
+          el(row,'p','争议自动裁决：');
+          for(const d of job.result.disputes)el(row,'p',d.line+' 行 · '+d.quote+' · '+d.proposedBy+'：'+d.question+' → '+d.resolution);
+        }
+      }
+    }
+    if(jobs.some(j=>['排队','执行','重试'].includes(j.state)))bgTimer=setTimeout(()=>refreshBg().catch(err=>{bgLog.textContent=err.message;}),2000);
+  }
+  click(bg,'提交后台会审',async()=>{
+    const items=choices.filter(c=>c.box.checked).map(c=>space.drafts.indexOf(c.draft));
+    const roles=bgChoices.filter(b=>b.checked).map(b=>b.value);
+    if(!items.length || items.length>50)throw new Error('请选择 1 至 50 份草稿');
+    if(!roles.length)throw new Error('请至少选择一个审查角色');
+    await api('bg-enqueue',{version:space.version,items,roles});
+    await refreshBg();
+  });
+  await refreshBg();
   const tasks=section('整改与复核 · '+state.tasks.filter(t=>t.state!=='已关闭').length+' 项待办');
+  const pushState=state.push||{};
+  el(tasks,'p',pushState.configured?(pushState.reminders?'自动催办已开启（每 30 秒扫描，VAPID 已配置）':'自动催办未开启：需设置 SAFE_OFFICE_REVIEW_REMINDERS=1'):'未配置 VAPID 密钥，无法推送提醒');
   const action = (parent,label,kind,task) => click(parent,label,async()=>{
     const note=window.prompt('填写处理意见，操作将记录当前登录人和时间');
     if(!note)return;
@@ -184,6 +239,8 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   });
   for(const task of state.tasks){
     const line=el(tasks,'p',task.label+' · '+task.assignee+' · '+task.due+' · '+task.state+' · '+task.note);
+    const delivery=(state.deliveries||[]).filter(d=>d.task===task.id).map(d=>d.status);
+    if(delivery.length)el(line,'span',' · 提醒：'+delivery.join('、'));
     if(task.alert){
       tasks.open=true;
       el(line,'strong',' · '+task.alert);
@@ -221,7 +278,29 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       }
     }
   }
+  const deliveries=section('提醒与送达记录');
+  if(!(state.deliveries||[]).length)el(deliveries,'p','暂无送达记录（需有到期/逾期整改任务并开启自动催办）');
+  for(const d of state.deliveries||[])el(deliveries,'p',d.day+' · '+(d.label||d.task)+' → '+d.actor+' · '+d.status+' · 尝试 '+d.attempts+' 次'+
+    (d.retry&&!d.accepted?' · 下次重试 '+new Date(d.retry).toLocaleString():''));
+  if((state.notices||[]).length){
+    el(deliveries,'h3','到期/逾期扫描记录');
+    for(const n of state.notices)el(deliveries,'p',n.day+' · '+n.kind+' · '+(n.label||n.task)+' → '+n.assignee);
+  }
   const trace=section('业务时间线与签章');
+  el(trace,'p',desk.pdfSign?.configured?'签章证书：'+desk.pdfSign.subject+' · 有效期至 '+desk.pdfSign.validTo:'未配置 PDF 签章证书（可配置自签测试证书或企业证书）');
+  const renderDiffBox=(parent,label,before,after)=>{
+    const box=el(parent,'div');
+    el(box,'p',label);
+    const diff=el(box,'div');
+    const beforeText=before?[before.title,before.body].join('\n\n'):'';
+    const afterText=[after.title,after.body].join('\n\n');
+    diff.innerHTML=window.UI.renderDiff(beforeText,afterText);
+    return box;
+  };
+  const showVersionDiff=async(parent,id,seq,label)=>{
+    const result=await api('version-diff',{id,seq});
+    renderDiffBox(parent,label+(result.before?'':'（前版无快照）'),result.before,result.after);
+  };
   for(const record of desk.history.filter(h=>h.findings)){
     const line=el(trace,'details');
     el(line,'summary',record.created.slice(0,10)+' · '+record.id.slice(0,8)+' · '+record.actor);
@@ -229,7 +308,23 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     click(line,'查看时间线',async()=>{
       const result=await api('timeline',{id:record.id});
       events.textContent='业务编号 '+result.series;
-      for(const event of result.events)el(events,'p',event.created+' · '+event.actor+' · '+event.action+' · '+event.note);
+      for(const event of result.events){
+        const row=el(events,'p',event.created+' · '+event.actor+' · '+event.action+' · '+event.note);
+        if(event.seq&&event.snapshot){
+          const holder=el(row,'span');
+          click(holder,'修改前后对比',()=>showVersionDiff(holder,record.id,event.seq,'版本 #'+event.seq+' 修改前后对比'));
+        }
+      }
+    });
+    click(line,'历史版本',async()=>{
+      const result=await api('versions',{id:record.id});
+      const box=el(events,'div');
+      el(box,'p','历史版本 '+result.versions.length+' 个');
+      for(const version of result.versions){
+        const row=el(box,'p','v'+version.seq+' · '+version.created+' · '+version.action+' · '+version.note);
+        if(version.snapshot)click(row,'与前版对比',()=>showVersionDiff(row,record.id,version.seq,'版本 #'+version.seq+' 修改前后对比'));
+        else el(row,'span',' · 无快照');
+      }
     });
     if(state.admin)click(line,'下载签章报告 JSON',async()=>{
       const skill=state.skills[selector.value];
@@ -237,6 +332,20 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       const link=document.createElement('a');
       link.href=URL.createObjectURL(new Blob([JSON.stringify(result)],{type:'application/json'}));
       link.download='签章报告-'+record.id+'.json';
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),5000);
+    });
+    if(state.admin||record.actor===state.actor)click(line,'导出签章 PDF',async()=>{
+      const timeline=await api('timeline',{id:record.id});
+      const report=['审查报告','业务编号 '+timeline.series,'复审记录 '+record.id,'审查人 '+record.actor,'时间 '+record.created,
+        ...record.findings.map(f=>f.risk+' · '+f.role+' · '+f.label+(f.reason?' · 忽略理由 '+f.reason:'')),
+        '业务时间线',...timeline.events.map(e=>e.created+' · '+e.actor+' · '+e.action+' · '+e.note)].join('\n\n');
+      const response=await fetch('/api/writing/export',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({title:'审查报告',body:report,format:'pdf',sign:true})});
+      if(!response.ok)throw new Error((await response.json()).error.message);
+      const link=document.createElement('a');
+      link.href=URL.createObjectURL(await response.blob());
+      link.download='审查报告-'+record.id.slice(0,8)+'-签章.pdf';
       link.click();
       setTimeout(()=>URL.revokeObjectURL(link.href),5000);
     });
@@ -253,4 +362,23 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       });
     }
   }
+  const verifyLine=el(trace,'p');
+  const pdfInput=field(verifyLine,'选择已签章 PDF 验真','file');
+  pdfInput.accept='.pdf';
+  click(verifyLine,'验真 PDF 签章',async()=>{
+    const file=pdfInput.files[0];
+    if(!file)throw new Error('请选择 PDF 文件');
+    if(file.size>5*1024*1024)throw new Error('PDF 不超过 5 MB');
+    const dataUrl=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(reader.result);
+      reader.onerror=()=>reject(new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+    const base64=String(dataUrl).split(',')[1];
+    const result=await window.API.post('/api/writing/verify-pdf',{file:base64});
+    el(verifyLine,'p',(result.valid?'验签通过':'验签未通过')+' · '+
+      (result.signer?result.signer.subject+' · 签发者 '+result.signer.issuer+' · 有效期至 '+result.signer.validTo:'')+
+      (result.errors?.length?' · '+result.errors.join('；'):''));
+  });
 };

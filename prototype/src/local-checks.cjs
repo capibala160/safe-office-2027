@@ -112,4 +112,31 @@ async function dispatch(db) {
     }
   }
 }
-module.exports={prepare,tick,queue,dispatch};
+/** @param {any} row @param {number} now */
+function deliveryStatus(row,now) {
+  if (row.accepted) return '已送达';
+  if (!row.subscribed) return '未订阅浏览器通知';
+  if (row.attempts >= 6) return '未送达（已重试 6 次）';
+  if (!row.attempts) return '待发送';
+  return row.retry <= now ? '等待重试' : '重试等待中';
+}
+
+/** @param {any} db @param {string} actor @param {boolean} admin @param {number} [now] */
+function deliveries(db,actor,admin,now=Date.now()) {
+  return db.prepare(`SELECT d.task,d.day,d.actor,d.attempts,d.retry,d.accepted,
+      a.label,a.state AS taskState,a.owner,a.assignee,
+      EXISTS(SELECT 1 FROM writing_push p WHERE p.actor=d.actor) AS subscribed
+    FROM review_delivery d JOIN review_actions a ON a.id=d.task
+    WHERE (?=1 OR a.owner=? OR a.assignee=?) ORDER BY d.day DESC, d.task LIMIT 200`)
+    .all(Number(!!admin),actor,actor)
+    .map((/** @type {any} */ row)=>({ ...row, accepted:!!row.accepted, subscribed:!!row.subscribed, status:deliveryStatus(row,now) }));
+}
+
+/** @param {any} db @param {string} actor @param {boolean} admin */
+function notices(db,actor,admin) {
+  return db.prepare(`SELECT n.task,n.day,n.kind,a.label,a.owner,a.assignee
+    FROM review_notices n JOIN review_actions a ON a.id=n.task
+    WHERE (?=1 OR a.owner=? OR a.assignee=?) ORDER BY n.day DESC LIMIT 200`).all(Number(!!admin),actor,actor);
+}
+
+module.exports={prepare,tick,queue,dispatch,deliveries,notices,deliveryStatus};

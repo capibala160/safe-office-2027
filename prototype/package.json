@@ -55,10 +55,12 @@
     "bench:soak": "node bench/writing-soak.cjs"
   },
   "dependencies": {
+    "@huggingface/tokenizers": "0.2.0",
     "docx": "^9.16.2",
     "fflate": "^0.8.4",
     "imapflow": "^2.10.0",
     "nodemailer": "^10.6.0",
+    "onnxruntime-web": "1.22.0",
     "qrcode-generator": "^2.0.4",
     "web-push": "^3.6.7"
   },

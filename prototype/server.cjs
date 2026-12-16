@@ -997,7 +997,8 @@ function createConsoleServer({
       if (pathname === '/api/writing/center' && method === 'POST') {
         requireRole(req,ROLE_STAFF,'审查管理');
         const input = await readJson(req,1024*1024);
-        return sendJson(res,200,{ok:true,...require('./src/review-center.cjs').handle(service,userContext(req),auth,input,ConsoleError)});
+        const result = await require('./src/review-center.cjs').handle(service,userContext(req),auth,input,ConsoleError);
+        return sendJson(res,200,{ok:true,...result});
       }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
@@ -1067,7 +1068,8 @@ function createConsoleServer({
           : db.prepare('SELECT * FROM office_checks WHERE actor=? ORDER BY created DESC LIMIT 100').all(actor);
         const stats = require('./src/office-workbench.cjs').statistics(db,history);
         const second = !!process.env.SAFE_OFFICE_REVIEW_MODEL && process.env.SAFE_OFFICE_REVIEW_MODEL !== process.env.SAFE_OFFICE_LLM_MODEL;
-        return sendJson(res,200,{ ok:true,admin,standards,history,stats,second,required:process.env.SAFE_OFFICE_REQUIRE_REVIEW === '1' });
+        return sendJson(res,200,{ ok:true,admin,standards,history,stats,second,required:process.env.SAFE_OFFICE_REQUIRE_REVIEW === '1',
+          pdfSign:require('./src/pdf-sign.cjs').signerInfo() });
       }
       if (pathname === '/api/writing/counts' && method === 'GET') {
         requireRole(req, ROLE_STAFF, '消息中心');
@@ -1522,11 +1524,39 @@ function createConsoleServer({
           || !['pdf', 'docx'].includes(draft.format)) throw new ConsoleError('BAD_REQUEST', '请核对正文和导出格式');
         const exporter = require('./src/writing-export.cjs');
         const pdf = draft.format === 'pdf';
-        const data = await (pdf ? exporter.pdf(draft) : exporter.docx(draft));
+        if (draft.sign === true && !pdf) throw new ConsoleError('BAD_REQUEST', '仅 PDF 支持数字签章');
+        let data;
+        let signed = false;
+        if (pdf) {
+          const raw = await exporter.pdf(draft);
+          if (draft.sign === true) {
+            const pdfSigner = require('./src/pdf-sign.cjs');
+            const signer = pdfSigner.loadSigner();
+            if (!signer) throw new ConsoleError('BAD_REQUEST', '未配置 PDF 签章证书与私钥（SAFE_OFFICE_PDF_SIGN_CERT / SAFE_OFFICE_PDF_SIGN_KEY）');
+            data = pdfSigner.signPdf(raw, { certPem: signer.certPem, keyPem: signer.keyPem, chainPems: signer.chainPems,
+              name: signer.subject, reason: draft.title, now: new Date() });
+            signed = true;
+          } else data = raw;
+        } else data = await exporter.docx(draft);
         checkWritingSources(service, userContext(req), draft);
-        service.auditAction(req.user?.username || '', '写作导出', { format: draft.format, bytes: data.length });
-        return sendBinary(res, data, { filename: 'draft.' + draft.format,
+        service.auditAction(req.user?.username || '', '写作导出', { format: draft.format, bytes: data.length, signed });
+        return sendBinary(res, data, { filename: pdf ? (signed ? 'draft-signed.pdf' : 'draft.pdf') : 'draft.docx',
           mime: pdf ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+      }
+      if (pathname === '/api/writing/verify-pdf' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, 'PDF 签章验真');
+        const input = await readJson(req, 8 * 1024 * 1024);
+        if (typeof input.file !== 'string' || !input.file || input.file.length > 8 * 1024 * 1024) {
+          throw new ConsoleError('BAD_REQUEST', '请提供 PDF 文件');
+        }
+        const buffer = Buffer.from(input.file, 'base64');
+        if (buffer.length < 64 || buffer.length > 6 * 1024 * 1024 || buffer.subarray(0, 4).toString('latin1') !== '%PDF') {
+          throw new ConsoleError('BAD_REQUEST', '不是有效的 PDF 文件');
+        }
+        const pdfTools = require('./src/pdf-sign.cjs');
+        const result = pdfTools.verifyPdf(buffer, { caPems: pdfTools.loadTrust() });
+        service.auditAction(req.user?.username || '', 'PDF 签章验真', { valid: result.valid, signer: result.signer?.subject || '' });
+        return sendJson(res, 200, { ok: true, ...result });
       }
       if (pathname === '/api/writing/mail' && method === 'POST') {
         requireRole(req, ROLE_STAFF, '写作邮件送审');
@@ -2256,6 +2286,13 @@ async function startServer({
       server.listen(port, host, () => {
         const localChecks = require('./src/local-checks.cjs');
         localChecks.prepare(instance.store.db);
+        const reviewJobs = require('./src/review-jobs.cjs');
+        reviewJobs.prepare(instance.store.db);
+        const jobsTimer = setInterval(() => {
+          reviewJobs.tick(instance).catch(() => console.warn('后台会审暂时不可用'));
+        }, 1000);
+        jobsTimer.unref();
+        server.once('close', () => clearInterval(jobsTimer));
         const timer = setInterval(() => {
           try { localChecks.tick(instance.store.db); }
           catch { console.warn('本地预检暂时不可用'); }

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { startServer } = require('../server.cjs');
 const { handle,search } = require('../src/review-center.cjs');
-const { record } = require('../src/office-workbench.cjs');
+const { record, recordDrafts } = require('../src/office-workbench.cjs');
 
 test('制度同义词与条款定位',()=>{
   const hits=search('付款审批',[{body:'第一条\n支付须经批准',title:'费用办法'}]);
@@ -137,3 +137,70 @@ test('到期提醒、逾期升级、失败重试与关闭去重',async t=>{
   assert.equal(calls.length,3);
 });
 
+
+test('全过程追溯：修改前后快照、历史版本与差异对比', async t => {
+  const server=await startServer({port:0});
+  t.after(()=>server.close());
+  const service=server.service;
+  class TestError extends Error { constructor(code,message,status){super(message);this.code=code;this.status=status;} }
+  const auth={listUsers:()=>[{username:'manager',role:'管理员'},{username:'writer',role:'员工'}]};
+  const send=(action,fields={},actor='manager')=>handle(service,{actor,role:actor==='manager'?'管理员':'员工'},auth,{action,...fields},TestError);
+  const db=service.store.db;
+  const series='trace-series-0001';
+  recordDrafts(db,'manager',[{title:'初稿',body:'第一版正文。',reviewSeries:series}]);
+  recordDrafts(db,'manager',[{title:'初稿',body:'第一版正文。',reviewSeries:series}]);
+  recordDrafts(db,'manager',[{title:'修订稿',body:'第一版正文。\n第二版新增。',reviewSeries:series}]);
+  const events=db.prepare("SELECT action,note FROM review_events WHERE owner='manager' AND series=? ORDER BY seq").all(series);
+  assert.deepEqual(events.map(e=>e.action),['起草','修改文稿']);
+  const saved=await record(db,'manager',{title:'修订稿',body:'第一版正文。\n第二版新增。',roles:['财务'],sources:[],series},Error);
+  const timeline=send('timeline',{id:saved.id});
+  const versionEvents=timeline.events.filter(e=>e.seq);
+  assert.equal(versionEvents.length,2);
+  assert.equal(versionEvents[0].snapshot,1);
+  assert.equal(versionEvents[1].snapshot,1);
+  const versions=send('versions',{id:saved.id}).versions;
+  assert.equal(versions.length,2);
+  assert.equal(versions[0].action,'起草');
+  assert.equal(versions[1].title,'修订稿');
+  const diff=send('version-diff',{id:saved.id,seq:versions[1].seq});
+  assert.equal(diff.before.body,'第一版正文。');
+  assert.equal(diff.before.title,'初稿');
+  assert.equal(diff.after.body,'第一版正文。\n第二版新增。');
+  assert.equal(diff.after.title,'修订稿');
+  const first=send('version-diff',{id:saved.id,seq:versions[0].seq});
+  assert.equal(first.before,null);
+  assert.equal(first.after.body,'第一版正文。');
+  assert.throws(()=>send('version-diff',{id:saved.id,seq:999999}),/版本不存在/);
+  assert.throws(()=>send('version-diff',{id:saved.id,seq:'bad'}),/版本编号无效/);
+  assert.throws(()=>send('version-diff',{id:saved.id,seq:versions[0].seq},'writer'),/无权/);
+});
+
+test('整改送达记录：状态计算与按权限过滤', async t => {
+  const server=await startServer({port:0});
+  t.after(()=>server.close());
+  const db=server.service.store.db;
+  const {dispatch}=require('../src/local-checks.cjs');
+  const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+  const calls=[];
+  t.mock.method(require('../src/writing-push.cjs'),'notify',async(_db,[actor])=>{calls.push(actor);return false;});
+  db.prepare('INSERT INTO writing_push VALUES (?,?,?)').run('writer','writer','{}');
+  db.prepare("INSERT INTO review_actions(id,owner,assignee,due,state,label) VALUES ('t1','owner','writer',?,'待整改','核对金额')").run(today);
+  await dispatch(db);
+  assert.deepEqual(calls,['writer']);
+  const list=(actor,admin=false)=>handle(server.service,{actor,role:admin?'管理员':'员工'}, {listUsers:()=>[]}, {action:'list'}, Error);
+  const writer=list('writer');
+  assert.equal(writer.deliveries.length,1);
+  assert.equal(writer.deliveries[0].status,'重试等待中');
+  assert.equal(writer.deliveries[0].subscribed,true);
+  assert.equal(writer.deliveries[0].label,'核对金额');
+  assert.equal(writer.tasks.length,1);
+  const owner=list('owner');
+  assert.equal(owner.deliveries.length,1);
+  const outsider=list('other');
+  assert.equal(outsider.deliveries.length,0);
+  assert.equal(outsider.tasks.length,0);
+  assert.equal(typeof writer.push.configured,'boolean');
+  assert.equal(typeof writer.push.reminders,'boolean');
+  const admin=list('admin',true);
+  assert.equal(admin.deliveries.length,1);
+});

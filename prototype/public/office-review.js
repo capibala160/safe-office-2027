@@ -172,7 +172,7 @@
     dialog.innerHTML = '<div class="spread"><h2>智能审查中心</h2><button class="btn ghost" data-close>关闭</button></div>' +
       '<details open><summary>技能中心 · 选择审查范围</summary><div class="w-actions" data-roles></div>' +
       '<div class="w-actions"><button class="btn ghost small" data-save>保存为本稿方案</button><button class="btn ghost small" data-all>全选角色</button></div></details>' +
-      '<details><summary>知识中心 · 已授权资料</summary><p>选中的资料用于本地字段对照。原稿引用自动加入检查。</p><div data-docs></div></details>' +
+      '<details><summary>知识中心 · 已授权资料</summary><div data-recommendations></div><p>选中的资料用于本地字段对照。原稿引用自动加入检查。</p><div data-docs></div></details>' +
       '<div class="w-actions"><button class="btn ghost" data-ai>模型联合审查</button></div>' +
       '<div class="w-actions"><button class="btn" data-run>重新审查</button>' +
       '<select class="input" aria-label="风险筛选"><option>全部</option><option>高</option><option>待核实</option><option>低</option><option>提示</option></select>' +
@@ -311,13 +311,15 @@
       if (id !== runId || !dialog.isConnected) return;
       skipped = docs.filter(doc => !doc).length;
       const searchable = snapshot.split('\n').map(line => line.startsWith('![图片') && line.includes('](data:image/') ? ' '.repeat(line.length) : line).join('\n');
+      const recommendations = find('[data-recommendations]');
+      recommendations.replaceChildren();
       const local = await review(searchable, selected, docs.filter(Boolean));
       if (id !== runId) return;
       if (snapshot.trim()) {
         try {
           const [center, evidence] = await Promise.all([
             window.API.post('/api/writing/center',{action:'list'}),
-            window.API.post('/api/writing/center',{action:'search',query:snapshot.slice(0,200000)}),
+            window.API.post('/api/writing/center',{action:'search',query:searchable.slice(0,200000)}),
           ]);
           if (id !== runId) return;
           const latest = new Set();
@@ -329,6 +331,13 @@
               role:'共享技能',issue:skill.name+' v'+skill.version,basis:skill.advice,risk:'待核实'});
           }
           const matching = evidence.hits.slice(0,3);
+          if (evidence.engine==='bge-small-zh-v1.5') {
+            for (const hit of matching.filter(entry=>entry.semantic)) {
+              const paragraph = document.createElement('p');
+              paragraph.textContent = '语义推荐 · '+hit.title+' v'+hit.revision+' 第 '+hit.line+' 行第 '+(hit.offset+1)+' 列 · '+hit.quote;
+              recommendations.append(paragraph);
+            }
+          }
           for (const item of local) {
             const hit = matching.find(entry=>entry.quote.includes(item.quote));
             if (hit) {

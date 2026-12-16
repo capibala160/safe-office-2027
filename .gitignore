@@ -10,6 +10,7 @@ prototype/data/
 prototype/backups/
 # 本地模型/邮箱配置（含密钥，绝不入库）
 prototype/config.env
+prototype/models/bge-small-zh-v1.5/
 
 # WS63 协议测试产物
 ws63/test_protocol

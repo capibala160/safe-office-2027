@@ -556,6 +556,10 @@ test('审查工作台：登记结果、统计、返回原稿复审', { timeout: 
   await page.locator('.review-center details details summary').last().click();
   await page.getByText('查看时间线',{exact:true}).click();
   await page.locator('.review-center p').filter({hasText:'起草 · SHA-256'}).waitFor();
+  await page.getByRole('button',{name:'修改前后对比'}).first().click();
+  await page.locator('.review-center .diff').waitFor();
+  await page.getByRole('button',{name:'历史版本',exact:true}).click();
+  await page.locator('.review-center').getByText(/历史版本 \d+ 个/).waitFor();
   await page.locator('[data-drafts] a').first().click();
   await page.locator('.office-review').waitFor();
 });

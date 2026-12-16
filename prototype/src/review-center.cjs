@@ -48,31 +48,69 @@ function embed(text,vectors) {
   return length ? sum.map(value=>value/length) : [];
 }
 
-/** @param {string} query @param {any[]} documents @param {Map<string,number[]>} [vectors] */
-function search(query,documents,vectors=loadVectors()) {
-  const wanted = terms(query);
-  const queryVector = vectors ? embed(query,vectors) : [];
-  const hits = [];
+/** @param {any[]} documents @param {number} size */
+function segments(documents,size) {
+  const rows = [];
   for (const doc of documents) {
     let line = 0;
     for (const full of doc.body.split('\n')) {
       line++;
-      for(let offset=0;offset<full.length;offset+=700){
-      const paragraph=full.slice(offset,offset+800);
-      if (!paragraph.trim()) continue;
-      const words = terms(paragraph.slice(0,1200));
-      let shared = 0;
-      for (const word of words) if (wanted.has(word)) shared++;
-      const lexical = shared ? shared/Math.sqrt(words.size*wanted.size) : 0;
-      const semantic = vectors && queryVector.length ? embed(paragraph,vectors)
-        .reduce((sum,value,index)=>sum+value*queryVector[index],0) : 0;
-      const score = semantic>=0.65 ? Math.max(lexical,0.8*semantic+0.2*lexical) : lexical;
-      if (score) hits.push({ title:doc.title, doc:doc.doc, revision:doc.revision, category:doc.category,
-        expires:doc.expires, line, quote:paragraph, offset,score,semantic:semantic>=0.65 });
+      for(let offset=0;offset<full.length;offset+=size*7/8){
+        const quote=full.slice(offset,offset+size);
+        if (quote.trim()) rows.push({title:doc.title,doc:doc.doc,revision:doc.revision,
+          category:doc.category,expires:doc.expires,line,quote,offset});
+        if (offset+size>=full.length) break;
       }
     }
   }
+  return rows;
+}
+
+/** @param {string} query @param {any[]} rows @param {Map<string,number[]> | undefined} vectors
+ * @param {number[]} [scores] */
+function rank(query,rows,vectors,scores) {
+  const wanted = terms(query);
+  const queryVector = vectors ? embed(query,vectors) : [];
+  const hits = [];
+  for (const [index,row] of rows.entries()) {
+    const words = terms(row.quote);
+    let shared = 0;
+    for (const word of words) if (wanted.has(word)) shared++;
+    const lexical = shared ? shared/Math.sqrt(words.size*wanted.size) : 0;
+    let similarity = 0;
+    if (scores) {
+      const title = scores[index*2];
+      const body = scores[index*2+1];
+      similarity = Math.max(body,0.85*title+0.15*body);
+    } else if (vectors && queryVector.length) {
+      similarity = embed(row.quote,vectors).reduce((sum,value,i)=>sum+value*queryVector[i],0);
+    }
+    const semantic = similarity >= (scores ? 0.42 : 0.65);
+    const score = semantic ? Math.max(lexical,0.8*similarity+0.2*lexical) : lexical;
+    if (score) hits.push({...row,score,semantic});
+  }
   return hits.sort((a,b) => b.score-a.score).slice(0,12);
+}
+
+/** @param {string} query @param {any[]} documents @param {Map<string,number[]>} [vectors] */
+function search(query,documents,vectors=loadVectors()) {
+  return rank(query,segments(documents,800),vectors);
+}
+
+/** @param {string} query @param {any[]} documents */
+async function retrieve(query,documents) {
+  const bge = require('./bge.cjs');
+  if (!documents.length) return {hits:[],engine:'empty'};
+  if (bge.available) {
+    const rows = segments(documents,384);
+    try {
+      const scores = await bge.score(query,rows.flatMap(row=>[row.title.slice(0,384),row.quote]));
+      return {hits:rank(query,rows,undefined,scores),engine:'bge-small-zh-v1.5'};
+    } catch {
+      console.warn('BGE 检索暂不可用，已切换到本地词语检索');
+    }
+  }
+  return {hits:search(query,documents),engine:'fallback'};
 }
 
 /** @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType */
@@ -115,6 +153,9 @@ function handle(service, context, auth, input, ErrorType) {
   }
   if (['queue','enqueue','pause','resume','cancel'].includes(input.action)) {
     return {jobs:require('./local-checks.cjs').queue(db,actor,input)};
+  }
+  if (['bg-enqueue','bg-jobs','bg-pause','bg-resume','bg-cancel'].includes(input.action)) {
+    return require('./review-jobs.cjs').handle(db,actor,admin,input,ErrorType);
   }
   if (input.action === 'list') {
     const tasks = db.prepare('SELECT * FROM review_actions WHERE owner=? OR assignee=? OR ?=1 ORDER BY due').all(actor,actor,Number(admin));
@@ -159,7 +200,12 @@ function handle(service, context, auth, input, ErrorType) {
     for(const task of tasks){
       if(task.state!=='已关闭' && task.due<=today)task.alert=task.due<today?'逾期升级':'今日到期';
     }
-    return { actor,admin,skills,tasks,heat:[...heat.values()],closures:[...closures.values()].sort((a,b)=>a.date.localeCompare(b.date)),days:[...days.values()],stats:[...stats.values()], users:users.filter((/** @type {any} */ u) =>
+    const { deliveries,notices } = require('./local-checks.cjs');
+    const push = require('./writing-push.cjs');
+    return { actor,admin,skills,tasks,heat:[...heat.values()],closures:[...closures.values()].sort((a,b)=>a.date.localeCompare(b.date)),days:[...days.values()],stats:[...stats.values()],
+      deliveries:deliveries(db,actor,admin), notices:notices(db,actor,admin),
+      push:{ configured:!!push.config(), reminders:process.env.SAFE_OFFICE_REVIEW_REMINDERS==='1' },
+      users:users.filter((/** @type {any} */ u) =>
       ['管理员','员工'].includes(u.role)).map((/** @type {any} */ u)=>u.username) };
   }
   if (input.action === 'search') {
@@ -170,7 +216,19 @@ function handle(service, context, auth, input, ErrorType) {
       const file = service.getDocument(row.doc,context);
       if (file.body && !file.tainted && file.level!=='机密' && file.documentHash===row.digest) docs.push({...row,title:file.title,body:file.body});
     }
-    return {hits:search(required(input.query,200000),docs)};
+    return retrieve(required(input.query,200000),docs).then(result=>{
+      // Access or policy revisions can change while the worker is encoding.
+      const current = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
+      const lookup=db.prepare('SELECT digest,revision,expires FROM office_standards WHERE doc=?');
+      result.hits=result.hits.filter(hit=>{
+        if (!current.has(hit.doc)) return false;
+        const standard=lookup.get(hit.doc);
+        if (!standard || standard.revision!==hit.revision || standard.expires<new Date().toISOString().slice(0,10)) return false;
+        const file=service.getDocument(hit.doc,context);
+        return file.body && !file.tainted && file.level!=='机密' && file.documentHash===standard.digest;
+      });
+      return result;
+    });
   }
   if (input.action === 'publish') {
     if (!admin) throw new ErrorType('FORBIDDEN','限管理员发布',403);
@@ -192,7 +250,10 @@ function handle(service, context, auth, input, ErrorType) {
   const series = row.series;
   const history = db.prepare('SELECT c.id,c.created,c.total,c.pending,c.operation,c.digest FROM office_checks c JOIN office_check_detail d ON c.id=d.id WHERE d.series=? AND c.actor=? ORDER BY c.rowid').all(series,row.actor);
   const timeline = () => {
-    const log = db.prepare('SELECT actor,action,note,created FROM review_events WHERE series=? AND owner=? ORDER BY seq').all(series,row.actor);
+    const log = db.prepare(`SELECT e.seq,e.actor,e.action,e.note,e.created,
+      CASE WHEN v.body IS NOT NULL THEN 1 ELSE 0 END AS snapshot
+      FROM review_events e LEFT JOIN review_versions v ON v.seq=e.seq
+      WHERE e.series=? AND e.owner=? ORDER BY e.seq`).all(series,row.actor);
     for (const check of history) {
       log.push({actor:row.actor,action:'登记复审',note:check.id+' · 待处理 '+check.pending,created:check.created});
       if (check.operation) {
@@ -212,6 +273,31 @@ function handle(service, context, auth, input, ErrorType) {
     return log.sort((/** @type {any} */ a,/** @type {any} */ b)=>a.created.localeCompare(b.created));
   };
   if (input.action==='timeline') return {series,events:timeline()};
+  if (input.action==='versions') {
+    const versions = db.prepare(`SELECT e.seq,e.action,e.note,e.created,v.title,v.digest,
+        CASE WHEN v.body IS NOT NULL THEN 1 ELSE 0 END AS snapshot
+      FROM review_events e LEFT JOIN review_versions v ON v.seq=e.seq
+      WHERE e.owner=? AND e.series=? AND e.action IN ('起草','修改文稿') ORDER BY e.seq`).all(row.actor,series);
+    return {series,versions};
+  }
+  if (input.action==='version-diff') {
+    const seq = Number(input.seq);
+    if (!Number.isSafeInteger(seq)) fail('版本编号无效');
+    const target = db.prepare(`SELECT e.seq,e.action,e.created,v.title,v.body,v.digest
+      FROM review_events e LEFT JOIN review_versions v ON v.seq=e.seq
+      WHERE e.seq=? AND e.owner=? AND e.series=?`).get(seq,row.actor,series);
+    if (!target) fail('版本不存在');
+    if (typeof target.body !== 'string') fail('该记录未保存快照（历史版本无法补录）');
+    const previous = db.prepare(`SELECT e.seq,v.title,v.body FROM review_events e
+      LEFT JOIN review_versions v ON v.seq=e.seq
+      WHERE e.owner=? AND e.series=? AND e.seq<? AND e.action IN ('起草','修改文稿')
+      ORDER BY e.seq DESC LIMIT 1`).get(row.actor,series,seq);
+    const before = previous && typeof previous.body === 'string'
+      ? { seq: previous.seq, title: previous.title || '', body: previous.body } : null;
+    return { series, seq: target.seq, action: target.action, created: target.created, digest: target.digest,
+      before, after: { title: target.title || '', body: target.body },
+      previousWithoutSnapshot: !!previous && !before };
+  }
   if (!actor) fail('请登录后操作');
   if (input.action==='seal') {
     if (!admin || row.pending || history.at(-1).id!==row.id) fail('请管理员选择已完成的最新复审记录');
