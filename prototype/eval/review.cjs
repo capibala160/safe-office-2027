@@ -18,7 +18,14 @@ function metrics(rows,field) {
     else tn++;
   }
   return {count:rows.length,tp,tn,fp,fn,accuracy:rows.length?(tp+tn)/rows.length:null,
-    falsePositiveRate:tn+fp?fp/(tn+fp):null,recall:tp+fn?tp/(tp+fn):null};
+    falsePositiveRate:tn+fp?fp/(tn+fp):null,falseNegativeRate:tp+fn?fn/(tp+fn):null,
+    recall:tp+fn?tp/(tp+fn):null};
+}
+
+function summarize(rows) {
+  const disagreements=rows.filter(row=>row.primary!==row.secondary);
+  return {primary:metrics(rows,'primary'),secondary:metrics(rows,'secondary'),
+    adjudicated:metrics(rows,'adjudicated'),disputes:metrics(disagreements,'adjudicated')};
 }
 
 async function main() {
@@ -26,9 +33,7 @@ async function main() {
   if(path) {
     const rows=JSON.parse(fs.readFileSync(path,'utf8'));
     if(!Array.isArray(rows) || !rows.length) throw new Error('需要非空标注数组');
-    const disagreements=rows.filter(row=>row.primary!==row.secondary);
-    return {primary:metrics(rows,'primary'),secondary:metrics(rows,'secondary'),
-      adjudicated:metrics(rows,'adjudicated'),disputes:metrics(disagreements,'adjudicated')};
+    return summarize(rows);
   }
   const rows=[];
   for(let i=1;i<=200;i++) {
@@ -47,4 +52,5 @@ async function main() {
   return {syntheticLocalRules:metrics(rows,'flagged')};
 }
 
-main().then(result=>console.log(JSON.stringify(result,null,2)));
+if (require.main===module) main().then(result=>console.log(JSON.stringify(result,null,2)));
+module.exports={summarize};

@@ -56,12 +56,13 @@ test('后台双模型会审：一致采纳、单模型争议按本地规则自�
   assert.deepEqual(job.models, ['主模型', '复核模型']);
   assert.equal(job.result.stats.agreed, 1);
   assert.equal(job.result.stats.dismissed, 1);
+  assert.equal(job.result.stats.pendingReview, 1);
   assert.equal(job.result.stats.disputes, 1);
   assert.equal(job.result.findings.length, 1);
   assert.equal(job.result.findings[0].issue, '双模型一致建议复核');
   assert.match(job.result.findings[0].basis, /复核模型：付款日期是哪天？/);
   assert.equal(job.result.disputes[0].quote, '合同金额：300元');
-  assert.match(job.result.disputes[0].resolution, /自动忽略/);
+  assert.match(job.result.disputes[0].resolution, /待人工复核/);
   assert.equal(job.result.local.length, 1);
   db.close();
 });
@@ -128,4 +129,27 @@ test('后台会审：暂停/恢复/取消与模型失败重试上限', async () 
   assert.equal(current.state, '失败');
   assert.ok(current.attempts >= 3);
   db.close();
+});
+
+test('后台会审：引文范围不同但重叠视为同一问题，单侧意见保留人工复核', async () => {
+  const db = setup('因产品质量问题退货时，全部退货运费由卖方承担。');
+  enqueue(db, ['法务']);
+  const primary = async () => JSON.stringify([{ quote: '因产品质量问题退货时，全部退货运费由卖方承担。', question: '退货运费由哪方承担？' }]);
+  const secondary = async () => JSON.stringify([{ quote: '全部退货运费由卖方承担', question: '谁来承担退货运费？' }]);
+  const job = await run(db, primary, secondary);
+  assert.equal(job.state, '完成');
+  assert.equal(job.result.stats.agreed, 1);
+  assert.equal(job.result.findings.length, 1);
+  assert.equal(job.result.findings[0].issue, '双模型一致建议复核');
+  assert.equal(job.result.disputes.length, 0);
+  db.close();
+  const db2 = setup('因产品质量问题退货时，全部退货运费由卖方承担。');
+  enqueue(db2, ['法务']);
+  const p2 = async () => JSON.stringify([{ quote: '全部退货运费由卖方承担', question: '谁来承担退货运费？' }]);
+  const s2 = async () => JSON.stringify([]);
+  const job2 = await run(db2, p2, s2);
+  assert.equal(job2.result.findings.length, 0);
+  assert.equal(job2.result.disputes.length, 1);
+  assert.match(job2.result.disputes[0].resolution, /待人工复核/);
+  db2.close();
 });

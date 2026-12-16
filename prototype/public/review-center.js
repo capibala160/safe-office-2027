@@ -187,7 +187,7 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     label.append(role);
     bgChoices.push(box);
   }
-  el(bg,'p',desk.second?'主模型 + 复核模型后台执行；仅单模型提出且本地规则未命中的争议自动忽略并留痕。':'未配置独立复核模型，将仅用主模型后台执行。');
+  el(bg,'p',desk.second?'主模型 + 复核模型后台执行；两侧引文重叠视为同一问题一致采纳，未被采纳的单侧意见保留人工复核。':'未配置独立复核模型，将仅用主模型后台执行。');
   const bgLog=el(bg,'div');
   let bgTimer;
   async function refreshBg(){
@@ -209,10 +209,10 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       if(job.error)el(row,'p','错误：'+job.error);
       if(job.result){
         const s=job.result.stats;
-        el(row,'p','意见 '+s.findings+' 项 · 双模型一致 '+s.agreed+' · 争议采纳 '+s.adoptedByLocal+' · 自动忽略 '+s.dismissed+' · 本地规则 '+s.local);
+        el(row,'p','意见 '+s.findings+' 项 · 双模型一致 '+s.agreed+' · 争议采纳 '+s.adoptedByLocal+' · 待人工复核 '+(s.pendingReview??s.dismissed??0)+' · 本地规则 '+s.local);
         for(const f of job.result.findings)el(row,'p',f.risk+' · '+f.role+' · 第 '+f.line+' 行 · '+f.issue+' · '+f.quote+' — '+f.basis);
         if(job.result.disputes.length){
-          el(row,'p','争议自动裁决：');
+          el(row,'p','争议与待人工复核：');
           for(const d of job.result.disputes)el(row,'p',d.line+' 行 · '+d.quote+' · '+d.proposedBy+'：'+d.question+' → '+d.resolution);
         }
       }
