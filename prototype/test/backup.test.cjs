@@ -134,6 +134,7 @@ test('智能写作：并发保存仅一个版本生效，重启后旧版本请�
 function seedData(dir) {
   fs.mkdirSync(path.join(dir, 'audit-archive'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'keys'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'pdf-sign'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'demo'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'operations.db'), 'ops', 'utf8');
   fs.writeFileSync(path.join(dir, 'documents.db'), 'docs', 'utf8');
@@ -142,6 +143,7 @@ function seedData(dir) {
   fs.writeFileSync(path.join(dir, 'audit.jsonl.head'), '{}', 'utf8');
   fs.writeFileSync(path.join(dir, 'audit-archive', 'audit-1.jsonl'), 'old', 'utf8');
   fs.writeFileSync(path.join(dir, 'keys', 'audit-public.pem'), 'pub', 'utf8');
+  fs.writeFileSync(path.join(dir, 'pdf-sign', 'leaf.pem'), 'cert', 'utf8');
   fs.writeFileSync(path.join(dir, 'demo', 'users.json'), 'demo', 'utf8');
   fs.writeFileSync(path.join(dir, 'initial-users.txt'), 'alice:password', 'utf8');
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'not in scope', 'utf8');
@@ -200,6 +202,7 @@ test('备份：收录数据文件，排除明文初始密码与 demo（默认）
   assert.ok(names.includes('audit.jsonl.head'));
   assert.ok(names.includes('audit-archive/audit-1.jsonl'));
   assert.ok(names.includes('keys/audit-public.pem'));
+  assert.ok(names.includes('pdf-sign/leaf.pem'));
   assert.ok(!names.includes('initial-users.txt'));
   assert.ok(!names.includes('demo/users.json'));
   assert.ok(!names.includes('notes.txt'));

@@ -447,7 +447,8 @@ function addCatalogAcroForm(dict, widgetId) {
   if (/\/AcroForm\s*<</.test(dict)) {
     return dict.replace(/\/AcroForm\s*<</, '/AcroForm << /Fields [' + reference + '] /SigFlags 3 ');
   }
-  return dict.slice(0, -2) + ' /AcroForm << /Fields [' + reference + '] /SigFlags 3 >> >>';
+  return dict.slice(0, -2) + ' /AcroForm << /Fields [' + reference + '] /SigFlags 3 ' +
+    '/DR <</Font <</Helv <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>>>>> /DA (/Helv 0 Tf 0 g) >> >>';
 }
 
 /** @param {Buffer} input
@@ -499,7 +500,7 @@ function signPdf(input, options) {
     '/ByteRange ' + rangeDummy + '\n/Contents <' + zeroHex + '>\n' +
     '/Name ' + pdfString(name) + '\n/M (' + pdfDate(now) + ')\n' +
     '/Reason ' + pdfString(options.reason || '') + '\n/Location ' + pdfString(options.location || '') + '\n>>\nendobj\n';
-  const widgetObject = widgetId + ' 0 obj\n<<\n/Type /Annot /Subtype /Widget /FT /Sig /T ' +
+  const widgetObject = widgetId + ' 0 obj\n<<\n/Type /Annot /Subtype /Widget /FT /Sig /DA (/Helv 0 Tf 0 g) /T ' +
     pdfString('SafeOfficeSignature' + sigId) + ' /F 132\n/Rect [330 42 560 96]\n/P ' + pageId + ' ' + pageGen + ' R\n/V ' + sigId + ' 0 R\n>>\nendobj\n';
   const pageObject = pageId + ' ' + pageGen + ' obj\n' + pageDict + '\nendobj\n';
   const catalogObject = rootId + ' ' + rootGen + ' obj\n' + catalogDict + '\nendobj\n';

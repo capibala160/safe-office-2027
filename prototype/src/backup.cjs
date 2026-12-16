@@ -15,7 +15,7 @@ const crypto = require('node:crypto');
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
 const TOP_FILE = /\.(?:db|db-wal|db-shm|json|jsonl|head|tenants)$/i;
 const EXCLUDED_NAMES = new Set(['initial-users.txt', 'config.env']);
-const INCLUDED_DIRS = ['audit-archive', 'keys', 'calendar', 'print'];
+const INCLUDED_DIRS = ['audit-archive', 'keys', 'calendar', 'print', 'pdf-sign'];
 
 function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
