@@ -4,6 +4,26 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { review } = require('../public/office-review.js');
 
+test('裁决依据引文和问题语义，区分同一句中的金额及日期问题',()=>{
+  const {sameIssue}=require('../public/office-review.js');
+  const money={start:0,quote:'货款总额与交货期限',kind:'计算',question:'合计金额有误？'};
+  assert.equal(sameIssue(money,{...money,kind:'日期',question:'交付时间是否超期？'}),false);
+  assert.equal(sameIssue(money,{...money,kind:'矛盾',question:'总额与金额不符？'}),true);
+  assert.equal(sameIssue(money,{...money,start:20}),false);
+});
+
+test('双重编码的建议仍校验引文，润色建议单列，禁止补写法规依据',()=>{
+  const {validate}=require('../src/review-opinions.cjs');
+  const quote='该批次无需退货，无须办理退货。';
+  const item={quote,kind:'文字',question:'语义重复，是否合并？'};
+  const result=validate(quote,JSON.stringify([JSON.stringify(item),
+    {quote,question:'依据《虚构条例》认定无效。'},{...item,quote:'不存在的引文'}]));
+  const items=JSON.parse(result.reply);
+  assert.equal(items.length,2);
+  assert.equal(items[0].advisory,true);
+  assert.doesNotMatch(items[1].question,/虚构条例/);
+});
+
 test('智能审查定位、金额复算、角色选择及否定语气', async () => {
   const body = '请请核实。\n1200元+800元=2500元。尚未付款。审批通过后执行。';
   const issues = await review(body, ['财务', '公文规范', '合规']);

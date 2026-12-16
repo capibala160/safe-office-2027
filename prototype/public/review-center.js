@@ -211,6 +211,7 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
         const s=job.result.stats;
         el(row,'p','意见 '+s.findings+' 项 · 双模型一致 '+s.agreed+' · 争议采纳 '+s.adoptedByLocal+' · 待人工复核 '+(s.pendingReview??s.dismissed??0)+' · 本地规则 '+s.local);
         for(const f of job.result.findings)el(row,'p',f.risk+' · '+f.role+' · 第 '+f.line+' 行 · '+f.issue+' · '+f.quote+' — '+f.basis);
+        for(const f of job.result.suggestions || [])el(row,'p','文字建议 · '+f.model+' · '+f.quote+' — '+f.question);
         if(job.result.disputes.length){
           el(row,'p','争议与待人工复核：');
           for(const d of job.result.disputes)el(row,'p',d.line+' 行 · '+d.quote+' · '+d.proposedBy+'：'+d.question+' → '+d.resolution);
