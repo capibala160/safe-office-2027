@@ -2,16 +2,29 @@
 
 const crypto = require('node:crypto');
 
-function terms(/** @type {string} */ text) {
-  const normalized = text.normalize('NFKC').toLowerCase().replace(/支付|付费|结算|打款/g,'付款')
+/** 词法归一化：同义词替换、大小写与空白归一。 @param {string} text */
+function normalize(text) {
+  return text.normalize('NFKC').toLowerCase().replace(/支付|付费|结算|打款/g,'付款')
     .replace(/报销|差旅费|开支/g,'费用').replace(/批准|核准|审核/g,'审批')
     .replace(/离职|离岗|解除劳动关系/g,'离职').replace(/合同解除|终止合同|解约/g,'解约')
     .replace(/保密|涉密|机密信息/g,'保密').replace(/逾期|超期|超过期限/g,'逾期')
     .replace(/违约金|滞纳金|罚息/g,'违约金').replace(/开票|发票|票据/g,'发票')
     .replace(/采购|购置/g,'购买').replace(/协议|契约/g,'合同').replace(/\s/g,'');
+}
+
+function terms(/** @type {string} */ text) {
+  const normalized = normalize(text);
   const set = new Set();
   for (let i = 1; i < normalized.length; i++) set.add(normalized.slice(i - 1,i + 1));
   return set;
+}
+
+/** 词法特征（缓存用）：归一化文本 + 去重二元组数。 @param {string} text */
+function lexical(text) {
+  const norm = normalize(text);
+  const set = new Set();
+  for (let i = 1; i < norm.length; i++) set.add(norm.slice(i - 1,i + 1));
+  return {norm, termCount: set.size};
 }
 
 // Optional local vocabulary: JSON object mapping Chinese terms to dense vectors.
@@ -70,13 +83,26 @@ function segments(documents,size) {
  * @param {number[]} [scores] */
 function rank(query,rows,vectors,scores) {
   const wanted = terms(query);
+  const wantedList = [...wanted];
   const queryVector = vectors ? embed(query,vectors) : [];
   const hits = [];
   for (const [index,row] of rows.entries()) {
-    const words = terms(row.quote);
     let shared = 0;
-    for (const word of words) if (wanted.has(word)) shared++;
-    const lexical = shared ? shared/Math.sqrt(words.size*wanted.size) : 0;
+    let wordsSize;
+    if (row.norm !== undefined) {
+      // 预计算词法特征：归一化文本 + 二元组数，避免每次查询重建整篇条款的 bigram Set。
+      wordsSize = row.termCount;
+      if (wantedList.length <= 300) {
+        for (const word of wantedList) if (row.norm.includes(word)) shared++;
+      } else {
+        for (const word of terms(row.quote)) if (wanted.has(word)) shared++;
+      }
+    } else {
+      const words = terms(row.quote);
+      wordsSize = words.size;
+      for (const word of words) if (wanted.has(word)) shared++;
+    }
+    const lexical = shared ? shared/Math.sqrt(wordsSize*wanted.size) : 0;
     let similarity = 0;
     if (scores) {
       const title = scores[index*2];
@@ -87,7 +113,8 @@ function rank(query,rows,vectors,scores) {
     }
     const semantic = similarity >= (scores ? 0.42 : 0.65);
     const score = semantic ? Math.max(lexical,0.8*similarity+0.2*lexical) : lexical;
-    if (score) hits.push({...row,score,semantic});
+    if (score) hits.push({title:row.title,doc:row.doc,revision:row.revision,category:row.category,
+      expires:row.expires,line:row.line,quote:row.quote,offset:row.offset,score,semantic});
   }
   return hits.sort((a,b) => b.score-a.score).slice(0,12);
 }
@@ -97,12 +124,49 @@ function search(query,documents,vectors=loadVectors()) {
   return rank(query,segments(documents,800),vectors);
 }
 
-/** @param {string} query @param {any[]} documents @param {any} db */
-async function retrieve(query,documents,db) {
+/** 制度库分段与词法特征缓存：键为 office_standards 的结构签名，制度发布/更新/删除后自动重建。
+ * 缓存只保存与制度版本绑定的文本分段；每次请求仍按当前账号可见范围与分类过滤。 */
+/** @type {WeakMap<object,{signature:string,docs:Map<string,{row:any,title:string,body:string,rows:any[]}>}>} */
+const corpora = new WeakMap();
+
+/** @param {any[]} standards */
+function corpusSignature(standards) {
+  const hash = crypto.createHash('sha256');
+  for (const row of standards) {
+    hash.update([row.doc,row.digest,row.revision,row.category,row.expires,row.editor].join('\u0001'));
+    hash.update('\u0002');
+  }
+  return standards.length + ':' + hash.digest('hex');
+}
+
+/** @param {any} service @param {any[]} standards */
+function buildCorpus(service,standards) {
+  const {fingerprint} = require('./bge-index.cjs');
+  const docs = new Map();
+  for (const row of standards) {
+    let file;
+    try { file = service.getDocument(row.doc,{actor:row.editor,role:'管理员'}); }
+    catch (error) {
+      if (/** @type {any} */(error).code === 'NOT_FOUND') continue;
+      throw error;
+    }
+    if (!file?.body || file.deleted || file.tainted || file.level==='机密' || file.documentHash!==row.digest) continue;
+    const title = file.title;
+    const titleHash = fingerprint(title.slice(0,384));
+    const rows = segments([{doc:row.doc,title,body:file.body,revision:row.revision,category:row.category,expires:row.expires}],384)
+      .map((/** @type {any} */ segment) => ({...segment,hash:fingerprint(segment.quote),titleHash,...lexical(segment.quote)}));
+    docs.set(row.doc,{row,title,body:file.body,rows});
+  }
+  return docs;
+}
+
+/** @param {string} query @param {any[]} entries @param {any} db */
+async function retrieve(query,entries,db) {
   const bge = require('./bge.cjs');
-  if (!documents.length) return {hits:[],engine:'empty'};
+  if (!entries.length) return {hits:[],engine:'empty'};
   if (bge.available) {
-    const rows = segments(documents,384);
+    const rows = [];
+    for (const entry of entries) for (const row of entry.rows) rows.push(row);
     try {
       const {scores,missing} = await require('./bge-index.cjs').score(db,query,rows);
       return {hits:rank(query,rows,undefined,scores),engine:'bge-small-zh-v1.5',missing};
@@ -110,7 +174,7 @@ async function retrieve(query,documents,db) {
       console.warn('BGE 检索暂不可用，已切换到本地词语检索');
     }
   }
-  return {hits:search(query,documents),engine:'fallback'};
+  return {hits:search(query,entries.map(entry=>({...entry.row,title:entry.title,body:entry.body}))),engine:'fallback'};
 }
 
 /** @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType */
@@ -208,7 +272,7 @@ function handle(service, context, auth, input, ErrorType) {
       users:users.filter((/** @type {any} */ u) =>
       ['管理员','员工'].includes(u.role)).map((/** @type {any} */ u)=>u.username) };
   }
-  if (['index-status','index-pause','index-resume','index-retry'].includes(input.action)) {
+  if (['index-status','index-pause','index-resume','index-retry','index-check','index-rebuild'].includes(input.action)) {
     if (!admin) throw new ErrorType('FORBIDDEN','限管理员管理向量索引',403);
     const indexer=require('./bge-index.cjs');
     if (input.action==='index-retry') {
@@ -218,17 +282,34 @@ function handle(service, context, auth, input, ErrorType) {
     if (input.action==='index-pause' || input.action==='index-resume') {
       db.prepare('UPDATE bge_control SET paused=?').run(Number(input.action==='index-pause'));
     }
+    if (input.action==='index-check') {
+      const report=indexer.check(service);
+      service.auditAction(actor,'检查知识库向量索引',{ok:report.ok,segments:report.segments,documents:report.documents});
+      return {index:indexer.status(db),check:report};
+    }
+    if (input.action==='index-rebuild') {
+      const result=indexer.rebuild(service,{mode:input.mode});
+      service.auditAction(actor,'重建知识库向量索引',{mode:result.mode,repaired:result.repaired,retried:result.retried,reset:result.reset});
+      return {index:result.status,rebuild:{mode:result.mode,repaired:result.repaired,retried:result.retried,reset:result.reset}};
+    }
     return {index:indexer.status(db)};
   }
   if (input.action === 'search') {
     const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
-    const docs = [];
-    for (const row of db.prepare('SELECT * FROM office_standards WHERE expires>=?').all(day)) {
-      if (!visible.has(row.doc) || (input.category && input.category!==row.category)) continue;
-      const file = service.getDocument(row.doc,context);
-      if (file.body && !file.tainted && file.level!=='机密' && file.documentHash===row.digest) docs.push({...row,title:file.title,body:file.body});
+    const standards = db.prepare('SELECT * FROM office_standards WHERE expires>=?').all(day);
+    const signature = corpusSignature(standards);
+    let corpus = corpora.get(db);
+    if (!corpus || corpus.signature !== signature) {
+      corpus = {signature,docs:buildCorpus(service,standards)};
+      corpora.set(db,corpus);
     }
-    return retrieve(required(input.query,200000),docs,db).then(result=>{
+    const entries = [];
+    for (const row of standards) {
+      if (!visible.has(row.doc) || (input.category && input.category!==row.category)) continue;
+      const entry = corpus.docs.get(row.doc);
+      if (entry) entries.push(entry);
+    }
+    return retrieve(required(input.query,200000),entries,db).then(result=>{
       // Access or policy revisions can change while the worker is encoding.
       const current = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
       const lookup=db.prepare('SELECT digest,revision,expires FROM office_standards WHERE doc=?');

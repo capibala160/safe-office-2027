@@ -57,6 +57,16 @@ class OperationStore {
       );
       CREATE INDEX IF NOT EXISTS bge_pending ON bge_segments(due,doc)
         WHERE vector IS NULL AND attempts<3;
+      CREATE TABLE IF NOT EXISTS bge_revision (
+        id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT OR IGNORE INTO bge_revision(id) VALUES (1);
+      CREATE TRIGGER IF NOT EXISTS bge_segments_insert AFTER INSERT ON bge_segments
+      BEGIN UPDATE bge_revision SET version=version+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS bge_segments_update AFTER UPDATE ON bge_segments
+      BEGIN UPDATE bge_revision SET version=version+1 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS bge_segments_delete AFTER DELETE ON bge_segments
+      BEGIN UPDATE bge_revision SET version=version+1 WHERE id=1; END;
       CREATE TABLE IF NOT EXISTS writing_templates (
         id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
         body TEXT NOT NULL, version INTEGER NOT NULL

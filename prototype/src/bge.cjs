@@ -86,7 +86,8 @@ async function score(query,passages) {
 /** @param {string} query */
 async function encodeQuery(query) {
   if (!available()) throw new Error('BGE 本地模型不可用或可用内存不足');
-  if (pending>=16) throw new Error('本地推理队列已满');
+  // 交互式查询编码约 20ms/条：允许短时突发排队（最多 64 条），超过后才拒绝并降级为词语检索。
+  if (pending>=64) throw new Error('本地推理队列已满');
   pending++;
   const result = queue.then(()=>run(query,[],true));
   queue = result.then(()=>{},()=>{});

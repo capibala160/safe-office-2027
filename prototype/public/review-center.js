@@ -106,17 +106,36 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     const meter=el(panel,'progress');
     const detail=el(panel,'p');
     detail.setAttribute('role','status');
+    const usage=el(panel,'p');
+    const checkReport=el(panel,'p');
+    checkReport.setAttribute('role','status');
+    const mb=bytes=>bytes==null?'不可用':(bytes/1048576).toFixed(1)+' MB';
     let timer;
-    async function update(action='index-status') {
-      clearTimeout(timer);
-      const {index}=await api(action);
-      if (!panel.isConnected) return;
+    function draw(index) {
       meter.max=index.total || 1;
       meter.value=index.ready;
       const phase=index.paused?'已暂停':!index.available?'模型不可用或内存不足':index.failed?'有失败任务':
         index.ready===index.total?'索引就绪':index.running?'正在生成':'等待处理';
       detail.textContent=phase+' · '+index.documents+' 篇 · 向量 '+index.ready+'/'+index.total+
         ' · 重试中 '+index.retrying+' · 失败 '+index.failed;
+      if (index.storage) usage.textContent='数据库 '+mb(index.storage.databaseBytes)+' · 向量 '+mb(index.storage.vectorBytes)+
+        ' · 磁盘剩余 '+mb(index.storage.freeBytes);
+    }
+    async function update(action='index-status',fields={}) {
+      clearTimeout(timer);
+      const response=await api(action,fields);
+      if (!panel.isConnected) return;
+      draw(response.index);
+      if (action==='index-check') {
+        const check=response.check, s=check.segments;
+        checkReport.textContent=(check.ok?'完整性检查通过':'完整性检查发现问题')+' · '+check.documents+' 篇 · 预期 '+s.expected+
+          ' / 实际 '+s.present+' 段 · 就绪 '+s.ready+' · 待生成 '+s.pending+' · 失败 '+s.failed+
+          ' · 损坏 '+s.invalid+' · 孤儿 '+s.orphan+' · 过期 '+s.stale+' · 缺失 '+s.missing;
+      } else if (action==='index-rebuild') {
+        const r=response.rebuild;
+        checkReport.textContent='重建完成（'+(r.mode==='all'?'全量':'异常修复')+'）· 重置 '+r.reset+' 段（损坏 '+r.repaired+
+          ' · 失败重试 '+r.retried+'）';
+      }
       if (panel.open) timer=setTimeout(()=>update().catch(error=>{detail.textContent=error.message;}),3000);
     }
     panel.ontoggle=()=>{
@@ -126,6 +145,15 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     click(panel,'暂停索引',()=>update('index-pause'));
     click(panel,'继续索引',()=>update('index-resume'));
     click(panel,'重试失败任务',()=>update('index-retry'));
+    click(panel,'完整性检查',()=>update('index-check'));
+    click(panel,'异常重建',async()=>{
+      if (!window.confirm('将补齐缺失分段并重置损坏或失败的向量，确定执行异常重建？')) return;
+      await update('index-rebuild',{mode:'repair'});
+    });
+    click(panel,'全量重建',async()=>{
+      if (!window.confirm('将清空全部向量并重新生成，耗时较长，确定执行全量重建？')) return;
+      await update('index-rebuild',{mode:'all'});
+    });
   }
   const query=field(knowledge,'输入业务描述或条款关键词');
   const category=el(knowledge,'select');
