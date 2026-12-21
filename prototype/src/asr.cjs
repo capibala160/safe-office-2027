@@ -86,13 +86,14 @@ function buildPayload({ format, data, engine = '16k_zh' }) {
 }
 
 /**
- * @param {{ secretId?: string, secretKey?: string, region?: string, engine?: string, fetchImpl?: typeof fetch, now?: () => number }} [options]
+ * @param {{ secretId?: string, secretKey?: string, region?: string, engine?: string, endpoint?: string, fetchImpl?: typeof fetch, now?: () => number }} [options]
  */
 function createTencentAsr({
   secretId,
   secretKey,
   region = 'ap-guangzhou',
   engine = '16k_zh',
+  endpoint = '',
   fetchImpl = globalThis.fetch,
   now = () => Math.floor(Date.now() / 1000),
 } = {}) {
@@ -109,7 +110,7 @@ function createTencentAsr({
     const authorization = signTc3({ secretId: String(secretId), secretKey: String(secretKey), payload, timestamp });
     let response;
     try {
-      response = await fetchImpl(`https://${HOST}`, {
+      response = await fetchImpl(endpoint ? String(endpoint) : `https://${HOST}`, {
         method: 'POST',
         headers: {
           Authorization: authorization,
@@ -183,6 +184,7 @@ function createAsrFromEnv(env = process.env) {
     secretKey,
     region: String(env.TENCENT_ASR_REGION || 'ap-guangzhou'),
     engine: String(env.TENCENT_ASR_ENGINE || '16k_zh'),
+    endpoint: String(env.SAFE_OFFICE_ASR_ENDPOINT || '').trim(),
   });
 }
 

@@ -1,7 +1,8 @@
 'use strict';
 
-// 智能会议中心页面（v0.82）：会议管理、录制（录音/录像/录屏/上传）、转写与回放联动、
-// AI/本地纪要（人工确认）、会议智能审查、任务督办、跨会议知识查询、归档与脱敏分享。
+// 智能会议中心页面（v0.82/v0.83）：会议管理、录制（录音/录像/录屏/上传）、转写与回放联动、
+// AI/本地纪要（人工确认）、会议智能审查、任务督办、跨会议知识查询、归档与脱敏分享；
+// v0.83 增加多人视频会议（WebRTC + 轮询信令）、屏幕共享、参会邀请/签到/会议终端、离线转写与 WS63 设备联动。
 window.meetingCenter = async function meetingCenter(root) {
   const api = (action, fields = {}) => window.API.post('/api/meeting', { action, ...fields });
   const ui = window.UI;
@@ -21,7 +22,8 @@ window.meetingCenter = async function meetingCenter(root) {
     }
     return el;
   };
-  const state = { list: null, detail: null, selected: '', docs: [], localRec: null, player: { id: '', el: null }, liveRecognition: null, search: null };
+  const state = { list: null, detail: null, selected: '', docs: [], localRec: null, player: { id: '', el: null }, liveRecognition: null, search: null,
+    live: { joined: false, meetingId: '', peerId: '', localStream: null, screenStream: null, camTrack: null, micEnabled: true, camEnabled: true, pcMap: new Map(), remoteStreams: new Map(), peerInfo: new Map(), pollTimer: null, pollBusy: false, pollMs: 800 } };
   const find = (sel) => root.querySelector(sel);
   const mmss = (ms) => window.OfficeMeeting.formatTime(ms || 0);
   const kb = (bytes) => (Number(bytes || 0) / 1024).toFixed(1) + ' KB';
@@ -70,7 +72,7 @@ window.meetingCenter = async function meetingCenter(root) {
     '<div data-meeting-list class="meeting-list"></div></aside>' +
     '<section class="meeting-main"><div class="card meeting-player-card"><div class="spread"><strong data-player-title>回放</strong><span class="sub" data-player-state></span></div>' +
     '<div data-player class="meeting-player"></div><div class="btn-row mt8" data-player-recordings></div></div>' +
-    '<div data-player-extra></div><div data-meeting-detail></div></section></div></div>';
+    '<div data-player-extra></div><div data-live-stage class="card meeting-live-stage" data-live-stage hidden></div><div data-meeting-detail></div></section></div></div>';
 
   const statsEl = find('[data-meeting-stats]');
   const listEl = find('[data-meeting-list]');
@@ -168,6 +170,7 @@ window.meetingCenter = async function meetingCenter(root) {
   }
 
   async function openMeeting(id) {
+    if (state.live.joined) { try { await leaveLive(true); } catch { /* ignore */ } }
     if (state.localRec) { try { await stopNativeRecording(true); } catch { /* ignore */ } }
     const detail = await api('detail', { id });
     state.detail = detail;
@@ -435,6 +438,299 @@ window.meetingCenter = async function meetingCenter(root) {
     }
   }
 
+  async function pauseLocalRecording() {
+    const rec = state.localRec; if (!rec || rec.pauseStarted) return;
+    rec.pauseStarted = Date.now();
+    try { rec.recorder.pause(); } catch { /* ignore */ }
+    applyDetail(await api('recording-pause', { recordingId: rec.recordingId }));
+    const st = find('[data-rec-state]'); if (st) st.textContent = '已暂停录制';
+  }
+
+  async function resumeLocalRecording() {
+    const rec = state.localRec; if (!rec) return;
+    if (rec.pauseStarted) { rec.pausedMs += Date.now() - rec.pauseStarted; rec.pauseStarted = 0; }
+    try { rec.recorder.resume(); } catch { /* ignore */ }
+    applyDetail(await api('recording-resume', { recordingId: rec.recordingId }));
+    const st = find('[data-rec-state]'); if (st) st.textContent = '● 录制中';
+  }
+
+  async function pressDeviceButton(purpose) {
+    const status = find('[data-device-state]'); if (status) status.textContent = '等待 WS63 板端按键（短按批准 / 长按取消）…';
+    const result = await api('device-button', { meetingId: state.detail.meeting.id, purpose });
+    const info = result.result || {};
+    if (!info.approved) {
+      toast('板端未批准：' + (info.method || '用户取消或超时'), 'error');
+      if (state.detail) renderDetail();
+      return;
+    }
+    applyDetail(result);
+    if (purpose === 'start') await startNativeRecording('audio');
+    else if (purpose === 'pause') await pauseLocalRecording();
+    else if (purpose === 'resume') await resumeLocalRecording();
+    else if (purpose === 'stop') await stopNativeRecording(true);
+  }
+
+  // ---------- 多人视频会议（WebRTC 网格 + HTTP 信令轮询） ----------
+  function liveStage() { return find('[data-live-stage]'); }
+  function setLiveStatusText(text) { const el = find('[data-live-status]'); if (el) el.textContent = text; }
+
+  function ensureLiveStage(self) {
+    const stage = liveStage(); if (!stage) return;
+    stage.hidden = false;
+    stage.replaceChildren();
+    const local = h('div', { class: 'meeting-live-tile', 'data-live-self': '' },
+      h('video', { class: 'meeting-live-video', 'data-live-local': '', muted: true, autoplay: true, playsinline: true }),
+      h('span', { class: 'sub-text', 'data-live-self-label': '', text: (self.displayName || '我') + '（我）' }));
+    const remote = h('div', { class: 'meeting-live-remote', 'data-live-remote': '' });
+    stage.append(local, remote);
+    const el = local.querySelector('video');
+    el.muted = true; el.autoplay = true; el.playsInline = true;
+    el.srcObject = state.live.localStream;
+    el.play().catch(() => { /* 自动播放被拦截时静音预览 */ });
+  }
+
+  function ensureRemoteTile(peerId, stream) {
+    const remote = liveStage()?.querySelector('[data-live-remote]'); if (!remote) return;
+    let tile = remote.querySelector('[data-live-peer="' + peerId + '"]');
+    if (!tile) {
+      tile = h('div', { class: 'meeting-live-tile', 'data-live-peer': peerId },
+        h('video', { class: 'meeting-live-video', 'data-live-remote-video': '', autoplay: true, playsinline: true }),
+        h('span', { class: 'sub-text', 'data-live-peer-label': peerId, text: '参会人' }));
+      remote.append(tile);
+      tile.addEventListener('click', () => { const video = tile.querySelector('video'); if (video && video.muted) { video.muted = false; playRemoteVideo(tile, video); } });
+    }
+    const video = tile.querySelector('video');
+    video.autoplay = true; video.playsInline = true;
+    // 新轨道（如后到的视频轨）加入同一 MediaStream 后，重新绑定以便元素开始渲染
+    video.srcObject = null;
+    video.srcObject = stream;
+    playRemoteVideo(tile, video);
+    const info = state.live.peerInfo.get(peerId);
+    const label = tile.querySelector('[data-live-peer-label]');
+    if (label && info) label.textContent = info.displayName + (info.screen ? ' · 共享屏幕' : '');
+  }
+
+  function playRemoteVideo(tile, video) {
+    const attempt = video.play();
+    if (attempt && typeof attempt.catch === 'function') attempt.catch(() => {
+      // 浏览器拦截带声音的自动播放时，先静音播放画面；点击画面即可开启声音
+      video.muted = true;
+      const label = tile.querySelector('[data-live-peer-label]');
+      if (label && !label.textContent.includes('点击画面开启声音')) label.textContent += ' · 点击画面开启声音';
+      const retry = video.play();
+      if (retry && typeof retry.catch === 'function') retry.catch(() => { /* 忽略 */ });
+    });
+  }
+
+  function createPeer(peerId) {
+    const live = state.live;
+    let entry = live.pcMap.get(peerId);
+    if (entry) return entry;
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    entry = { pc, pendingIce: [], makingOffer: false };
+    live.pcMap.set(peerId, entry);
+    if (live.localStream) for (const track of live.localStream.getTracks()) { try { pc.addTrack(track, live.localStream); } catch { /* ignore */ } }
+    pc.onicecandidate = (event) => {
+      if (event.candidate) sendLiveSignal(peerId, 'ice', { candidate: typeof event.candidate.toJSON === 'function' ? event.candidate.toJSON() : event.candidate }).catch(() => {});
+    };
+    pc.ontrack = (event) => {
+      let stream = live.remoteStreams.get(peerId);
+      if (!stream) { stream = new MediaStream(); live.remoteStreams.set(peerId, stream); }
+      if (!stream.getTracks().includes(event.track)) stream.addTrack(event.track);
+      ensureRemoteTile(peerId, stream);
+    };
+    pc.onconnectionstatechange = () => {
+      const peers = [...live.peerInfo.values()];
+      const connected = [...live.pcMap.values()].filter((item) => item.pc.connectionState === 'connected').length;
+      if (live.joined) setLiveStatusText('已加入视频会议 · 已连接 ' + connected + ' / ' + peers.length + ' 人');
+      if (pc.connectionState === 'failed') closePeer(peerId);
+    };
+    return entry;
+  }
+
+  function closePeer(peerId) {
+    const live = state.live;
+    const entry = live.pcMap.get(peerId);
+    if (entry) { try { entry.pc.close(); } catch { /* ignore */ } live.pcMap.delete(peerId); }
+    live.remoteStreams.delete(peerId);
+    const tile = liveStage()?.querySelector('[data-live-peer="' + peerId + '"]');
+    if (tile) tile.remove();
+  }
+
+  async function sendLiveSignal(to, kind, payload) {
+    return api('live-signal', { meetingId: state.live.meetingId, peerId: state.live.peerId, to, kind, payload });
+  }
+
+  async function makeOffer(peerId) {
+    const live = state.live;
+    const entry = createPeer(peerId);
+    if (entry.makingOffer || entry.pc.signalingState !== 'stable') return;
+    entry.makingOffer = true;
+    try {
+      const offer = await entry.pc.createOffer();
+      await entry.pc.setLocalDescription(offer);
+      await sendLiveSignal(peerId, 'offer', { type: offer.type, sdp: offer.sdp });
+    } finally { entry.makingOffer = false; }
+  }
+
+  async function handleLiveSignal(signal) {
+    const live = state.live;
+    const from = signal.from;
+    if (!from || from === live.peerId) return;
+    if (signal.kind === 'bye') { closePeer(from); return; }
+    const entry = createPeer(from);
+    const payload = signal.payload || {};
+    if (signal.kind === 'offer') {
+      if (typeof payload.sdp !== 'string') return;
+      await entry.pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+      for (const ice of entry.pendingIce.splice(0)) { try { await entry.pc.addIceCandidate(ice); } catch { /* ignore */ } }
+      const answer = await entry.pc.createAnswer();
+      await entry.pc.setLocalDescription(answer);
+      await sendLiveSignal(from, 'answer', { type: answer.type, sdp: answer.sdp });
+      return;
+    }
+    if (signal.kind === 'answer') {
+      if (typeof payload.sdp !== 'string' || entry.pc.signalingState !== 'have-local-offer') return;
+      await entry.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+      for (const ice of entry.pendingIce.splice(0)) { try { await entry.pc.addIceCandidate(ice); } catch { /* ignore */ } }
+      return;
+    }
+    if (signal.kind === 'ice') {
+      const candidate = payload.candidate;
+      if (!candidate) return;
+      if (entry.pc.remoteDescription && entry.pc.remoteDescription.type) { try { await entry.pc.addIceCandidate(candidate); } catch { /* ignore */ } }
+      else entry.pendingIce.push(candidate);
+    }
+  }
+
+  function updateLivePeers(peers) {
+    const live = state.live;
+    live.peerInfo = new Map(peers.map((peer) => [peer.peerId, peer]));
+    const el = find('[data-live-peers]');
+    if (el) el.textContent = peers.length
+      ? '在线：' + peers.map((peer) => peer.displayName + (peer.screen ? '（共享屏幕）' : '') + (peer.mic ? '' : '（静音）') + (peer.cam ? '' : '（关摄像头）')).join('、')
+      : '等待其他参会人加入…';
+    for (const [peerId, info] of live.peerInfo) {
+      const label = find('[data-live-peer-label="' + peerId + '"]');
+      if (label) label.textContent = info.displayName + (info.screen ? ' · 共享屏幕' : '');
+    }
+    const connected = [...live.pcMap.values()].filter((entry) => entry.pc.connectionState === 'connected').length;
+    if (live.joined) setLiveStatusText('已加入视频会议 · 已连接 ' + connected + ' / ' + peers.length + ' 人');
+  }
+
+  async function pollLive() {
+    const live = state.live;
+    if (!live.joined || live.pollBusy) return;
+    live.pollBusy = true;
+    try {
+      const result = await api('live-poll', { meetingId: live.meetingId, peerId: live.peerId });
+      if (!live.joined) return;
+      if (result.gone) {
+        await leaveLive(true, false);
+        if (state.detail) renderDetail();
+        toast('视频会议已结束或已断开', 'error');
+        return;
+      }
+      for (const signal of result.signals || []) { try { await handleLiveSignal(signal); } catch { /* ignore */ } }
+      const peers = result.peers || [];
+      live.peerInfo = new Map(peers.map((peer) => [peer.peerId, peer]));
+      for (const peerId of [...live.pcMap.keys()]) { if (!live.peerInfo.has(peerId)) closePeer(peerId); }
+      updateLivePeers(peers);
+    } finally { live.pollBusy = false; }
+  }
+
+  async function joinLive() {
+    if (!window.RTCPeerConnection || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('当前浏览器不支持 WebRTC 视频会议');
+    const detail = state.detail; if (!detail) return;
+    if (!detail.consentComplete) throw new Error('请先完成全体参会人录制告知同意');
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 10, max: 15 } } }); }
+    catch (first) { try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { throw first; } }
+    let joined;
+    try { joined = await api('live-join', { meetingId: detail.meeting.id }); }
+    catch (error) { for (const track of stream.getTracks()) { try { track.stop(); } catch { /* ignore */ } } throw error; }
+    const live = state.live;
+    live.joined = true; live.meetingId = detail.meeting.id; live.peerId = joined.peerId;
+    live.localStream = stream; live.camTrack = stream.getVideoTracks()[0] || null;
+    live.camEnabled = !!live.camTrack; live.micEnabled = true; live.screenStream = null;
+    if (live.camTrack) live.camTrack.addEventListener('ended', () => { if (state.live.localStream && state.live.joined) { state.live.camEnabled = false; setLiveStatusText('摄像头轨道已结束（继续音频会议）'); } });
+    live.pcMap = new Map(); live.remoteStreams = new Map(); live.peerInfo = new Map(peers0(joined.peers)); live.pollBusy = false;
+    live.pollMs = Number(joined.pollMs) || 800;
+    ensureLiveStage(joined.self || { displayName: '我' });
+    updateLivePeers(joined.peers || []);
+    live.pollTimer = setInterval(() => { pollLive().catch(() => { /* 下一轮重试 */ }); }, live.pollMs);
+    renderDetail();
+    for (const peer of joined.peers || []) { try { await makeOffer(peer.peerId); } catch { /* 单个对端失败不影响其他 */ } }
+    pollLive().catch(() => { /* ignore */ });
+    toast('已加入视频会议（WebRTC 网格连接）', 'ok');
+    function peers0(list) { return (list || []).map((peer) => [peer.peerId, peer]); }
+  }
+
+  async function leaveLive(silent, notifyServer = true) {
+    const live = state.live;
+    const wasJoined = live.joined; const meetingId = live.meetingId; const peerId = live.peerId;
+    live.joined = false;
+    if (live.pollTimer) { clearInterval(live.pollTimer); live.pollTimer = null; }
+    for (const entry of live.pcMap.values()) { try { entry.pc.close(); } catch { /* ignore */ } }
+    live.pcMap.clear(); live.remoteStreams.clear(); live.peerInfo = new Map();
+    if (live.localStream) { for (const track of live.localStream.getTracks()) { try { track.stop(); } catch { /* ignore */ } } }
+    live.localStream = null;
+    if (live.screenStream) { for (const track of live.screenStream.getTracks()) { try { track.stop(); } catch { /* ignore */ } } }
+    live.screenStream = null; live.camTrack = null; live.peerId = ''; live.meetingId = ''; live.micEnabled = true; live.camEnabled = true;
+    const stage = liveStage(); if (stage) { stage.hidden = true; stage.replaceChildren(); }
+    if (wasJoined && notifyServer && peerId && meetingId) { try { await api('live-leave', { meetingId, peerId }); } catch { /* ignore */ } }
+    if (!silent) { toast('已离开视频会议', 'ok'); if (state.detail) renderDetail(); }
+  }
+
+  async function stopScreenShare() {
+    const live = state.live; if (!live.screenStream) return;
+    const display = live.screenStream; live.screenStream = null;
+    for (const track of display.getTracks()) { try { track.stop(); } catch { /* ignore */ } }
+    for (const entry of live.pcMap.values()) {
+      const sender = entry.pc.getSenders().find((item) => item.track === null || (item.track && item.track.kind === 'video'));
+      if (sender) { try { await sender.replaceTrack(live.camTrack || null); } catch { /* ignore */ } }
+    }
+    try { await api('live-media', { meetingId: live.meetingId, peerId: live.peerId, mic: live.micEnabled, cam: live.camEnabled, screen: false }); } catch { /* ignore */ }
+    renderDetail();
+    toast('已停止共享屏幕', 'ok');
+  }
+
+  async function toggleScreenShare() {
+    const live = state.live; if (!live.joined) return;
+    if (live.screenStream) { await stopScreenShare(); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) throw new Error('当前浏览器不支持屏幕共享');
+    const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    const screenTrack = display.getVideoTracks()[0];
+    live.screenStream = display;
+    for (const [peerId, entry] of [...live.pcMap.entries()]) {
+      const sender = entry.pc.getSenders().find((item) => item.track && item.track.kind === 'video');
+      if (sender) { await sender.replaceTrack(screenTrack); }
+      else { entry.pc.addTrack(screenTrack, display); await makeOffer(peerId); }
+    }
+    screenTrack.addEventListener('ended', () => { if (state.live.screenStream === display) stopScreenShare().catch(() => { /* ignore */ }); });
+    try { await api('live-media', { meetingId: live.meetingId, peerId: live.peerId, mic: live.micEnabled, cam: live.camEnabled, screen: true }); } catch { /* ignore */ }
+    renderDetail();
+    toast('正在共享屏幕', 'ok');
+  }
+
+  async function toggleMic() {
+    const live = state.live; if (!live.localStream) return;
+    const track = live.localStream.getAudioTracks()[0]; if (!track) return;
+    track.enabled = !track.enabled; live.micEnabled = track.enabled;
+    try { await api('live-media', { meetingId: live.meetingId, peerId: live.peerId, mic: live.micEnabled, cam: live.camEnabled, screen: !!live.screenStream }); } catch { /* ignore */ }
+    renderDetail();
+  }
+
+  async function toggleCam() {
+    const live = state.live; if (!live.localStream) return;
+    const tracks = live.localStream.getVideoTracks(); if (!tracks.length) return;
+    const next = !tracks[0].enabled;
+    for (const track of tracks) track.enabled = next;
+    live.camEnabled = next;
+    try { await api('live-media', { meetingId: live.meetingId, peerId: live.peerId, mic: live.micEnabled, cam: live.camEnabled, screen: !!live.screenStream }); } catch { /* ignore */ }
+    renderDetail();
+  }
+
   // ---------- 详情渲染 ----------
   function currentActor() {
     return state.list?.actor || state.detail?.meeting?.owner || '';
@@ -514,17 +810,98 @@ window.meetingCenter = async function meetingCenter(root) {
     if (!detail.consentComplete && detail.canRecord) recPanel.open = true;
     nodes.push(recPanel);
 
+    // 会议室设备联动（WS63 指示灯 / 实体按键）
+    const dev = detail.device || { light: { configured: false, port: '', device: '', pin: null, error: '未配置' }, button: { configured: false, port: '', device: '', ttlSec: 0, error: '未配置' } };
+    const devicePanel = h('details', { class: 'card', 'data-device-panel': '' },
+      h('summary', { text: `会议室设备联动（WS63 指示灯${dev.light.configured ? '已配置' : '未配置'} / 实体按键${dev.button.configured ? '已配置' : '未配置'}）` }),
+      h('p', { class: 'sub-text', text: '录制指示灯：录制开始/继续点亮（默认 IO13 板载 LED，可配 SAFE_OFFICE_MEETING_LIGHT_PIN=12 改 IO12 继电器），暂停/结束/放弃/结束会议熄灭。实体按键：复用已烧录的 WS63 确认固件（OLED 显示 REC START/PAUSE/RESUME/STOP，KEY2 短按批准 / 长按取消）；WS63 没有麦克风，音频仍由电脑浏览器采集。' }),
+      h('p', { class: 'sub-text', text: `指示灯：${dev.light.configured ? dev.light.device + ' @ ' + dev.light.port + ' · IO' + dev.light.pin : (dev.light.error || '未配置')}` }),
+      h('p', { class: 'sub-text', text: `实体按键：${dev.button.configured ? dev.button.device + ' @ ' + dev.button.port + ' · TTL ' + dev.button.ttlSec + 's' : (dev.button.error || '未配置')}` }),
+      h('p', { class: 'sub-text', 'data-device-state': '', role: 'status', text: '设备状态：' + (dev.light.configured || dev.button.configured ? '已配置（硬件未插入时操作会返回串口错误并记入审计）' : '未配置设备（在 config.env 设置 SAFE_OFFICE_MEETING_LIGHT_PORT / SAFE_OFFICE_MEETING_BUTTON_PORT）') }));
+    if (detail.canManage) {
+      devicePanel.append(h('div', { class: 'btn-row mt8' },
+        button('打开录制指示灯', { 'data-device-light': 'on', disabled: !dev.light.configured }, 'btn ghost small'),
+        button('关闭录制指示灯', { 'data-device-light': 'off', disabled: !dev.light.configured }, 'btn ghost small'),
+        h('span', { class: 'sub-text', text: '手动测试指示灯' })));
+      if (meeting.status === '进行中') {
+        const purpose = state.localRec ? (state.localRec.recorder?.state === 'paused' ? 'resume' : 'pause') : 'start';
+        const labels = { start: '等待 WS63 按键开始录音', pause: '等待 WS63 按键暂停录制', resume: '等待 WS63 按键继续录制', stop: '等待 WS63 按键结束并保存' };
+        devicePanel.append(h('div', { class: 'btn-row mt8' },
+          button(labels[purpose], { 'data-device-button': purpose, disabled: !dev.button.configured }, 'btn small'),
+          state.localRec ? button(labels.stop, { 'data-device-button': 'stop', disabled: !dev.button.configured }, 'btn ghost small') : null,
+          h('span', { class: 'sub-text', text: '点击后等待板端 KEY2 短按批准（长按取消），批准后在浏览器执行对应录制动作' })));
+      }
+    }
+    nodes.push(devicePanel);
+
+    // 视频会议与屏幕共享
+    const liveActive = state.live.joined && state.live.meetingId === meeting.id;
+    const livePanel = h('details', { class: 'card', 'data-live-panel': '' },
+      h('summary', { text: `视频会议与屏幕共享（在线 ${detail.livePeers || 0} 人）` }));
+    if (!detail.consentComplete) livePanel.append(h('p', { class: 'sub-text', text: '完成全体参会人录制告知同意并开始会议后，可加入多人视频会议。' }));
+    else if (meeting.status !== '进行中') livePanel.append(h('p', { class: 'sub-text', text: '会议进行中时可加入多人视频会议。' }));
+    else {
+      livePanel.append(h('p', { class: 'sub-text', text: '多人音视频通话采用浏览器 WebRTC 网格连接（最多 8 人，演示级，无媒体服务器）：音视频点对点传输；需要摄像头/麦克风授权，也可共享屏幕。' }));
+      if (!liveActive) livePanel.append(h('div', { class: 'btn-row mt8' }, button('加入视频会议', { id: 'live-join', 'data-live-join': '' }, 'btn small')));
+      else livePanel.append(h('div', { class: 'btn-row mt8' },
+        button(state.live.micEnabled ? '关闭麦克风' : '打开麦克风', { 'data-live-mic': '' }),
+        button(state.live.camEnabled ? '关闭摄像头' : '打开摄像头', { 'data-live-cam': '' }),
+        button(state.live.screenStream ? '停止共享屏幕' : '共享屏幕', { id: 'live-screen', 'data-live-screen': '' }, 'btn small'),
+        button('离开视频会议', { 'data-live-leave': '' }, 'btn danger small')));
+      livePanel.append(h('p', { class: 'sub-text', 'data-live-status': '', role: 'status', text: liveActive ? '已加入视频会议' : '未加入' }),
+        h('p', { class: 'sub-text', 'data-live-peers': '', text: liveActive ? (detail.livePeers > 1 ? '正在获取参会人…' : '等待其他参会人加入…') : '' }));
+    }
+    nodes.push(livePanel);
+
+    // 参会邀请、扫码签到与会议终端
+    const joinInfo = detail.join;
+    const invitePanel = h('details', { class: 'card', 'data-join-panel': '' },
+      h('summary', { text: `参会邀请、扫码签到与会议终端（已签到 ${detail.checkins.length} 人）` }));
+    if (joinInfo && joinInfo.checkinQr) {
+      invitePanel.append(h('div', { class: 'meeting-join-grid' },
+        h('div', {}, h('h3', { text: '手机扫码签到' }),
+          h('img', { class: 'meeting-qr', 'data-checkin-qr': '', alt: '会议签到二维码', src: joinInfo.checkinQr }),
+          h('p', { class: 'sub-text meeting-url', 'data-checkin-url': '', text: joinInfo.checkinUrl }),
+          h('p', { class: 'sub-text', text: '手机需与电脑在同一局域网；以 npm run start:lan 启动后二维码自动使用局域网地址。' })),
+        h('div', {}, h('h3', { text: '会议终端（大屏 / OpenHarmony 平板）' }),
+          h('img', { class: 'meeting-qr', 'data-terminal-qr': '', alt: '会议终端二维码', src: joinInfo.terminalQr }),
+          h('p', { class: 'sub-text meeting-url', 'data-terminal-url': '', text: joinInfo.terminalUrl }))));
+      invitePanel.append(h('div', { class: 'btn-row mt8' },
+        button('生成全员参会邀请', { 'data-invite-create': '' }, 'btn small'),
+        h('span', { class: 'sub-text', text: '为发起人和参会人生成个人邀请链接/二维码（签到、查看已确认纪要、提交本人督办任务），有效期至后天。' })));
+      if ((joinInfo.invites || []).length) {
+        invitePanel.append(h('h3', { text: '个人邀请' }), h('div', { 'data-invite-list': '' }, joinInfo.invites.map((inv) => h('div', { class: 'meeting-recrow', 'data-invite-item': inv.id },
+          h('span', { text: `${inv.name} · ${inv.status === 'accepted' ? '已接受' : '待接受'} · 有效至 ${String(inv.expires).slice(0, 10)}` }),
+          h('span', { class: 'btn-row' },
+            inv.qr ? h('details', { class: 'meeting-invite-qr' }, h('summary', { text: '二维码' }), h('img', { class: 'meeting-qr meeting-qr-sm', src: inv.qr, alt: '参会邀请二维码' }), h('p', { class: 'sub-text meeting-url', text: inv.url })) : null,
+            button('撤销', { 'data-invite-revoke': inv.id }, 'btn danger small'))))));
+      }
+    } else if (joinInfo && joinInfo.inviteUrl) {
+      invitePanel.append(h('div', { 'data-invite-self': '' }, h('p', { class: 'sub-text', text: '我的参会邀请：' }),
+        joinInfo.inviteQr ? h('img', { class: 'meeting-qr', src: joinInfo.inviteQr, alt: '我的参会邀请二维码' }) : null,
+        h('p', { class: 'sub-text meeting-url', text: joinInfo.inviteUrl })));
+    }
+    invitePanel.append(h('h3', { text: `已签到（${detail.checkins.length}）` }),
+      h('div', { 'data-checkin-list': '' }, detail.checkins.length
+        ? detail.checkins.map((item) => h('p', { class: 'sub-text', text: `${item.name}${item.username ? '（' + item.username + '）' : ''} · ${({ qr: '扫码', invite: '邀请链接', manual: '手动' })[item.via] || item.via} · ${item.created.slice(11, 16)}` }))
+        : h('p', { class: 'sub-text', text: '暂无签到。参会人扫描上方二维码或打开个人邀请链接即可签到。' })));
+    nodes.push(invitePanel);
+
     // 转写
     const transcriptPanel = h('details', { class: 'card', 'data-transcript-panel': '' },
       h('summary', { text: `语音转文字与时间轴回放（${detail.transcript.length} 段）` }));
-    if (detail.canManage && detail.recordings.some((rec) => rec.status === 'ready') && detail.asr.configured) {
+    const hasReadyRecording = detail.recordings.some((rec) => rec.status === 'ready');
+    if (detail.canManage && hasReadyRecording && (detail.asr.offlineConfigured || detail.asr.configured)) {
       const ready = readyRecordings();
       const cloudDisabled = meeting.level === '机密' || !ready.some((rec) => /\.(wav|mp3|m4a)$/i.test(rec.name));
-      transcriptPanel.append(h('div', { class: 'btn-row mt8' },
-        button(cloudDisabled ? '云端转写（当前录音不支持或为机密会议）' : '云端转写当前录音（音频将发送至云端 ASR）', { 'data-transcribe-cloud': '', disabled: cloudDisabled }),
-        h('span', { class: 'sub-text', text: '默认本地转写：可粘贴本地工具/人工转写稿，音频不出端。' })));
+      const transcribeRow = h('div', { class: 'btn-row mt8' });
+      if (detail.asr.offlineConfigured) transcribeRow.append(button('离线转写当前录音（本机命令，音频不出端）', { id: 'transcribe-offline', 'data-transcribe-offline': '' }, 'btn small'));
+      if (detail.asr.configured) transcribeRow.append(button(cloudDisabled ? '云端转写（当前录音不支持或为机密会议）' : '云端转写当前录音（音频将发送至云端 ASR）', { id: 'transcribe-cloud', 'data-transcribe-cloud': '', disabled: cloudDisabled }, 'btn ghost small'));
+      transcriptPanel.append(transcribeRow);
+      if (detail.asr.offlineConfigured) transcriptPanel.append(h('p', { class: 'sub-text', text: '离线转写：调用本机 SAFE_OFFICE_MEETING_OFFLINE_ASR_CMD（如 whisper.cpp），音频不出端；模型权重需自行准备。默认可直接导入本地转写稿。' }));
+      else transcriptPanel.append(h('p', { class: 'sub-text', text: '默认本地转写：可粘贴本地工具/人工转写稿，音频不出端。' }));
     } else {
-      transcriptPanel.append(h('p', { class: 'sub-text', text: meeting.level === '机密' ? '机密会议：禁用云端转写，请使用本地转写稿导入。' : '本地转写：粘贴本地工具或人工转写稿（音频不出端）。未配置云端 ASR 时不提供云端转写。' }));
+      transcriptPanel.append(h('p', { class: 'sub-text', text: meeting.level === '机密' ? '机密会议：禁用云端转写，请使用本地转写稿导入' + (detail.asr.offlineConfigured ? '或本机离线转写命令' : '') + '。' : '本地转写：粘贴本地工具或人工转写稿（音频不出端）。未配置云端 ASR / 离线转写命令时不提供自动转写。' }));
     }
     if (detail.canManage) {
       transcriptPanel.append(h('div', { class: 'btn-row mt8' },
@@ -553,7 +930,7 @@ window.meetingCenter = async function meetingCenter(root) {
         h('span', { class: 'mono', text: '[' + mmss(seg.startMs) + ']' }),
         h('strong', { text: seg.speaker + '：' }),
         h('span', { text: seg.text }),
-        h('small', { class: 'sub-text', text: ' ' + ({ manual: '手写', asr: '云端转写', import: '导入', realtime: '实时' })[seg.source] || seg.source }));
+        h('small', { class: 'sub-text', text: ' ' + ({ manual: '手写', asr: '云端转写', 'asr-local': '离线转写', import: '导入', realtime: '实时' })[seg.source] || seg.source }));
       if (detail.canManage) {
         const del = h('button', { type: 'button', class: 'btn ghost small', 'data-seg-del': seg.id, text: '删' });
         row.append(' ', del);
@@ -760,7 +1137,7 @@ window.meetingCenter = async function meetingCenter(root) {
       return;
     }
     if ((node = hit('[data-meeting-start]'))) { act(node, async () => applyDetail(await api('start', { id: state.detail.meeting.id }))); return; }
-    if ((node = hit('[data-meeting-end]'))) { act(node, async () => applyDetail(await api('end', { id: state.detail.meeting.id }))); return; }
+    if ((node = hit('[data-meeting-end]'))) { act(node, async () => { if (state.live.joined) await leaveLive(true); applyDetail(await api('end', { id: state.detail.meeting.id })); }); return; }
     if ((node = hit('[data-consent-confirm]'))) { act(node, async () => applyDetail(await api('consent-confirm', { id: state.detail.meeting.id }))); return; }
     if ((node = hit('[data-meeting-review]'))) { act(node, async () => { const result = await api('review', { meetingId: state.detail.meeting.id }); applyDetail(result); toast(`审查完成：${result.findings.length} 项 · 评分 ${result.score}`, result.findings.length ? 'ok' : 'ok'); }); return; }
     if ((node = hit('[data-meeting-archive]'))) { act(node, async () => { const result = await api('archive', { meetingId: state.detail.meeting.id }); applyDetail(result); toast('会议已归档，内容转为只读', 'ok'); }); return; }
@@ -780,27 +1157,8 @@ window.meetingCenter = async function meetingCenter(root) {
       return;
     }
     if ((node = hit('[data-rec-start]'))) { const kind = node.dataset.recStart; act(node, async () => { await startNativeRecording(kind); }); return; }
-    if ((node = hit('[data-rec-pause]'))) {
-      act(node, async () => {
-        const rec = state.localRec; if (!rec) return;
-        if (rec.pauseStarted) return;
-        rec.pauseStarted = Date.now();
-        try { rec.recorder.pause(); } catch { /* ignore */ }
-        applyDetail(await api('recording-pause', { recordingId: rec.recordingId }));
-        const st = find('[data-rec-state]'); if (st) st.textContent = '已暂停录制';
-      });
-      return;
-    }
-    if ((node = hit('[data-rec-resume]'))) {
-      act(node, async () => {
-        const rec = state.localRec; if (!rec) return;
-        if (rec.pauseStarted) { rec.pausedMs += Date.now() - rec.pauseStarted; rec.pauseStarted = 0; }
-        try { rec.recorder.resume(); } catch { /* ignore */ }
-        applyDetail(await api('recording-resume', { recordingId: rec.recordingId }));
-        const st = find('[data-rec-state]'); if (st) st.textContent = '● 录制中';
-      });
-      return;
-    }
+    if ((node = hit('[data-rec-pause]'))) { act(node, async () => { await pauseLocalRecording(); }); return; }
+    if ((node = hit('[data-rec-resume]'))) { act(node, async () => { await resumeLocalRecording(); }); return; }
     if ((node = hit('[data-rec-stop]'))) { act(node, async () => { await stopNativeRecording(true); }); return; }
     if ((node = hit('[data-rec-cancel]'))) { act(node, async () => { await stopNativeRecording(false); }); return; }
     if ((node = hit('[data-rec-continue]'))) {
@@ -874,12 +1232,55 @@ window.meetingCenter = async function meetingCenter(root) {
     if ((node = hit('[data-transcribe-cloud]'))) {
       act(node, async () => {
         if (!window.confirm('云端转写会把当前录音音频发送到第三方 ASR 服务，确定继续？')) return;
-        const result = await api('transcribe', { recordingId: state.player.id });
+        const result = await api('transcribe', { recordingId: state.player.id, mode: 'cloud' });
         applyDetail(result);
-        toast('云端转写完成', 'ok');
+        toast('云端转写完成：' + String(result.text || '').slice(0, 30), 'ok');
       });
       return;
     }
+    if ((node = hit('[data-transcribe-offline]'))) {
+      act(node, async () => {
+        const result = await api('transcribe', { recordingId: state.player.id, mode: 'offline' });
+        applyDetail(result);
+        toast('离线转写完成：' + result.segments + ' 段（' + (result.engine || 'local') + '）', 'ok');
+      });
+      return;
+    }
+    if ((node = hit('[data-invite-create]'))) {
+      act(node, async () => {
+        const result = await api('invite-create', { meetingId: state.detail.meeting.id });
+        applyDetail(result);
+        toast(result.created ? `已生成 ${result.created} 个参会邀请` : '参会邀请已存在（未重复生成）', 'ok');
+      });
+      return;
+    }
+    if ((node = hit('[data-invite-revoke]'))) {
+      act(node, async () => {
+        const result = await api('invite-revoke', { id: node.dataset.inviteRevoke });
+        applyDetail(result);
+        toast('已撤销邀请', 'ok');
+      });
+      return;
+    }
+    if ((node = hit('[data-device-light]'))) {
+      const on = node.dataset.deviceLight === 'on';
+      act(node, async () => {
+        const result = await api('device-light', { meetingId: state.detail.meeting.id, on });
+        applyDetail(result);
+        toast('录制指示灯已' + (on ? '打开' : '关闭'), 'ok');
+      });
+      return;
+    }
+    if ((node = hit('[data-device-button]'))) {
+      const purpose = node.dataset.deviceButton;
+      act(node, async () => { await pressDeviceButton(purpose); });
+      return;
+    }
+    if ((node = hit('[data-live-join]'))) { act(node, async () => { await joinLive(); }); return; }
+    if ((node = hit('[data-live-leave]'))) { act(node, async () => { await leaveLive(false); }); return; }
+    if ((node = hit('[data-live-mic]'))) { act(node, async () => { await toggleMic(); }); return; }
+    if ((node = hit('[data-live-cam]'))) { act(node, async () => { await toggleCam(); }); return; }
+    if ((node = hit('[data-live-screen]'))) { act(node, async () => { await toggleScreenShare(); }); return; }
     if ((node = hit('[data-minutes-generate]'))) {
       act(node, async () => { const result = await api('minutes-generate', { meetingId: state.detail.meeting.id }); applyDetail(result); toast(`已生成纪要草稿：${result.detail.decisions.length} 项决议 / ${result.detail.tasks.length} 项待办（待确认）`, 'ok'); });
       return;
@@ -1021,6 +1422,7 @@ window.meetingCenter = async function meetingCenter(root) {
       stopNativeRecording(true).catch(() => { /* ignore */ });
     }
     if (state.liveRecognition) { try { state.liveRecognition.stop(); } catch { /* ignore */ } state.liveRecognition = null; }
+    if (location.hash.replace(/^#\//, '').split('?')[0] !== 'meetings' && state.live.joined) leaveLive(true).catch(() => { /* ignore */ });
   });
 };
 

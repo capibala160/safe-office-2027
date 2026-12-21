@@ -18,6 +18,7 @@ const { resolveDeviceKey, readDeviceTable } = require('./src/device-keys.cjs');
 const { DocumentStore, importBuffer } = require('./src/ingest.cjs');
 const { BlobStore, parseKey } = require('./src/blob-store.cjs');
 const { createLazyMeetingMedia } = require('./src/meeting-media.cjs');
+const { createMeetingDeviceFromEnv } = require('./src/meeting-device.cjs');
 const { FakeMailer } = require('./src/mailer.cjs');
 const { createMailerPoolFromEnv } = require('./src/mail-accounts.cjs');
 const { createInboxReaderFromEnv } = require('./src/imap-inbox.cjs');
@@ -39,6 +40,7 @@ const { isFetchBadPort } = require('./src/net-ports.cjs');
 const PHONE_ALLOWLIST = new Set([
   '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
   '/api/phone/pair', '/api/phone/state', '/api/phone/decision', '/api/health',
+  '/meeting-join.html', '/meeting-join.js', '/meeting-mobile.css', '/meeting-terminal.html', '/meeting-terminal.js', '/api/meeting/join',
 ]);
 
 /**
@@ -332,6 +334,7 @@ function checkWritingSources(/** @type {any} */ service, /** @type {any} */ cont
  */
 function createConsoleServer({
   service = new ConsoleService(),
+  meetingDevice = null,
   publicDir = path.join(__dirname, 'public'),
   commandBodyLimit = DEFAULT_COMMAND_BODY_LIMIT,
   commandLimitPerHour = Number(process.env.SAFE_OFFICE_COMMAND_LIMIT_PER_HOUR) || 0,
@@ -348,7 +351,9 @@ function createConsoleServer({
     '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
     '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
     '/api/phone/pair', '/api/phone/state', '/api/phone/decision',
+    '/meeting-join.html', '/meeting-join.js', '/meeting-mobile.css', '/meeting-terminal.html', '/meeting-terminal.js', '/api/meeting/join',
   ]);
+  const meetingJoinAttempts = new Map();
   const loginAttempts = new Map();
   const loginRateLimited = (/** @type {any} */ key) => rateLimited(loginAttempts, key, 5, 60 * 1000);
   const passwordAttempts = new Map();
@@ -1002,10 +1007,23 @@ function createConsoleServer({
         const result = await require('./src/review-center.cjs').handle(service,userContext(req),auth,input,ConsoleError);
         return sendJson(res,200,{ok:true,...result});
       }
+      if (pathname === '/api/meeting/join' && ['GET', 'POST'].includes(method)) {
+        if (rateLimited(meetingJoinAttempts, clientIp(req), 120, 60 * 1000)) throw new ConsoleError('RATE_LIMITED', '请求过于频繁，请稍后再试', 429);
+        const host = req.headers && typeof req.headers.host === 'string' ? req.headers.host : '';
+        const origin = host ? 'http://' + host : 'http://127.0.0.1:7812';
+        const input = method === 'GET'
+          ? { invite: query.get('invite') || '', checkin: query.get('checkin') || '', terminal: query.get('key') || '', origin }
+          : { ...(await readJson(req, 64 * 1024)), origin };
+        return sendJson(res, 200, { ok: true, ...require('./src/meeting-center.cjs').joinHandle(service, auth, input, ConsoleError) });
+      }
       if (pathname === '/api/meeting' && method === 'POST') {
         requireRole(req, ROLE_STAFF, '会议中心');
         const input = await readJson(req, 6 * 1024 * 1024);
-        const result = await require('./src/meeting-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, meetingMedia);
+        const baseCtx = userContext(req);
+        const host = req.headers && typeof req.headers.host === 'string' ? req.headers.host : '';
+        const lanBase = Array.isArray(service.meetingLanUrls) && service.meetingLanUrls.length ? String(service.meetingLanUrls[0]) : '';
+        const meetingCtx = { ...baseCtx, origin: lanBase || (host ? 'http://' + host : 'http://127.0.0.1:7812') };
+        const result = await require('./src/meeting-center.cjs').handle(service, meetingCtx, auth, input, ConsoleError, meetingMedia, meetingDevice);
         return sendJson(res, 200, { ok: true, ...result });
       }
       const meetingMediaMatch = pathname.match(/^\/api\/meeting\/media\/([^/]+)$/);
@@ -2155,6 +2173,7 @@ async function startServer({
   productMode = false,
   operationTtlMs = 5 * 60 * 1000,
   meetingMedia = null,
+  meetingDevice = null,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!loopback && !allowLan) {
@@ -2346,10 +2365,11 @@ async function startServer({
     meetingMediaStore = createLazyMeetingMedia(mediaFile);
     ownedMeetingMedia = true;
   }
+  const meetingDeviceAdapter = meetingDevice || createMeetingDeviceFromEnv(process.env);
   const server = createConsoleServer({
     service: instance, publicDir, commandBodyLimit, commandLimitPerHour, auth, allowVirtualConfirm,
     nearfieldSerial: Boolean(nearfieldPort), inboxReader,
-    devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore,
+    devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore, meetingDevice: meetingDeviceAdapter,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -2402,6 +2422,7 @@ async function startServer({
         server.once('close',()=>clearInterval(timer));
         const address = server.address();
         const actualPort = typeof address === 'object' && address ? address.port : port;
+        /** @type {any} */ (instance).meetingLanUrls = loopback ? [] : lanUrls(actualPort).map((item) => item.url.replace('/confirm.html', ''));
         // 临时端口恰好落在 fetch 禁用列表：关掉重试，避免测试偶发 bad port
         if (port === 0 && isFetchBadPort(actualPort)) {
           server.close(() => listen());
@@ -2419,6 +2440,7 @@ async function startServer({
               try { if (documentsStore) documentsStore.close(); } catch { /* ignore */ }
               try { if (blobStore) blobStore.close(); } catch { /* ignore */ }
               if (ownedMeetingMedia) { try { meetingMediaStore.close(); } catch { /* ignore */ } }
+              if (meetingDeviceAdapter && typeof meetingDeviceAdapter.close === 'function') { try { Promise.resolve(meetingDeviceAdapter.close()).catch(() => {}); } catch { /* ignore */ } }
               done();
             });
             // 浏览器轮询会保持 keep-alive 连接；shutdown 时主动断开，避免 close 长时间不回调

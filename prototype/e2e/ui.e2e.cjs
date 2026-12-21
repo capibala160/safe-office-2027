@@ -2616,3 +2616,251 @@ test('UI 会议中心：跨会议冲突/上月未完成查询、督办催办与�
   assert.doesNotMatch(sharedText, /lina@example\.com/);
   assert.match(sharedText, /138\*\*\*\*8000/);
 });
+
+// ---------- v0.83 会议中心第四阶段：真实 MediaRecorder / 设备联动 / 视频会议 / 手机扫码 ----------
+async function launchWithFakeMedia(t) {
+  const args = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'];
+  let browser;
+  try {
+    browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge', args });
+  } catch {
+    browser = await chromium.launch({ headless: true, args });
+  }
+  t.after(() => browser.close());
+  return browser;
+}
+
+test('UI 会议中心：真实 MediaRecorder 录音/录像（模拟设备）与 WS63 实体按键联动', { timeout: 120000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const lightCalls = [];
+  const buttonCalls = [];
+  const fakeDevice = {
+    describe: () => ({ light: { configured: true, port: 'COM11', device: 'ws63-A', pin: 13, error: '' }, button: { configured: true, port: 'COM12', device: 'ws63-B', ttlSec: 30, error: '' } }),
+    setLight: async (on) => { lightCalls.push(on); return { ok: true, on, pin: 13, level: on ? 1 : 0 }; },
+    pressButton: async (purpose) => { buttonCalls.push(purpose); return { approved: true, configured: true, summary: 'REC ' + purpose.toUpperCase(), purpose, method: 'WS63 真板（SFC1）' }; },
+    close: async () => {},
+  };
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, meetingDevice: fakeDevice });
+  t.after(() => started.close());
+  const browser = await launchWithFakeMedia(t);
+  const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  const openPanel = (sel) => page.evaluate((selector) => { const el = document.querySelector(selector); if (el) el.open = true; }, sel);
+  const getDetail = () => page.evaluate(async () => {
+    const call = async (body) => (await fetch('/api/meeting', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+    const list = await call({ action: 'list' });
+    return call({ action: 'detail', id: list.items[0].id });
+  });
+  await loginAs(page, started.url, 'author');
+  await page.click('a[href="#/meetings"]');
+  await page.waitForSelector('[data-create-box]');
+  await page.click('[data-create-box] summary');
+  await page.fill('#meeting-title', '实时录制测试会');
+  await page.fill('#meeting-agenda', '录音录像');
+  await page.click('#meeting-create-submit');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('实时录制测试会'));
+  await page.click('#meeting-start');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('进行中'));
+  await page.click('[data-consent-confirm]');
+  await page.waitForFunction(() => document.querySelector('[data-consent-panel] summary')?.textContent.includes('1/1'));
+  // 通过 WS63 实体按键开始录音（模拟板端 KEY2 批准）
+  await openPanel('[data-device-panel]');
+  await page.click('[data-device-button="start"]');
+  await page.waitForFunction(() => document.querySelector('[data-rec-state]')?.textContent.includes('录制中'), null, { timeout: 15000 });
+  await page.waitForTimeout(2800);
+  await openPanel('[data-record-panel]');
+  await page.click('#rec-pause');
+  await page.waitForFunction(() => document.querySelector('[data-rec-state]')?.textContent.includes('已暂停'));
+  await page.waitForTimeout(300);
+  await openPanel('[data-record-panel]');
+  await page.click('#rec-resume');
+  await page.waitForFunction(() => document.querySelector('[data-rec-state]')?.textContent.includes('录制中'));
+  await page.waitForTimeout(2800);
+  await openPanel('[data-record-panel]');
+  await page.click('#rec-stop');
+  await page.waitForFunction(() => document.querySelector('[data-record-panel] summary')?.textContent.includes('1 个'), null, { timeout: 15000 });
+  await page.waitForSelector('audio[data-meeting-player]');
+  let detail = await getDetail();
+  assert.equal(detail.recordings.length, 1);
+  assert.equal(detail.recordings[0].kind, 'audio');
+  assert.equal(detail.recordings[0].status, 'ready');
+  assert.ok(detail.recordings[0].size > 1000, '真实 MediaRecorder 应产生 WebM 音频数据');
+  assert.ok(detail.recordings[0].durationMs > 1000);
+  // 摄像头录像（真实 MediaRecorder video/webm；模拟摄像头）
+  await openPanel('[data-record-panel]');
+  await page.click('#rec-video');
+  await page.waitForFunction(() => document.querySelector('[data-rec-state]')?.textContent.includes('录制中'), null, { timeout: 15000 });
+  await page.waitForTimeout(2800);
+  await openPanel('[data-record-panel]');
+  await page.click('#rec-stop');
+  // waitForFunction 不等待 async 断言返回的 Promise，改为等页面自身状态回到「未在录制」（recording-finish 返回并 applyDetail 之后）
+  try {
+    await page.waitForFunction(() => (document.querySelector('[data-rec-state]')?.textContent || '').includes('未在录制'), null, { timeout: 20000 });
+  } catch (error) {
+    const diag = await page.evaluate(() => ({
+      recState: document.querySelector('[data-rec-state]')?.textContent,
+      toasts: [...document.querySelectorAll('.toast')].map((el) => el.textContent),
+      buttons: [...document.querySelectorAll('#rec-stop,#rec-cancel')].map((el) => ({ id: el.id, disabled: el.disabled, text: el.textContent })),
+      summary: document.querySelector('[data-record-panel] summary')?.textContent,
+    }));
+    console.error('REC-DIAG', JSON.stringify(diag), JSON.stringify(await getDetail().then((d) => d.recordings.map((rec) => ({ kind: rec.kind, status: rec.status, size: rec.size }))).catch((e) => String(e))));
+    throw error;
+  }
+  await page.waitForFunction(() => (document.querySelector('[data-record-panel] summary')?.textContent || '').includes('2 个'), null, { timeout: 5000 });
+  detail = await getDetail();
+  const video = detail.recordings.find((rec) => rec.kind === 'video');
+  assert.ok(video && video.status === 'ready' && video.size > 1000, `真实摄像头录像应保存成功：${JSON.stringify(detail.recordings.map((rec) => ({ kind: rec.kind, status: rec.status, size: rec.size, mime: rec.mime })))}`);
+  assert.match((await page.locator('[data-device-panel]').textContent()) || '', /ws63-A @ COM11/);
+  assert.ok(buttonCalls.includes('start'));
+  assert.deepEqual(lightCalls.slice(0, 4), [true, false, true, false], '录音开始亮 → 暂停灭 → 继续亮 → 结束灭');
+  assert.equal(lightCalls[lightCalls.length - 1], false, '录像结束指示灯熄灭');
+  assert.deepEqual(errors, [], `页面异常：${errors.join('；')}`);
+});
+
+test('UI 会议中心：多人视频会议（WebRTC 模拟设备）与手机扫码签到/会议终端', { timeout: 150000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'lina', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  // 两个参与者各用一个浏览器实例：无头 Chromium 会节流后台标签页的模拟摄像头帧
+  const browserA = await launchWithFakeMedia(t);
+  const browserB = await launchWithFakeMedia(t);
+  const ctxA = await browserA.newContext({ permissions: ['microphone', 'camera'] });
+  const ctxB = await browserB.newContext({ permissions: ['microphone', 'camera'] });
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+  pageA.setDefaultTimeout(10000);
+  pageB.setDefaultTimeout(10000);
+  const errors = [];
+  pageA.on('pageerror', (err) => errors.push(String(err)));
+  pageB.on('pageerror', (err) => errors.push(String(err)));
+  const openPanel = (page, sel) => page.evaluate((selector) => { const el = document.querySelector(selector); if (el) el.open = true; }, sel);
+  await loginAs(pageA, started.url, 'author');
+  await pageA.click('a[href="#/meetings"]');
+  await pageA.waitForSelector('[data-create-box]');
+  await pageA.click('[data-create-box] summary');
+  await pageA.fill('#meeting-title', '多人视频会议测试');
+  await pageA.fill('#meeting-agenda', '预算调整\n付款安排');
+  await pageA.check('[data-create-user][value="lina"]');
+  await pageA.click('#meeting-create-submit');
+  await pageA.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('多人视频会议测试'));
+  await pageA.click('#meeting-start');
+  await pageA.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('进行中'));
+  await loginAs(pageB, started.url, 'lina');
+  await pageB.goto(started.url + '/#/meetings');
+  await pageB.waitForSelector('[data-consent-confirm]');
+  await pageB.click('[data-consent-confirm]');
+  await pageB.waitForFunction(() => document.querySelector('[data-consent-panel] summary')?.textContent.includes('1/2'));
+  await pageA.click('[data-consent-confirm]');
+  await pageA.waitForFunction(() => document.querySelector('[data-consent-panel] summary')?.textContent.includes('2/2'));
+  // 预置转写、纪要并确认，供手机端查看与提交任务
+  await pageA.evaluate(async (sample) => {
+    const call = async (body) => { const r = await fetch('/api/meeting', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); const d = await r.json(); if (!r.ok) throw new Error(d.error?.message || r.status); return d; };
+    const list = await call({ action: 'list' });
+    const id = list.items[0].id;
+    await call({ action: 'transcript-import', meetingId: id, text: sample });
+    await call({ action: 'minutes-generate', meetingId: id });
+    await call({ action: 'minutes-confirm', meetingId: id });
+  }, MEETING_SAMPLE);
+  await pageA.reload();
+  await pageB.reload();
+  await pageA.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('多人视频会议测试'));
+  await pageB.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('多人视频会议测试'));
+  // A 加入视频会议
+  await openPanel(pageA, '[data-live-panel]');
+  await pageA.click('#live-join');
+  await pageA.waitForSelector('[data-live-local]', { timeout: 15000 });
+  await pageA.waitForFunction(() => document.querySelector('[data-live-status]')?.textContent.includes('已加入视频会议'));
+  // B 加入；双方建立 WebRTC 连接并看到对方画面
+  await openPanel(pageB, '[data-live-panel]');
+  await pageB.click('#live-join');
+  await pageB.waitForSelector('[data-live-local]', { timeout: 15000 });
+  const remoteMediaReady = (page) => page.waitForFunction(() => {
+    const v = document.querySelector('[data-live-remote-video]');
+    const stream = v && v.srcObject;
+    if (!stream) return false;
+    // 已建立 P2P 并收到对端音视频轨道（远端音频到达=媒体通路已打通；视频轨已协商）
+    const audioFlowing = stream.getAudioTracks().some((track) => !track.muted);
+    const hasVideo = stream.getVideoTracks().length > 0;
+    const connected = (document.querySelector('[data-live-status]')?.textContent || '').includes('已连接 1 / 1');
+    return audioFlowing && hasVideo && connected;
+  }, null, { timeout: 20000 });
+  await remoteMediaReady(pageA);
+  await remoteMediaReady(pageB);
+  await pageA.waitForTimeout(1500);
+  await pageA.waitForFunction(() => document.querySelector('[data-live-peers]')?.textContent.includes('李娜'));
+  assert.match((await pageB.locator('[data-live-peers]').textContent()) || '', /张伟/);
+  // 静音切换
+  await openPanel(pageA, '[data-live-panel]');
+  await pageA.click('[data-live-mic]');
+  await pageA.waitForFunction(() => document.querySelector('[data-live-mic]')?.textContent.includes('打开麦克风'));
+  // B 离开后 A 的远端画面移除
+  await openPanel(pageB, '[data-live-panel]');
+  await pageB.click('[data-live-leave]');
+  await pageA.waitForFunction(() => !document.querySelector('[data-live-peer]'), null, { timeout: 15000 });
+  await openPanel(pageA, '[data-live-panel]');
+  await pageA.click('[data-live-leave]');
+  // 参会邀请、扫码签到与会议终端
+  await pageA.reload();
+  await pageA.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('多人视频会议测试'));
+  await openPanel(pageA, '[data-join-panel]');
+  await pageA.waitForSelector('[data-checkin-qr]');
+  assert.ok(((await pageA.locator('[data-checkin-qr]').getAttribute('src')) || '').startsWith('data:image/'));
+  const checkinUrl = (await pageA.locator('[data-checkin-url]').innerText()).trim();
+  const terminalUrl = (await pageA.locator('[data-terminal-url]').innerText()).trim();
+  assert.match(checkinUrl, /\/meeting-join\.html\?checkin=/);
+  assert.match(terminalUrl, /\/meeting-terminal\.html\?key=/);
+  await pageA.click('[data-invite-create]');
+  let invite = null;
+  for (let attempt = 0; attempt < 50 && !invite; attempt++) {
+    await pageA.waitForTimeout(100);
+    invite = started.service.store.db.prepare("SELECT token FROM meeting_invites WHERE username='lina' ORDER BY created DESC LIMIT 1").get();
+  }
+  assert.ok(invite && invite.token, '应生成个人参会邀请');
+  await openPanel(pageA, '[data-join-panel]');
+  await pageA.waitForSelector('[data-invite-item]');
+  const inviteUrl = started.url + '/meeting-join.html?invite=' + invite.token;
+  const mobileCtx = await browserA.newContext({ viewport: { width: 390, height: 844 } });
+  // 扫码签到页（无登录）
+  const m1 = await mobileCtx.newPage();
+  const mobileErrors = [];
+  m1.on('pageerror', (err) => mobileErrors.push(String(err)));
+  await m1.goto(checkinUrl);
+  await m1.waitForSelector('[data-checkin-name="lina"]');
+  assert.match(await m1.locator('[data-join-title]').innerText(), /多人视频会议测试/);
+  await m1.click('[data-checkin-name="lina"]');
+  await m1.waitForFunction(() => document.querySelector('[data-join-mode="checkin"]')?.textContent.includes('已签到'));
+  // 个人邀请页：查看已确认纪要、签到、提交任务
+  const m2 = await mobileCtx.newPage();
+  m2.on('pageerror', (err) => mobileErrors.push(String(err)));
+  await m2.goto(inviteUrl);
+  await m2.waitForSelector('[data-join-title]');
+  assert.match(await m2.locator('[data-join-minutes]').innerText(), /采购预算调整为80万元/);
+  assert.equal(started.service.store.db.prepare("SELECT status FROM meeting_tasks WHERE assignee='lina'").get().status, '待办');
+  await m2.click('[data-join-task-done]');
+  await m2.waitForFunction(() => [...document.querySelectorAll('[data-join-task-status]')].some((el) => el.textContent.includes('待复核')));
+  assert.equal(started.service.store.db.prepare("SELECT status FROM meeting_tasks WHERE assignee='lina'").get().status, '待复核');
+  // 会议终端页：二维码、签到进度、纪要确认状态
+  const term = await mobileCtx.newPage();
+  await term.goto(terminalUrl);
+  await term.waitForSelector('[data-terminal-title]');
+  assert.match(await term.locator('[data-terminal-title]').innerText(), /多人视频会议测试/);
+  assert.ok(((await term.locator('[data-terminal-qr]').getAttribute('src')) || '').startsWith('data:image/'));
+  await term.waitForFunction(() => document.querySelector('[data-terminal-count]')?.textContent.trim().startsWith('1 /'), null, { timeout: 10000 });
+  assert.match(await term.locator('[data-terminal-checkins]').innerText(), /李娜/);
+  assert.match(await term.locator('[data-terminal-minutes]').innerText(), /已由.*确认/);
+  await mobileCtx.close();
+  assert.deepEqual(mobileErrors, [], `手机页面异常：${mobileErrors.join('；')}`);
+  assert.deepEqual(errors, [], `页面异常：${errors.join('；')}`);
+});

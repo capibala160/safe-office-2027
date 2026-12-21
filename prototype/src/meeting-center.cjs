@@ -1,7 +1,8 @@
 'use strict';
 
-// 智能会议中心（v0.82）：会议管理、录制（录音/录像/录屏/上传分片）、转写与发言人、
-// 本地/AI 纪要（人工确认后生效）、会议智能审查、决议与督办任务、跨会议知识查询、归档与脱敏。
+// 智能会议中心（v0.82/v0.83）：会议管理、录制（录音/录像/录屏/上传分片）、转写与发言人、
+// 本地/AI 纪要（人工确认后生效）、会议智能审查、决议与督办任务、跨会议知识查询、归档与脱敏；
+// v0.83 增加多人视频会议信令、参会邀请/签到/会议终端、离线转写与 WS63 设备联动。
 const crypto = require('node:crypto');
 const M = require('../public/office-meeting.js');
 
@@ -93,7 +94,30 @@ function prepare(db) {
     CREATE INDEX IF NOT EXISTS meeting_transcript_meeting ON meeting_transcript(meeting_id, start_ms);
     CREATE INDEX IF NOT EXISTS meeting_decisions_meeting ON meeting_decisions(meeting_id);
     CREATE INDEX IF NOT EXISTS meeting_recordings_meeting ON meeting_recordings(meeting_id);
+    CREATE TABLE IF NOT EXISTS meeting_invites (
+      id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'participant', token TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending',
+      created TEXT NOT NULL, expires TEXT NOT NULL DEFAULT '', accepted_at TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS meeting_invites_meeting ON meeting_invites(meeting_id);
+    CREATE TABLE IF NOT EXISTS meeting_checkins (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL, identity TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'qr', created TEXT NOT NULL, UNIQUE(meeting_id, identity)
+    );
+    CREATE TABLE IF NOT EXISTS meeting_live_peers (
+      meeting_id TEXT NOT NULL, peer_id TEXT NOT NULL, username TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+      joined_at TEXT NOT NULL, last_seen TEXT NOT NULL, mic INTEGER NOT NULL DEFAULT 1, cam INTEGER NOT NULL DEFAULT 1, screen INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (meeting_id, peer_id)
+    );
+    CREATE TABLE IF NOT EXISTS meeting_live_signals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL, from_peer TEXT NOT NULL, to_peer TEXT NOT NULL,
+      kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS meeting_live_signals_to ON meeting_live_signals(meeting_id, to_peer, id);
   `);
+  const columns = /** @type {any[]} */ (db.prepare('PRAGMA table_info(meetings)').all()).map((column) => column.name);
+  if (!columns.includes('checkin_token')) db.exec("ALTER TABLE meetings ADD COLUMN checkin_token TEXT NOT NULL DEFAULT ''");
+  if (!columns.includes('terminal_token')) db.exec("ALTER TABLE meetings ADD COLUMN terminal_token TEXT NOT NULL DEFAULT ''");
 }
 
 /** @param {any} value @returns {string[]} */
@@ -496,9 +520,9 @@ function listTasks(db, meetingId) {
 // ---------- 主要动作处理 ----------
 
 /**
- * @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType @param {any} media
+ * @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType @param {any} media @param {any} [device]
  */
-async function handle(service, context, auth, input, ErrorType, media) {
+async function handle(service, context, auth, input, ErrorType, media, device = null) {
   const db = service.store.db;
   prepare(db);
   const actor = String(context.actor || '');
@@ -527,7 +551,60 @@ async function handle(service, context, auth, input, ErrorType, media) {
     if (row.archived || row.status === '已归档' || row.status === '已销毁') fail('会议已归档，内容只读');
   };
   const userName = (/** @type {string} */ username) => displayName(users, username);
+  const ensureTokens = (/** @type {any} */ row) => {
+    if (row.checkin_token && row.terminal_token) return row;
+    const checkinToken = row.checkin_token || crypto.randomBytes(18).toString('base64url');
+    const terminalToken = row.terminal_token || crypto.randomBytes(18).toString('base64url');
+    db.prepare('UPDATE meetings SET checkin_token=?,terminal_token=? WHERE id=?').run(checkinToken, terminalToken, row.id);
+    row.checkin_token = checkinToken;
+    row.terminal_token = terminalToken;
+    return row;
+  };
+  const originOf = () => {
+    const lan = Array.isArray(service.meetingLanUrls) && service.meetingLanUrls.length ? String(service.meetingLanUrls[0]) : '';
+    const fallback = typeof context.origin === 'string' && context.origin ? context.origin : 'http://127.0.0.1:7812';
+    return (lan || fallback).replace(/\/+$/, '');
+  };
+  const qrSafe = (/** @type {string} */ url) => { try { return require('./qr.cjs').toDataUrl(url, { cellSize: 4, margin: 1 }); } catch { return ''; } };
+  const inviteRows = (/** @type {any} */ row) => {
+    const base = originOf();
+    return /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_invites WHERE meeting_id=? ORDER BY created DESC').all(row.id)).map((invite) => {
+      const url = base + '/meeting-join.html?invite=' + encodeURIComponent(invite.token);
+      return { id: invite.id, username: invite.username, name: invite.name || userName(invite.username), role: invite.role, status: invite.status, created: invite.created, expires: invite.expires, acceptedAt: invite.accepted_at, url, qr: qrSafe(url) };
+    });
+  };
+  const checkinRows = (/** @type {any} */ row) => /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_checkins WHERE meeting_id=? ORDER BY created').all(row.id)).map((item) => ({ id: item.id, username: item.username, name: item.name, via: item.via, created: item.created }));
+  const consentCompleteOf = (/** @type {any} */ row) => {
+    const requiredNames = [...new Set([row.owner, ...participantsOf(row)].filter(Boolean))];
+    const consentedNames = new Set(/** @type {any[]} */ (db.prepare('SELECT username FROM meeting_consents WHERE meeting_id=? AND consented=1').all(row.id)).map((item) => item.username));
+    return requiredNames.every((name) => consentedNames.has(name));
+  };
+  const deviceInfo = () => {
+    if (device && typeof device.describe === 'function') return device.describe();
+    return { light: { configured: false, port: '', device: '', pin: null, error: '未配置录制指示灯设备' }, button: { configured: false, port: '', device: '', ttlSec: 0, error: '未配置 WS63 实体按键' } };
+  };
+  const applyLight = async (/** @type {string} */ meetingId, /** @type {boolean} */ on, /** @type {string} */ reason) => {
+    if (!device || typeof device.setLight !== 'function' || !deviceInfo().light.configured) return null;
+    let result;
+    try { result = await device.setLight(on); } catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+    const ok = !!result?.ok;
+    logEvent(db, meetingId, 'system', '设备联动', '录制指示灯' + (on ? '开' : '关') + '（' + reason + '）' + (ok ? '成功' : '失败：' + (result?.error || '未知错误')));
+    try { service.auditAction('system', '会议室设备联动', { meetingId, on: !!on, reason, ok, error: result?.error || '' }); } catch { /* ignore */ }
+    return result;
+  };
+  const cleanupLive = (/** @type {string} */ meetingId) => {
+    db.prepare('DELETE FROM meeting_live_peers WHERE meeting_id=?').run(meetingId);
+    db.prepare('DELETE FROM meeting_live_signals WHERE meeting_id=?').run(meetingId);
+  };
+  const pruneLive = (/** @type {string} */ meetingId) => {
+    const cutoff = new Date(Date.now() - 45000).toISOString();
+    db.prepare('DELETE FROM meeting_live_peers WHERE meeting_id=? AND last_seen<?').run(meetingId, cutoff);
+  };
+  const livePeerRows = (/** @type {string} */ meetingId, /** @type {string} */ excludePeerId) => /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_live_peers WHERE meeting_id=? ORDER BY joined_at, peer_id').all(meetingId))
+    .filter((peer) => peer.peer_id !== excludePeerId)
+    .map((peer) => ({ peerId: peer.peer_id, username: peer.username, displayName: peer.display_name || peer.username, joinedAt: peer.joined_at, mic: !!peer.mic, cam: !!peer.cam, screen: !!peer.screen }));
   const detailOf = (/** @type {any} */ row) => {
+    ensureTokens(row);
     const meeting = summaryOut(db, row, users, today);
     const required = [...new Set([row.owner, ...participantsOf(row)].filter(Boolean))];
     const consentRows = /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_consents WHERE meeting_id=?').all(row.id));
@@ -571,15 +648,36 @@ async function handle(service, context, auth, input, ErrorType, media) {
     const events = /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_events WHERE meeting_id=? ORDER BY id DESC LIMIT 30').all(row.id)).map((item) => ({ id: item.id, actor: item.actor, action: item.action, note: item.note, created: item.created })).reverse();
     const notices = /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_task_notices WHERE meeting_id=? ORDER BY id DESC LIMIT 20').all(row.id));
     const asrConfigured = !!String(process.env.SAFE_OFFICE_ASR || '').match(/^(1|true|yes|on)$/i) && !!process.env.TENCENT_ASR_SECRET_ID && !!process.env.TENCENT_ASR_SECRET_KEY;
+    const offlineAsrConfigured = !!String(process.env.SAFE_OFFICE_MEETING_OFFLINE_ASR_CMD || '').trim();
     const model = typeof service.getState === 'function' ? service.getState(context).model || {} : {};
     const archive = /** @type {any} */ (db.prepare('SELECT created,actor,digest FROM meeting_archives WHERE meeting_id=?').get(row.id));
+    const manager = canManageMeeting(row, actor, admin);
+    const checkins = checkinRows(row);
+    const base = originOf();
+    const checkinUrl = base + '/meeting-join.html?checkin=' + encodeURIComponent(row.checkin_token);
+    const terminalUrl = base + '/meeting-terminal.html?key=' + encodeURIComponent(row.terminal_token);
+    let join = null;
+    if (manager) {
+      join = { checkinUrl, checkinQr: qrSafe(checkinUrl), terminalUrl, terminalQr: qrSafe(terminalUrl), invites: inviteRows(row) };
+    } else if (actor) {
+      const own = /** @type {any} */ (db.prepare("SELECT * FROM meeting_invites WHERE meeting_id=? AND username=? ORDER BY created DESC LIMIT 1").get(row.id, actor));
+      if (own) {
+        const url = base + '/meeting-join.html?invite=' + encodeURIComponent(own.token);
+        join = { inviteUrl: url, inviteQr: qrSafe(url), inviteStatus: own.status };
+      }
+    }
+    pruneLive(row.id);
+    const livePeers = /** @type {any[]} */ (db.prepare('SELECT peer_id FROM meeting_live_peers WHERE meeting_id=?').all(row.id));
+    const consentOk = consents.every((item) => item.consented);
     return {
-      meeting, consents, consentComplete: consents.every((item) => item.consented), recordings, transcript, minutes, decisions, tasks,
+      meeting, consents, consentComplete: consentOk, recordings, transcript, minutes, decisions, tasks,
       reviews, attachments, events, notices, archive: archive ? { created: archive.created, actor: archive.actor, digest: archive.digest } : null,
-      canManage: canManageMeeting(row, actor, admin), canRecord: canManageMeeting(row, actor, admin) && !row.archived && row.status === '进行中',
+      canManage: manager, canRecord: manager && !row.archived && row.status === '进行中',
+      checkins, join, device: deviceInfo(), livePeers: livePeers.length,
+      canLive: consentOk && row.status === '进行中' && !row.archived && !!actor,
       today, options: { levels: LEVELS, kinds: Object.keys(KINDS), retentionDefault: 90 },
       users: users.map((/** @type {any} */ user) => ({ username: user.username, displayName: user.displayName || user.username, role: user.role, department: user.department || '' })),
-      asr: { configured: asrConfigured, available: asrConfigured },
+      asr: { configured: asrConfigured, available: asrConfigured, offlineConfigured: offlineAsrConfigured },
       llm: { cloud: model.location === 'cloud', model: model.model || null },
       mediaStatus: media ? media.status() : null,
     };
@@ -684,6 +782,8 @@ async function handle(service, context, auth, input, ErrorType, media) {
     const active = /** @type {any[]} */ (db.prepare("SELECT id FROM meeting_recordings WHERE meeting_id=? AND status IN ('recording','paused')").all(row.id));
     if (active.length) fail('仍有录制未结束，请先结束录制');
     db.prepare('UPDATE meetings SET status=?,ended_at=?,updated=? WHERE id=?').run('已结束', now, now, row.id);
+    cleanupLive(row.id);
+    await applyLight(row.id, false, '结束会议');
     logEvent(db, row.id, actor, '结束会议', '');
     audit('结束会议', { id: row.id });
     return { detail: detailOf(getMeeting(row.id)) };
@@ -723,6 +823,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
       .run(id, row.id, kind, name, mime, 'recording', now, actor, now, now);
     logEvent(db, row.id, actor, '开始' + KINDS[kind].label, name);
     audit('开始会议' + KINDS[kind].label, { meetingId: row.id, recordingId: id, kind });
+    await applyLight(row.id, true, '开始' + KINDS[kind].label);
     return { recording: { id, kind, name, mime, status: 'recording', startedAt: now }, detail: detailOf(getMeeting(row.id)) };
   }
 
@@ -759,6 +860,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
       db.prepare('UPDATE meeting_recordings SET status=?,paused_ms=paused_ms+?,paused_at=\'\',updated=? WHERE id=?').run('recording', extra, now, rec.id);
       logEvent(db, rec.meeting_id, actor, '继续' + (KINDS[rec.kind]?.label || '录制'), '');
     }
+    if (rec.status === 'recording' || rec.status === 'paused') await applyLight(rec.meeting_id, action === 'recording-resume', action === 'recording-pause' ? '暂停录制' : '继续录制');
     return { detail: detailOf(getMeeting(rec.meeting_id)) };
   }
 
@@ -783,6 +885,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
     const label = KINDS[rec.kind]?.label || '录制';
     logEvent(db, row.id, actor, '完成' + label, rec.name + ' · ' + Math.round(buffer.length / 1024) + ' KB');
     audit('保存会议' + label, { meetingId: row.id, recordingId: rec.id, bytes: buffer.length, durationMs: Math.round(durationMs), sha256: stored.sha256 });
+    await applyLight(row.id, false, '结束' + label);
     return { recording: { id: rec.id, sha256: stored.sha256, size: buffer.length, durationMs: Math.round(durationMs) }, detail: detailOf(getMeeting(row.id)) };
   }
 
@@ -795,6 +898,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
     db.prepare('DELETE FROM meeting_recordings WHERE id=?').run(rec.id);
     logEvent(db, rec.meeting_id, actor, '放弃' + (KINDS[rec.kind]?.label || '录制'), rec.name);
     audit('放弃会议录制', { meetingId: rec.meeting_id, recordingId: rec.id });
+    await applyLight(rec.meeting_id, false, '放弃录制');
     return { detail: detailOf(getMeeting(rec.meeting_id)) };
   }
 
@@ -945,17 +1049,51 @@ async function handle(service, context, auth, input, ErrorType, media) {
     const rec = /** @type {any} */ (db.prepare('SELECT * FROM meeting_recordings WHERE id=?').get(String(input.recordingId || '')));
     if (!rec) notFound('录制不存在');
     const row = requireManage(rec.meeting_id);
-    if (row.level === '机密') throw new ErrorType('FORBIDDEN', '机密会议禁止云端转写，请使用本地转写稿导入', 403);
     if (rec.status !== 'ready' || !rec.sha256) fail('请先完成录制');
-    const ext = (/\.(wav|mp3|m4a)$/i.exec(rec.name) || [])[1]?.toLowerCase() || (rec.mime === 'audio/wav' ? 'wav' : rec.mime === 'audio/mpeg' ? 'mp3' : rec.mime === 'audio/mp4' ? 'm4a' : '');
-    if (!ext) fail('云端转写仅支持 wav/mp3/m4a 音频，请使用本地转写或导入转写稿');
-    const asr = require('./asr.cjs').createAsrFromEnv(process.env);
-    if (!asr) throw new ErrorType('CONFLICT', '未配置云端转写服务，请使用本地转写稿导入', 409);
     const stored = media.get(rec.sha256);
     if (!stored) notFound('录制内容不存在');
+    const modeInput = input.mode === 'cloud' ? 'cloud' : (input.mode === 'offline' ? 'offline' : '');
+    const offline = require('./meeting-asr-local.cjs').createOfflineAsrFromEnv(process.env);
+    const cloud = require('./asr.cjs').createAsrFromEnv(process.env);
+    const useOffline = modeInput === 'offline' || (!modeInput && !!offline);
+    const maxSeq0 = Number(/** @type {any} */ (db.prepare('SELECT COALESCE(MAX(seq),0) AS m FROM meeting_transcript WHERE meeting_id=?').get(row.id))?.m || 0);
+    const insertSegment = db.prepare('INSERT INTO meeting_transcript(meeting_id,recording_id,seq,start_ms,end_ms,speaker,text,source,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)');
+    if (useOffline) {
+      if (!offline) throw new ErrorType('CONFLICT', '未配置离线转写命令（SAFE_OFFICE_MEETING_OFFLINE_ASR_CMD），请导入本地转写稿', 409);
+      const ext = (/\.(wav|mp3|m4a|mp4|webm|ogg)$/i.exec(rec.name) || [])[1]?.toLowerCase()
+        || (/wav/.test(rec.mime) ? 'wav' : (/mpeg|mp3/.test(rec.mime) ? 'mp3' : (/mp4|m4a/.test(rec.mime) ? 'm4a' : (/webm/.test(rec.mime) ? 'webm' : (/ogg/.test(rec.mime) ? 'ogg' : '')))));
+      if (!ext) fail('离线转写不支持此媒体格式');
+      let out;
+      try {
+        out = await Promise.resolve().then(() => offline.transcribeBuffer(stored.content, ext));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        audit('会议离线转写失败', { meetingId: row.id, recordingId: rec.id, message: message.slice(0, 120) });
+        throw new ErrorType('BAD_GATEWAY', '离线转写失败：' + message.slice(0, 160), 502);
+      }
+      const segs = (out.segments || []).slice(0, 500);
+      if (!segs.length) fail('离线转写未返回片段');
+      let seq = maxSeq0;
+      for (const seg of segs) {
+        const startMs = Math.max(0, Math.min(86400000, Number(seg.startMs) || 0));
+        const endMs = Math.max(startMs + 600, Math.min(86400000, Number(seg.endMs) || startMs + Math.max(1500, Math.min(30000, String(seg.text || '').length * 250))));
+        const text = textValue(seg.text, 2000);
+        if (!text) continue;
+        seq++;
+        insertSegment.run(row.id, rec.id, seq, startMs, endMs, textValue(seg.speaker, 30) || '发言人1', text, 'asr-local', now, now);
+      }
+      if (seq === maxSeq0) fail('离线转写未返回有效片段');
+      logEvent(db, row.id, actor, '离线转写', (seq - maxSeq0) + ' 段 · ' + (out.engine || 'local'));
+      audit('会议离线转写', { meetingId: row.id, recordingId: rec.id, segments: seq - maxSeq0, engine: out.engine || 'local' });
+      return { mode: 'offline', segments: seq - maxSeq0, text: out.text || '', engine: out.engine || 'local', detail: detailOf(getMeeting(row.id)) };
+    }
+    if (row.level === '机密') throw new ErrorType('FORBIDDEN', '机密会议禁止云端转写，请使用本地离线转写或导入转写稿', 403);
+    const ext = (/\.(wav|mp3|m4a)$/i.exec(rec.name) || [])[1]?.toLowerCase() || (rec.mime === 'audio/wav' ? 'wav' : rec.mime === 'audio/mpeg' ? 'mp3' : rec.mime === 'audio/mp4' ? 'm4a' : '');
+    if (!ext) fail('云端转写仅支持 wav/mp3/m4a 音频，请使用本地离线转写或导入转写稿');
+    if (!cloud) throw new ErrorType('CONFLICT', '未配置云端转写服务，请使用本地离线转写或导入转写稿', 409);
     let result;
     try {
-      result = await asr.transcribeBuffer(stored.content, ext);
+      result = await cloud.transcribeBuffer(stored.content, ext);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       audit('会议云端转写失败', { meetingId: row.id, recordingId: rec.id, message: message.slice(0, 120) });
@@ -963,13 +1101,11 @@ async function handle(service, context, auth, input, ErrorType, media) {
     }
     const text = textValue(result.text, 2000);
     if (!text) fail('云端转写结果为空');
-    const maxSeq = Number(/** @type {any} */ (db.prepare('SELECT COALESCE(MAX(seq),0) AS m FROM meeting_transcript WHERE meeting_id=?').get(row.id))?.m || 0);
     const duration = Number(rec.duration_ms) || Math.min(86400000, Math.max(3000, text.length * 250));
-    const info = db.prepare('INSERT INTO meeting_transcript(meeting_id,recording_id,seq,start_ms,end_ms,speaker,text,source,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(row.id, rec.id, maxSeq + 1, 0, duration, '发言人1', text, 'asr', now, now);
+    const info = insertSegment.run(row.id, rec.id, maxSeq0 + 1, 0, duration, '发言人1', text, 'asr', now, now);
     logEvent(db, row.id, actor, '云端转写', text.length + ' 字');
     audit('会议云端转写', { meetingId: row.id, recordingId: rec.id, bytes: stored.size, requestId: result.requestId || '' });
-    return { segmentId: String(info.lastInsertRowid), text, detail: detailOf(getMeeting(row.id)) };
+    return { mode: 'cloud', segmentId: String(info.lastInsertRowid), text, detail: detailOf(getMeeting(row.id)) };
   }
 
   if (action === 'minutes-generate' || action === 'minutes-ai') {
@@ -1143,6 +1279,151 @@ async function handle(service, context, auth, input, ErrorType, media) {
     return { detail: detailOf(getMeeting(row.id)) };
   }
 
+  if (action === 'invite-create') {
+    const row = requireManage(input.meetingId);
+    requireEditable(row);
+    ensureTokens(row);
+    const requested = arrayOf(input.usernames);
+    if (requested.length > 60) fail('邀请对象过多');
+    const validNames = new Set(users.map((/** @type {any} */ user) => user.username));
+    if (requested.some((name) => !validNames.has(name))) fail('邀请对象不存在或已禁用');
+    const targets = requested.length ? [...new Set(requested)] : [...new Set([row.owner, ...participantsOf(row)].filter(Boolean))];
+    if (!targets.length) fail('请选择邀请对象');
+    const expires = M.addDays(today, 2) + 'T23:59:59.000Z';
+    let createdCount = 0;
+    const fresh = [];
+    for (const username of targets) {
+      const existing = /** @type {any} */ (db.prepare("SELECT id FROM meeting_invites WHERE meeting_id=? AND username=? AND status='pending' AND expires>=? ORDER BY created DESC LIMIT 1").get(row.id, username, now));
+      if (existing) continue;
+      db.prepare("DELETE FROM meeting_invites WHERE meeting_id=? AND username=? AND status='pending'").run(row.id, username);
+      const token = crypto.randomBytes(18).toString('base64url');
+      db.prepare("INSERT INTO meeting_invites(id,meeting_id,username,name,role,token,status,created,expires,accepted_at,created_by) VALUES (?,?,?,?, 'participant', ?, 'pending', ?, ?, '', ?)")
+        .run(crypto.randomUUID(), row.id, username, userName(username), token, now, expires, actor);
+      createdCount++;
+      fresh.push(username);
+    }
+    logEvent(db, row.id, actor, '生成参会邀请', '新生成 ' + createdCount + ' 个');
+    audit('生成会议邀请', { meetingId: row.id, created: createdCount, targets: targets.length });
+    if (fresh.length) { try { await require('./writing-push.cjs').notify(db, fresh, true); } catch { /* 推送未配置不影响邀请生成 */ } }
+    return { created: createdCount, invites: inviteRows(row), detail: detailOf(getMeeting(row.id)) };
+  }
+
+  if (action === 'invite-revoke') {
+    const invite = /** @type {any} */ (db.prepare('SELECT * FROM meeting_invites WHERE id=?').get(String(input.id || '')));
+    if (!invite) notFound('邀请不存在');
+    const row = requireManage(invite.meeting_id);
+    db.prepare('DELETE FROM meeting_invites WHERE id=?').run(invite.id);
+    logEvent(db, row.id, actor, '撤销参会邀请', invite.name || invite.username);
+    audit('撤销会议邀请', { meetingId: row.id, inviteId: invite.id });
+    return { detail: detailOf(getMeeting(row.id)) };
+  }
+
+  if (action === 'device-light') {
+    const row = requireManage(input.meetingId);
+    if (!device) throw new ErrorType('CONFLICT', '未配置会议室设备联动', 409);
+    const on = input.on === true;
+    const result = await device.setLight(on);
+    const ok = !!result?.ok;
+    logEvent(db, row.id, actor, '手动设备联动', '录制指示灯' + (on ? '开' : '关') + (ok ? '成功' : '失败：' + (result?.error || '')));
+    audit('会议室设备联动', { meetingId: row.id, on, manual: true, ok, error: result?.error || '' });
+    if (!ok) throw new ErrorType(result?.configured === false ? 'CONFLICT' : 'BAD_GATEWAY', result?.error || '设备联动失败', result?.configured === false ? 409 : 502);
+    return { result, detail: detailOf(getMeeting(row.id)) };
+  }
+
+  if (action === 'device-button') {
+    const row = requireManage(input.meetingId);
+    requireEditable(row);
+    if (row.status !== '进行中') fail('请先开始会议');
+    const purpose = String(input.purpose || '');
+    if (!['start', 'pause', 'resume', 'stop'].includes(purpose)) fail('实体按键用途无效');
+    if (purpose === 'start' && !consentCompleteOf(row)) throw new ErrorType('CONFLICT', '请先完成录制告知并取得全体参会人同意', 409);
+    const info = deviceInfo();
+    if (!device || !info.button.configured) throw new ErrorType('CONFLICT', info.button.error || '未配置 WS63 实体按键（SAFE_OFFICE_MEETING_BUTTON_PORT）', 409);
+    const result = await device.pressButton(purpose);
+    logEvent(db, row.id, actor, 'WS63 实体按键 · ' + purpose, result.approved ? '已批准（' + result.summary + '）' : ('未批准：' + (result.method || '用户取消/超时')));
+    audit('会议室实体按键', { meetingId: row.id, purpose, approved: !!result.approved, summary: result.summary || '', method: result.method || '' });
+    return { result, detail: detailOf(getMeeting(row.id)) };
+  }
+
+  if (action === 'live-join') {
+    if (!actor) fail('请登录后加入视频会议');
+    const row = requireView(input.meetingId);
+    if (row.status !== '进行中') fail('请先开始会议再加入视频会议');
+    if (row.archived) fail('会议已归档');
+    if (!consentCompleteOf(row)) throw new ErrorType('CONFLICT', '请先完成全体参会人录制告知同意后再加入视频会议', 409);
+    pruneLive(row.id);
+    const existing = /** @type {any[]} */ (db.prepare('SELECT peer_id FROM meeting_live_peers WHERE meeting_id=?').all(row.id));
+    if (existing.length >= 8) fail('视频会议最多 8 人（演示级 mesh）');
+    const previous = /** @type {any[]} */ (db.prepare('SELECT peer_id FROM meeting_live_peers WHERE meeting_id=? AND username=?').all(row.id, actor));
+    for (const old of previous) {
+      db.prepare('DELETE FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').run(row.id, old.peer_id);
+      db.prepare('DELETE FROM meeting_live_signals WHERE meeting_id=? AND (from_peer=? OR to_peer=?)').run(row.id, old.peer_id, old.peer_id);
+    }
+    const peerId = crypto.randomBytes(9).toString('hex');
+    db.prepare('INSERT INTO meeting_live_peers(meeting_id,peer_id,username,display_name,joined_at,last_seen,mic,cam,screen) VALUES (?,?,?,?,?,?,1,1,0)').run(row.id, peerId, actor, userName(actor), now, now);
+    logEvent(db, row.id, actor, '加入视频会议', '');
+    audit('加入会议视频会议', { meetingId: row.id, peerId });
+    return { peerId, self: { peerId, username: actor, displayName: userName(actor) }, peers: livePeerRows(row.id, peerId), pollMs: 800, staleSec: 45 };
+  }
+
+  if (action === 'live-poll') {
+    const row = requireView(input.meetingId);
+    const peerId = textValue(input.peerId, 40);
+    const peer = /** @type {any} */ (db.prepare('SELECT * FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').get(row.id, peerId));
+    if (!peer || peer.username !== actor) return { gone: true, signals: [], peers: [] };
+    db.prepare('UPDATE meeting_live_peers SET last_seen=? WHERE meeting_id=? AND peer_id=?').run(now, row.id, peerId);
+    pruneLive(row.id);
+    const signals = /** @type {any[]} */ (db.prepare('SELECT id,from_peer,kind,payload FROM meeting_live_signals WHERE meeting_id=? AND to_peer=? ORDER BY id LIMIT 200').all(row.id, peerId));
+    if (signals.length) {
+      const del = db.prepare('DELETE FROM meeting_live_signals WHERE id=?');
+      for (const sig of signals) del.run(sig.id);
+    }
+    return {
+      gone: false, now,
+      signals: signals.map((sig) => { let payload = {}; try { payload = JSON.parse(sig.payload); } catch { payload = {}; } return { id: sig.id, from: sig.from_peer, kind: sig.kind, payload }; }),
+      peers: livePeerRows(row.id, peerId),
+    };
+  }
+
+  if (action === 'live-signal') {
+    const row = requireView(input.meetingId);
+    const peerId = textValue(input.peerId, 40);
+    const peer = /** @type {any} */ (db.prepare('SELECT * FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').get(row.id, peerId));
+    if (!peer || peer.username !== actor) fail('视频会议会话已失效，请重新加入');
+    const kind = String(input.kind || '');
+    if (!['offer', 'answer', 'ice', 'bye'].includes(kind)) fail('信令类型无效');
+    const to = textValue(input.to, 40);
+    if (!to || to === peerId) fail('信令目标无效');
+    const payload = input.payload && typeof input.payload === 'object' ? input.payload : null;
+    if (!payload) fail('信令内容无效');
+    const serialized = JSON.stringify(payload);
+    if (serialized.length > 70000) fail('信令内容过大');
+    const target = db.prepare('SELECT 1 AS ok FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').get(row.id, to);
+    if (target) db.prepare('INSERT INTO meeting_live_signals(meeting_id,from_peer,to_peer,kind,payload,created) VALUES (?,?,?,?,?,?)').run(row.id, peerId, to, kind, serialized, now);
+    return { ok: true, delivered: !!target };
+  }
+
+  if (action === 'live-media') {
+    const row = requireView(input.meetingId);
+    const peerId = textValue(input.peerId, 40);
+    const info = db.prepare('UPDATE meeting_live_peers SET mic=?,cam=?,screen=?,last_seen=? WHERE meeting_id=? AND peer_id=? AND username=?')
+      .run(input.mic === true ? 1 : 0, input.cam === true ? 1 : 0, input.screen === true ? 1 : 0, now, row.id, peerId, actor);
+    return { ok: info.changes > 0 };
+  }
+
+  if (action === 'live-leave') {
+    const row = getMeeting(input.meetingId);
+    if (!row) return { ok: true };
+    const peerId = textValue(input.peerId, 40);
+    const peer = /** @type {any} */ (db.prepare('SELECT * FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').get(row.id, peerId));
+    if (peer && peer.username === actor) {
+      db.prepare('DELETE FROM meeting_live_peers WHERE meeting_id=? AND peer_id=?').run(row.id, peerId);
+      db.prepare('DELETE FROM meeting_live_signals WHERE meeting_id=? AND (from_peer=? OR to_peer=?)').run(row.id, peerId, peerId);
+      logEvent(db, row.id, actor, '离开视频会议', '');
+    }
+    return { ok: true };
+  }
+
   if (action === 'search') {
     return searchKnowledge(service, context, input);
   }
@@ -1154,7 +1435,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
     if (row.status !== '已结束') fail('请先结束会议再归档');
     const detail = detailOf(row);
     const snapshot = {
-      version: 'meeting-archive-v1', created: now, actor, meeting: detail.meeting, consents: detail.consents,
+      version: 'meeting-archive-v1', created: now, actor, meeting: detail.meeting, consents: detail.consents, checkins: detail.checkins,
       recordings: detail.recordings.map((/** @type {any} */ rec) => ({ id: rec.id, kind: rec.kind, name: rec.name, mime: rec.mime, size: rec.size, sha256: rec.sha256, durationMs: rec.durationMs, startedAt: rec.startedAt, endedAt: rec.endedAt })),
       transcript: detail.transcript, minutes: detail.minutes, decisions: detail.decisions, tasks: detail.tasks,
       reviews: detail.reviews, attachments: detail.attachments.map((/** @type {any} */ att) => ({ id: att.id, name: att.name, mime: att.mime, size: att.size, sha256: att.sha256, uploadedBy: att.uploadedBy, created: att.created })),
@@ -1190,6 +1471,8 @@ async function handle(service, context, auth, input, ErrorType, media) {
       lines.push(snapshot.minutes?.text || '（无纪要）');
       lines.push('', '录制媒体：');
       for (const rec of snapshot.recordings || []) lines.push(`- ${rec.kind} · ${rec.name} · ${rec.size} 字节 · sha256 ${rec.sha256}`);
+      lines.push('', '签到：');
+      for (const item of snapshot.checkins || []) lines.push(`- ${item.name} · ${item.via} · ${item.created}`);
       lines.push('', '附件：');
       for (const att of snapshot.attachments || []) lines.push(`- ${att.name} · ${att.size} 字节 · sha256 ${att.sha256}`);
       content = lines.join('\n');
@@ -1248,7 +1531,7 @@ async function handle(service, context, auth, input, ErrorType, media) {
     const counts = { recordings: recordings.length, attachments: attachments.length };
     db.exec('BEGIN IMMEDIATE');
     try {
-      for (const table of ['meeting_recordings', 'meeting_transcript', 'meeting_minutes', 'meeting_decisions', 'meeting_task_notices', 'meeting_tasks', 'meeting_reviews', 'meeting_attachments', 'meeting_archives']) {
+      for (const table of ['meeting_recordings', 'meeting_transcript', 'meeting_minutes', 'meeting_decisions', 'meeting_task_notices', 'meeting_tasks', 'meeting_reviews', 'meeting_attachments', 'meeting_archives', 'meeting_invites', 'meeting_checkins', 'meeting_live_peers', 'meeting_live_signals']) {
         db.prepare(`DELETE FROM ${table} WHERE meeting_id=?`).run(row.id);
       }
       db.prepare("UPDATE meetings SET status='已销毁',archived=0,archive_digest='',agenda='',materials='[]',updated=? WHERE id=?").run(now, row.id);
@@ -1502,4 +1785,119 @@ async function dispatch(db, notify, today) {
   return sent;
 }
 
-module.exports = { prepare, handle, dispatch, searchKnowledge, keywords, mediaAccess, attachmentAccess, priorDecisions, mergeAiMinutes, parseAiMinutes };
+/**
+ * 手机扫码/邀请/会议终端入口（令牌即凭据，无需登录会话；仅返回该会议范围内的信息）。
+ * @param {any} service @param {any} auth @param {any} input @param {any} ErrorType
+ */
+function joinHandle(service, auth, input, ErrorType) {
+  const db = service.store.db;
+  prepare(db);
+  const now = new Date().toISOString();
+  const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+  const users = (auth?.listUsers?.() || []).filter((/** @type {any} */ user) => !user.disabled);
+  const nameOf = (/** @type {string} */ username) => users.find((/** @type {any} */ user) => user.username === username)?.displayName || username;
+  const fail = (/** @type {string} */ message, status = 400) => { throw new ErrorType(status === 404 ? 'NOT_FOUND' : (status === 403 ? 'FORBIDDEN' : 'BAD_REQUEST'), message, status); };
+  const audit = (/** @type {string} */ kind, /** @type {any} */ detail) => { try { service.auditAction('手机端', kind, detail); } catch { /* ignore */ } };
+  const origin = textValue(input.origin, 200).replace(/\/+$/, '') || 'http://127.0.0.1:7812';
+  const qrSafe = (/** @type {string} */ url) => { try { return require('./qr.cjs').toDataUrl(url, { cellSize: 4, margin: 1 }); } catch { return ''; } };
+  const inviteToken = textValue(input.invite, 200);
+  const checkinToken = textValue(input.checkin, 200);
+  const terminalToken = textValue(input.terminal, 200);
+  const action = typeof input.action === 'string' ? input.action : '';
+  const publicMeeting = (/** @type {any} */ meeting) => ({ title: meeting.title, status: meeting.status, scheduledAt: meeting.scheduled_at, startedAt: meeting.started_at, endedAt: meeting.ended_at, location: meeting.location, chair: meeting.chair, agenda: meeting.agenda, consentNote: meeting.consent_note, caseId: meeting.case_id });
+  if (terminalToken) {
+    const meeting = /** @type {any} */ (db.prepare("SELECT * FROM meetings WHERE terminal_token=? AND terminal_token<>''").get(terminalToken));
+    if (!meeting || meeting.status === '已销毁') fail('会议终端链接无效或已失效', 404);
+    const checkinUrl = origin + '/meeting-join.html?checkin=' + encodeURIComponent(meeting.checkin_token);
+    const checkins = /** @type {any[]} */ (db.prepare('SELECT * FROM meeting_checkins WHERE meeting_id=? ORDER BY created').all(meeting.id)).map((item) => ({ name: item.name, via: item.via, created: item.created }));
+    const minutes = /** @type {any} */ (db.prepare('SELECT confirmed,confirmed_by,confirmed_at,version,updated FROM meeting_minutes WHERE meeting_id=?').get(meeting.id));
+    const requiredNames = [...new Set([meeting.owner, ...participantsOf(meeting)].filter(Boolean))];
+    const live = /** @type {any} */ (db.prepare('SELECT COUNT(*) AS n FROM meeting_live_peers WHERE meeting_id=?').get(meeting.id));
+    return { mode: 'terminal', meeting: publicMeeting(meeting), checkinUrl, checkinQr: qrSafe(checkinUrl), checkins, checkinCount: checkins.length, expectedCount: requiredNames.length, minutes: minutes ? { confirmed: !!minutes.confirmed, confirmedBy: minutes.confirmed_by || '', confirmedAt: minutes.confirmed_at || '', version: minutes.version, updated: minutes.updated } : null, livePeers: Number(live?.n || 0), today };
+  }
+  if (inviteToken) {
+    const invite = /** @type {any} */ (db.prepare('SELECT * FROM meeting_invites WHERE token=?').get(inviteToken));
+    if (!invite) fail('参会邀请链接无效', 404);
+    const meeting = /** @type {any} */ (db.prepare('SELECT * FROM meetings WHERE id=?').get(invite.meeting_id));
+    if (!meeting || meeting.status === '已销毁') fail('会议不存在或已销毁', 404);
+    if (invite.expires && invite.expires < now) fail('参会邀请已过期，请联系会议发起人重新生成', 404);
+    const inviteState = () => {
+      const identity = invite.username ? 'user:' + invite.username : 'guest:' + invite.id;
+      const checkin = /** @type {any} */ (db.prepare('SELECT * FROM meeting_checkins WHERE meeting_id=? AND identity=?').get(meeting.id, identity));
+      const tasks = invite.username ? listTasks(db, meeting.id).filter((task) => task.confirmed && task.assignee === invite.username).map((task) => {
+        const overdue = task.status === '待办' && task.due < today;
+        return { id: task.id, title: task.title, assignee: task.assignee, due: task.due, status: task.status, note: task.note, overdue, label: task.status === '待办' ? (overdue ? '已逾期' : task.due === today ? '今日到期' : '待办') : task.status };
+      }) : [];
+      const minutesRow = /** @type {any} */ (db.prepare('SELECT * FROM meeting_minutes WHERE meeting_id=?').get(meeting.id));
+      let minutes = null;
+      if (minutesRow && minutesRow.confirmed) {
+        /** @type {any} */
+        let structured = {};
+        try { structured = JSON.parse(minutesRow.structured || '{}'); } catch { structured = {}; }
+        minutes = { confirmed: true, confirmedBy: nameOf(minutesRow.confirmed_by || ''), confirmedAt: minutesRow.confirmed_at, updated: minutesRow.updated, text: minutesRow.text, decisions: (structured.decisions || []).map((/** @type {any} */ item) => ({ text: item.text, speaker: item.speaker || '', startMs: item.startMs || 0 })), tasks: (structured.tasks || []).map((/** @type {any} */ item) => ({ title: item.title, assignee: item.assignee || '', due: item.due || '' })) };
+      }
+      const count = Number(/** @type {any} */ (db.prepare('SELECT COUNT(*) AS n FROM meeting_checkins WHERE meeting_id=?').get(meeting.id))?.n || 0);
+      return { mode: 'invite', invite: { role: invite.role, status: invite.status, expires: invite.expires }, participant: { username: invite.username || '', displayName: invite.username ? nameOf(invite.username) : (invite.name || '来宾') }, meeting: publicMeeting(meeting), checkedIn: !!checkin, checkinAt: checkin?.created || '', checkinCount: count, tasks, minutes, today };
+    };
+    if (action === 'checkin') {
+      const identity = invite.username ? 'user:' + invite.username : 'guest:' + invite.id;
+      const name = invite.username ? nameOf(invite.username) : (invite.name || '来宾');
+      const inserted = db.prepare("INSERT OR IGNORE INTO meeting_checkins(meeting_id,identity,username,name,via,created) VALUES (?,?,?,?, 'invite', ?)").run(meeting.id, identity, invite.username || '', name, now);
+      db.prepare("UPDATE meeting_invites SET status='accepted',accepted_at=? WHERE id=?").run(now, invite.id);
+      invite.status = 'accepted'; invite.accepted_at = now;
+      if (inserted.changes) {
+        db.prepare('INSERT INTO meeting_events(meeting_id,actor,action,note,created) VALUES (?,?,?,?,?)').run(meeting.id, invite.username || 'guest', '手机扫码签到', name + '（邀请）', now);
+        audit('手机扫码签到', { meetingId: meeting.id, username: invite.username || '', name, via: 'invite' });
+      }
+      return { ok: true, state: inviteState() };
+    }
+    if (action === 'task-done') {
+      if (!invite.username) fail('来宾邀请不能操作督办任务', 403);
+      const task = /** @type {any} */ (db.prepare('SELECT * FROM meeting_tasks WHERE id=?').get(String(input.taskId || '')));
+      if (!task || task.meeting_id !== meeting.id) fail('督办任务不存在', 404);
+      if (!task.confirmed || task.assignee !== invite.username) fail('仅任务责任人可提交完成', 403);
+      if (task.status !== '待办') fail('当前状态不可提交完成');
+      db.prepare("UPDATE meeting_tasks SET status='待复核',note=?,updated=? WHERE id=?").run(textValue(input.note, 300) || task.note || '手机端提交', now, task.id);
+      db.prepare('INSERT INTO meeting_events(meeting_id,actor,action,note,created) VALUES (?,?,?,?,?)').run(meeting.id, invite.username, '手机提交督办完成', task.title.slice(0, 60), now);
+      audit('手机提交会议督办完成', { meetingId: meeting.id, taskId: task.id });
+      return { ok: true, state: inviteState() };
+    }
+    if (action && action !== 'state') fail('未知的参会操作');
+    return inviteState();
+  }
+  if (checkinToken) {
+    const meeting = /** @type {any} */ (db.prepare("SELECT * FROM meetings WHERE checkin_token=? AND checkin_token<>''").get(checkinToken));
+    if (!meeting || meeting.status === '已销毁') fail('签到二维码无效或已失效', 404);
+    const required = [...new Set([meeting.owner, ...participantsOf(meeting)].filter(Boolean))];
+    const checked = new Set(/** @type {any[]} */ (db.prepare('SELECT identity FROM meeting_checkins WHERE meeting_id=?').all(meeting.id)).map((item) => item.identity));
+    const state = () => ({ mode: 'checkin', meeting: publicMeeting(meeting), participants: required.map((username) => ({ username, displayName: nameOf(username), checked: checked.has('user:' + username) })), checkedCount: checked.size, today });
+    if (action === 'checkin') {
+      const username = textValue(input.username, 60);
+      const guest = textValue(input.name, 30);
+      let identity; let name; let who;
+      if (username) {
+        if (!required.includes(username)) fail('请选择参会人名单中的姓名');
+        identity = 'user:' + username;
+        name = nameOf(username);
+        who = username;
+      } else {
+        if (guest.length < 2) fail('请填写姓名（至少 2 个字）');
+        identity = 'guest:' + guest;
+        name = guest;
+        who = 'guest';
+      }
+      const inserted = db.prepare("INSERT OR IGNORE INTO meeting_checkins(meeting_id,identity,username,name,via,created) VALUES (?,?,?,?, 'qr', ?)").run(meeting.id, identity, username || '', name, now);
+      if (inserted.changes) {
+        db.prepare('INSERT INTO meeting_events(meeting_id,actor,action,note,created) VALUES (?,?,?,?,?)').run(meeting.id, who, '手机扫码签到', name, now);
+        audit('手机扫码签到', { meetingId: meeting.id, username: username || '', name, via: 'qr' });
+      }
+      checked.add(identity);
+      return { ok: true, checkedIn: true, name, state: state() };
+    }
+    return state();
+  }
+  fail('缺少参会/签到令牌', 404);
+  return {};
+}
+
+module.exports = { prepare, handle, joinHandle, dispatch, searchKnowledge, keywords, mediaAccess, attachmentAccess, priorDecisions, mergeAiMinutes, parseAiMinutes };
