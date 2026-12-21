@@ -148,6 +148,8 @@
     通知: { title: /通知|通告/, body: [/各部门|各单位|各科室|全体员工/, /特此通知|请遵照执行|请认真贯彻|自.{0,12}起(?:施行|执行)/, /联系人|联系电话|附件/] },
     报告: { title: /报告/, body: [/现将|汇报如下|工作报告|情况报告/, /特此报告/, /主送|落款|日期/] },
     制度: { title: /管理办法|管理制度|实施细则|规定|章程|规范/, body: [/管理办法|管理制度|实施细则|总则|附则/, /第一条|第1条|总则|附则/, /适用范围|施行|解释|修订/, /员工|部门|公司|单位/] },
+    采购单: { title: /采购申请|请购单|采购订单|采购单|预算表|立项申请/, body: [/预算金额|申请金额|采购预算|预算总额|采购内容|采购申请|请购/, /申请部门|申请人|项目名称|采购项目/, /数量|规格|型号|用途|需求/, /预计|交付|到货|采购方式/] },
+    付款凭证: { title: /付款回单|银行回单|付款凭证|支付凭证|转账回单|付款记录|电子回单/, body: [/付款金额|实付金额|交易金额|支付金额/, /付款日期|交易日期|转账日期|记账日期/, /付款方|付款人|付款账户|收款方|收款人|对方户名/, /回单编号|交易流水|流水号|凭证号|付款状态|交易状态/] },
   };
 
   /** @param {string} title @param {string} body */
@@ -197,9 +199,14 @@
     { key: 'quoteDate', labels: ['报价日期', '报价时间'], type: 'date', severity: '中' },
     { key: 'acceptResult', labels: ['验收结论', '验收意见', '验收结果'], type: 'text', severity: '高' },
     { key: 'paymentTerms', labels: ['付款条件', '付款方式', '付款期限', '支付方式', '结算方式', '账期'], type: 'text', severity: '中' },
+    { key: 'budgetAmount', labels: ['预算金额', '采购预算', '预算总额', '申请金额', '预算限额'], type: 'amount', severity: '严重' },
+    { key: 'paidAmount', labels: ['实付金额', '付款金额', '交易金额', '支付金额', '付款总额'], type: 'amount', severity: '严重' },
+    { key: 'payDate', labels: ['付款日期', '支付日期', '交易日期', '转账日期', '记账日期'], type: 'date', severity: '中' },
+    { key: 'paymentStatus', labels: ['付款状态', '交易状态', '转账状态'], type: 'text', severity: '高' },
+    { key: 'serialNo', labels: ['交易流水号', '回单编号', '流水号', '凭证号'], type: 'text', severity: '中' },
   ];
   /** @type {Record<string, string>} */
-  const FIELD_LABEL = { contractNo: '编号', buyer: '买方/甲方', seller: '卖方/乙方', total: '金额', untaxed: '不含税金额', tax: '税额', rate: '税率', unitPrice: '单价', quantity: '数量', signDate: '签署日期', invoiceDate: '开票日期', deliveryDate: '交付日期', acceptDate: '验收日期', quoteDate: '报价日期', acceptResult: '验收结论', paymentTerms: '付款条件' };
+  const FIELD_LABEL = { contractNo: '编号', buyer: '买方/甲方', seller: '卖方/乙方', total: '金额', untaxed: '不含税金额', tax: '税额', rate: '税率', unitPrice: '单价', quantity: '数量', signDate: '签署日期', invoiceDate: '开票日期', deliveryDate: '交付日期', acceptDate: '验收日期', quoteDate: '报价日期', acceptResult: '验收结论', paymentTerms: '付款条件', budgetAmount: '预算金额', paidAmount: '付款金额', payDate: '付款日期', paymentStatus: '付款状态', serialNo: '流水号' };
   const ALL_FIELD_LABELS = FIELD_DEFS.flatMap(def => def.labels);
   /** @type {{def:any, pattern:RegExp}[] | null} */
   let fieldRegexes = null;
@@ -259,7 +266,7 @@
   /** @param {any} entry @param {any} other */
   function sameValue(entry, other) {
     const key = entry.key;
-    if (key === 'total' || key === 'untaxed' || key === 'tax' || key === 'unitPrice') {
+    if (key === 'total' || key === 'untaxed' || key === 'tax' || key === 'unitPrice' || key === 'budgetAmount' || key === 'paidAmount') {
       if (typeof entry.parsed !== 'number' || typeof other.parsed !== 'number') return String(entry.parsed) === String(other.parsed);
       return Math.abs(entry.parsed - other.parsed) <= 0.01;
     }
@@ -269,7 +276,7 @@
       const sameUnit = !entry.parsed.unit || !other.parsed.unit || entry.parsed.unit === other.parsed.unit;
       return entry.parsed.value === other.parsed.value && sameUnit;
     }
-    if (key === 'signDate' || key === 'invoiceDate' || key === 'deliveryDate' || key === 'acceptDate' || key === 'quoteDate') {
+    if (key === 'signDate' || key === 'invoiceDate' || key === 'deliveryDate' || key === 'acceptDate' || key === 'quoteDate' || key === 'payDate') {
       return entry.parsed && other.parsed && entry.parsed.iso === other.parsed.iso;
     }
     return String(entry.parsed) === String(other.parsed);
@@ -294,14 +301,131 @@
   /** @param {any} entry */
   function displayValue(entry) {
     if (!entry) return '（未载明）';
-    if (entry.key === 'total' || entry.key === 'untaxed' || entry.key === 'tax' || entry.key === 'unitPrice') return typeof entry.parsed === 'number' ? entry.parsed + ' 元' : entry.raw;
+    if (entry.key === 'total' || entry.key === 'untaxed' || entry.key === 'tax' || entry.key === 'unitPrice' || entry.key === 'budgetAmount' || entry.key === 'paidAmount') return typeof entry.parsed === 'number' ? entry.parsed + ' 元' : entry.raw;
     if (entry.key === 'rate') return (entry.parsed ?? entry.raw) + '%';
     if (entry.key === 'quantity') return entry.parsed ? entry.parsed.value + (entry.parsed.unit || '') : entry.raw;
-    if (['signDate', 'invoiceDate', 'deliveryDate', 'acceptDate', 'quoteDate'].includes(entry.key)) return entry.parsed?.iso || entry.raw;
+    if (['signDate', 'invoiceDate', 'deliveryDate', 'acceptDate', 'quoteDate', 'payDate'].includes(entry.key)) return entry.parsed?.iso || entry.raw;
     return entry.parsed || entry.raw;
   }
 
-  /** 跨文件关联审查：字段一致性、单价×数量、发票税额、验收数量/结论、日期先后。
+  /** 财务穿透式关联：采购(预算) → 合同 → 验收 → 发票 → 付款回单 的资金链条核对。
+   * @param {any[]} all @param {any} current @param {string} body @param {(finding:any)=>void} add @param {{start:number,quote:string,line:number}} endAnchor */
+  function applyFinancialTrace(all, current, body, add, endAnchor) {
+    const byType = (/** @type {string} */ type) => all.filter(doc => doc.type === type);
+    const contracts = byType('合同');
+    const budgets = byType('采购单');
+    const accepts = byType('验收单');
+    const invoices = byType('发票');
+    const payments = byType('付款凭证');
+    if (!budgets.length && !invoices.length && !payments.length) return;
+    const contract = contracts[0] || null;
+    const budget = budgets[0] || null;
+    const accept = accepts[0] || null;
+    const amountOf = (/** @type {any} */ doc, /** @type {string} */ key) => {
+      const entry = doc ? firstEntry(doc.fields, key) : null;
+      return entry && typeof entry.parsed === 'number' ? { entry, value: entry.parsed } : null;
+    };
+    const anchorFor = (/** @type {string[]} */ keys) => {
+      for (const key of keys) { const entry = firstEntry(current.fields, key); if (entry) return anchorText(body, entry.start); }
+      return anchorText(body, endAnchor.start);
+    };
+    const push = (/** @type {any} */ finding) => add({ role: '财务穿透', kind: '穿透', ...finding });
+    const cite = (/** @type {any} */ entry, /** @type {any} */ doc) => citeEntry(entry, doc.title, doc.type, doc.id);
+    const contractTotal = amountOf(contract, 'total');
+    const budgetAmount = (budget && (amountOf(budget, 'budgetAmount') || amountOf(budget, 'total'))) || null;
+    const invoiceTotals = /** @type {{doc:any,total:{entry:any,value:number}}[]} */ (invoices.map(doc => ({ doc, total: amountOf(doc, 'total') })).filter(item => item.total));
+    const invoiceSum = Math.round(invoiceTotals.reduce((sum, item) => sum + item.total.value, 0) * 100) / 100;
+    const paidItems = /** @type {{doc:any,paid:{entry:any,value:number}}[]} */ (payments.map(doc => ({ doc, paid: amountOf(doc, 'paidAmount') || amountOf(doc, 'total') })).filter(item => item.paid));
+    const paidSum = Math.round(paidItems.reduce((sum, item) => sum + item.paid.value, 0) * 100) / 100;
+    const money = (/** @type {number} */ value) => Math.round(value * 100) / 100;
+
+    // 1) 预算控制：合同金额不得超过采购预算/申请金额
+    if (contractTotal && budgetAmount && contractTotal.value > budgetAmount.value + 0.01) {
+      push({
+        ...anchorFor(['total']), issue: '合同金额超过预算金额', risk: '严重', rule: 'trace.budgetExceed',
+        basis: '《' + contract.title + '》合同金额 ' + contractTotal.value + ' 元超过《' + budget.title + '》预算/申请金额 ' + budgetAmount.value +
+          ' 元，超出 ' + money(contractTotal.value - budgetAmount.value) + ' 元；请核对是否履行预算调整或追加审批。',
+        citations: [cite(contractTotal.entry, contract), cite(budgetAmount.entry, budget)], crossDocs: [contract.title, budget.title],
+      });
+    }
+
+    // 2) 付款金额链条：付款 ≤ 发票 ≤ 合同
+    if (paidItems.length) {
+      if (contractTotal && paidSum > contractTotal.value + 0.01) {
+        push({
+          ...anchorFor(['paidAmount', 'total']), issue: '累计付款超过合同金额', risk: '严重', rule: 'trace.paidExceedContract',
+          basis: '付款凭证合计 ' + paidSum + ' 元超过《' + contract.title + '》合同金额 ' + contractTotal.value + ' 元，超出 ' +
+            money(paidSum - contractTotal.value) + ' 元，请核对是否重复付款或合同变更。',
+          citations: [cite(contractTotal.entry, contract), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))], crossDocs: [contract.title, ...payments.map(doc => doc.title)],
+        });
+      }
+      if (!invoices.length) {
+        push({
+          ...anchorFor(['paidAmount', 'total']), issue: '已发生付款但未匹配到发票', risk: '中', rule: 'trace.invoiceNoPay',
+          basis: '已提供付款凭证（合计 ' + paidSum + ' 元）但未提供任何发票，无法核对付款依据与税前扣除凭证。',
+          citations: paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc)), crossDocs: payments.map(doc => doc.title),
+        });
+      } else if (paidSum > invoiceSum + 0.01) {
+        push({
+          ...anchorFor(['paidAmount', 'total']), issue: '累计付款超过发票金额', risk: '高', rule: 'trace.paidExceedInvoice',
+          basis: '付款凭证合计 ' + paidSum + ' 元超过发票合计 ' + invoiceSum + ' 元，超出 ' + money(paidSum - invoiceSum) + ' 元；请核对是否存在无票付款或发票缺失。',
+          citations: [...invoiceTotals.slice(0, 2).map(item => cite(item.total.entry, item.doc)), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))],
+          crossDocs: [...invoices.map(doc => doc.title), ...payments.map(doc => doc.title)],
+        });
+      }
+      const failed = payments.find(doc => { const status = firstEntry(doc.fields, 'paymentStatus'); return status && /失败|退回|退票|冲正|撤销|拒绝|异常/.test(status.raw); });
+      if (failed) {
+        const status = firstEntry(failed.fields, 'paymentStatus');
+        push({
+          ...anchorFor(['paymentStatus', 'paidAmount']), issue: '付款状态异常（' + status.raw + '）', risk: '高', rule: 'trace.paymentFailed',
+          basis: '《' + failed.title + '》付款状态为「' + status.raw + '」，该笔付款可能未实际到账或已退回，请核对银行流水。',
+          citations: [cite(status, failed)], crossDocs: [failed.title],
+        });
+      }
+      const payDates = /** @type {{doc:any,entry:any}[]} */ (payments.map(doc => ({ doc, entry: firstEntry(doc.fields, 'payDate') })).filter(item => item.entry && item.entry.parsed));
+      const signDate = contract ? firstEntry(contract.fields, 'signDate') : null;
+      const earlyPay = signDate && signDate.parsed ? payDates.find(item => item.entry.parsed.iso < signDate.parsed.iso) : undefined;
+      if (signDate && signDate.parsed && earlyPay) {
+        const first = earlyPay;
+        push({
+          ...anchorFor(['payDate', 'signDate', 'paidAmount']), issue: '付款日期早于合同签署日期', risk: '高', rule: 'trace.payBeforeSign',
+          basis: '《' + first.doc.title + '》付款日期 ' + first.entry.parsed.iso + ' 早于《' + contract.title + '》签署日期 ' + signDate.parsed.iso + '，付款缺乏合同依据。',
+          citations: [cite(first.entry, first.doc), cite(signDate, contract)], crossDocs: [first.doc.title, contract.title],
+        });
+      }
+      const invoiceDates = /** @type {{doc:any,entry:any}[]} */ (invoices.map(doc => ({ doc, entry: firstEntry(doc.fields, 'invoiceDate') })).filter(item => item.entry && item.entry.parsed));
+      if (invoiceDates.length && payDates.length) {
+        const earliestInvoice = invoiceDates.map(item => item.entry.parsed.iso).sort()[0];
+        const early = payDates.find(item => item.entry.parsed.iso < earliestInvoice);
+        if (early) {
+          push({
+            ...anchorFor(['payDate', 'invoiceDate', 'paidAmount']), issue: '付款日期早于发票日期', risk: '中', rule: 'trace.payBeforeInvoice',
+            basis: '《' + early.doc.title + '》付款日期 ' + early.entry.parsed.iso + ' 早于最早开票日期 ' + earliestInvoice + '，请核对先款后票是否符合约定及税前扣除要求。',
+            citations: [cite(early.entry, early.doc), cite(invoiceDates[0].entry, invoiceDates[0].doc)], crossDocs: [early.doc.title, invoiceDates[0].doc.title],
+          });
+        }
+      }
+      if (accept) {
+        const result = firstEntry(accept.fields, 'acceptResult');
+        if (result && /不合格|未通过|不通过|未达标|整改|返工/.test(result.raw)) {
+          push({
+            ...anchorFor(['acceptResult', 'paymentTerms', 'paidAmount']), issue: '验收不合格但已发生付款', risk: '高', rule: 'trace.acceptFailedPaid',
+            basis: '《' + accept.title + '》验收结论「' + result.raw + '」，但已有付款合计 ' + paidSum + ' 元；请核对付款是否满足验收合格前提，必要时暂停后续付款并追偿。',
+            citations: [cite(result, accept), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))], crossDocs: [accept.title, ...payments.map(doc => doc.title)],
+          });
+        }
+      }
+      if (contract && !accept && /验收/.test(contract.body)) {
+        push({
+          ...anchorFor(['paymentTerms', 'paidAmount', 'total']), issue: '已付款但未提供验收单，无法核对付款前提', risk: '中', rule: 'trace.acceptMissing',
+          basis: '合同约定验收相关条款且已发生付款 ' + paidSum + ' 元，但未提供验收单；请补充验收记录以证明付款条件已满足。',
+          citations: paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc)), crossDocs: payments.map(doc => doc.title),
+        });
+      }
+    }
+  }
+
+  /** 跨文件关联审查：字段一致性、单价×数量、发票税额、验收数量/结论、日期先后、财务穿透。
    * @param {string} body @param {any[]} references @param {{title?:string, docType?:string, docId?:string}} [options] */
   function crossReview(body, references, options = {}) {
     const title = options.title || '';
@@ -329,6 +453,7 @@
         const mine = firstEntry(current.fields, def.key);
         const theirs = firstEntry(ref.fields, def.key);
         // 合同与发票的金额关系、合同与验收单的数量关系由专门规则判定（发票可分期、验收可部分）
+        if (['paidAmount', 'payDate', 'paymentStatus', 'serialNo', 'budgetAmount'].includes(def.key)) continue;
         if (def.key === 'total' && ((current.type === '合同' && ref.type === '发票') || (current.type === '发票' && ref.type === '合同'))) continue;
         if (def.key === 'quantity' && (current.type === '验收单' || ref.type === '验收单')) continue;
         if (!mine || !theirs || sameValue(mine, theirs)) continue;
@@ -486,6 +611,8 @@
         crossDocs: [a.doc.title, b.doc.title],
       });
     }
+    // 5) 财务穿透：采购(预算) → 合同 → 验收 → 发票 → 付款回单
+    applyFinancialTrace(all, current, body, push, endAnchor);
     return findings.sort((x, y) => x.start - y.start);
   }
 
@@ -700,6 +827,441 @@
     return '';
   }
 
+  // ---------- 合同条款依赖与冲突分析 ----------
+  /** 识别付款、交付、验收、生效条件、付款比例、期限之间的依赖与潜在冲突。 @param {string} body @param {{title?:string, docType?:string}} [options] */
+  function clauseDependency(body, options = {}) {
+    const type = options.docType || classifyDocument(options.title || '', body).type;
+    if (type !== '合同' && !/合同|协议|条款/.test(body)) return [];
+    /** @type {any[]} */
+    const findings = [];
+    const seen = new Set();
+    const push = (/** @type {any} */ finding) => {
+      const key = [finding.rule, finding.start].join('|');
+      if (seen.has(key)) return;
+      seen.add(key);
+      findings.push({ role: '条款依赖', kind: '依赖', line: lineOf(body, finding.start), ...finding });
+    };
+    const first = (/** @type {RegExp} */ pattern) => pattern.exec(body);
+    const span = (/** @type {RegExpExecArray} */ match) => {
+      let end = match.index + match[0].length;
+      if (body[end] === '。') end++;
+      const start = match.index;
+      return { start, quote: body.slice(start, end), line: lineOf(body, start) };
+    };
+
+    // 1) 付款 / 交付 / 验收 / 开票 互为前提（循环依赖）
+    const payAfterAccept = /(?:验收合格|验收通过|验收完成|验收后)[^。\n]{0,12}(?:支付|付款|付清)/g.exec(body);
+    const acceptAfterPay = /(?:支付|付款|付清|结清)[^。\n]{0,14}(?:后|之日起)[^。\n]{0,10}(?:组织|进行|开展)?验收/.exec(body);
+    if (payAfterAccept && acceptAfterPay && payAfterAccept.index !== acceptAfterPay.index) {
+      push({
+        ...span(payAfterAccept), issue: '付款与验收互为前提（循环依赖）', risk: '严重', rule: 'dependency.acceptPayCycle',
+        basis: '一处约定「验收合格后付款」，另一处约定「付款后验收」，双方均以对方完成为前提，义务无法启动。请明确“先交付并验收、后付款”的单向顺序。',
+        citations: [{ kind: '原文', line: lineOf(body, payAfterAccept.index), offset: payAfterAccept.index, quote: payAfterAccept[0] }, { kind: '原文', line: lineOf(body, acceptAfterPay.index), offset: acceptAfterPay.index, quote: acceptAfterPay[0] }],
+        replacement: '付款与验收：货物交付后 10 个工作日内由甲方组织验收，验收合格且乙方开具合规发票后 15 个工作日内支付相应款项；验收不以付款为前提。',
+      });
+    }
+    const payAfterDelivery = /(?:交付|交货|到货|安装完成)[^。\n]{0,10}(?:后|之日起)[^。\n]{0,12}(?:支付|付款|付清)/.exec(body);
+    const deliveryAfterPay = /(?:收到|在收到|待收到)[^。\n]{0,12}(?:货款|款项|预付款|首付款|首期款)[^。\n]{0,8}(?:后|之日起)[^。\n]{0,10}(?:交付|交货|发货|供货)|(?:先付款后发货|款到发货|款到后发货)/.exec(body);
+    if (payAfterDelivery && deliveryAfterPay) {
+      push({
+        ...span(payAfterDelivery), issue: '付款与交付互为前提（循环依赖）', risk: '严重', rule: 'dependency.payDeliveryCycle',
+        basis: '一处约定「交付后付款」，另一处约定「收到款项后交付/款到发货」，交货与付款互为前提，合同无法履行。请约定单向履行顺序或明确预付款与尾款节点。',
+        citations: [{ kind: '原文', line: lineOf(body, payAfterDelivery.index), offset: payAfterDelivery.index, quote: payAfterDelivery[0] }, { kind: '原文', line: lineOf(body, deliveryAfterPay.index), offset: deliveryAfterPay.index, quote: deliveryAfterPay[0] }],
+        replacement: '交付与付款：合同签订后 5 个工作日内甲方支付合同总价的 30% 作为预付款；乙方应于收到预付款后 20 个工作日内完成交付；验收合格后 15 个工作日内甲方支付剩余款项。',
+      });
+    }
+    const payAfterInvoice = /(?:收到?|依据|凭)[^。\n]{0,6}(?:合规)?(?:发票|增值税专用发票)[^。\n]{0,10}(?:后|之日起)[^。\n]{0,10}(?:支付|付款)/.exec(body);
+    const invoiceAfterPay = /(?:支付|付款|付清|收到货款)[^。\n]{0,14}(?:后|之日起)[^。\n]{0,8}(?:开具|开)[^。\n]{0,6}发票|先付款后开票/.exec(body);
+    if (payAfterInvoice && invoiceAfterPay) {
+      push({
+        ...span(payAfterInvoice), issue: '开票与付款互为前提（循环依赖）', risk: '高', rule: 'dependency.invoicePayCycle',
+        basis: '同时约定「收到发票后付款」与「付款后开具发票」，开票与付款互为前提。建议明确先票后款或先款后票，并约定开票时限。',
+        citations: [{ kind: '原文', line: lineOf(body, payAfterInvoice.index), offset: payAfterInvoice.index, quote: payAfterInvoice[0] }, { kind: '原文', line: lineOf(body, invoiceAfterPay.index), offset: invoiceAfterPay.index, quote: invoiceAfterPay[0] }],
+      });
+    }
+
+    // 2) 生效条件：多重生效条件冲突；生效条件与履行顺序循环
+    const effectiveSign = /(?:自|于)[^。\n]{0,12}(?:签字|盖章|签署|签订)[^。\n]{0,10}(?:之日起|之日|后)?[^。\n]{0,4}生效|(?:双方)?(?:签字|盖章|签署|签订)[^。\n]{0,8}生效/.exec(body);
+    const effectivePay = /(?:自|于)[^。\n]{0,12}(?:支付|付清|收到|到账)[^。\n]{0,12}(?:货款|款项|合同款)[^。\n]{0,10}(?:后|之日起)[^。\n]{0,4}生效|(?:生效条件|合同生效)[^。\n]{0,12}(?:支付|付款|收到款项)/.exec(body);
+    const effectiveApprove = /(?:自|于|经)[^。\n]{0,10}(?:批准|审批|核准|公证)[^。\n]{0,8}(?:后|之日起)[^。\n]{0,4}生效/.exec(body);
+    if (effectiveSign && effectivePay && effectiveSign.index !== effectivePay.index) {
+      push({
+        ...span(effectivePay), issue: '生效条件表述不一致', risk: '中', rule: 'dependency.effectiveConflict',
+        basis: '同时出现「签字盖章生效」与「支付/收到款项后生效」两种生效条件，可能被解释为附加条件或条款冲突。请统一生效条件。',
+        citations: [{ kind: '原文', line: lineOf(body, effectiveSign.index), offset: effectiveSign.index, quote: effectiveSign[0] }, { kind: '原文', line: lineOf(body, effectivePay.index), offset: effectivePay.index, quote: effectivePay[0] }],
+        replacement: '合同生效：本合同自双方法定代表人或授权代表签字并加盖公章之日起生效。',
+      });
+    } else if (effectiveSign && effectiveApprove) {
+      push({
+        ...span(effectiveApprove), issue: '生效条件表述不一致', risk: '中', rule: 'dependency.effectiveConflict',
+        basis: '同时出现「签字盖章生效」与「批准/公证后生效」，请确认生效条件是否叠加或择一。',
+        citations: [{ kind: '原文', line: lineOf(body, effectiveSign.index), offset: effectiveSign.index, quote: effectiveSign[0] }, { kind: '原文', line: lineOf(body, effectiveApprove.index), offset: effectiveApprove.index, quote: effectiveApprove[0] }],
+        replacement: '合同生效：本合同自双方法定代表人或授权代表签字并加盖公章之日起生效。',
+      });
+    }
+    const payTrigger = payAfterAccept || payAfterDelivery;
+    if (effectivePay && payTrigger) {
+      push({
+        ...span(effectivePay), issue: '生效条件与履行顺序循环', risk: '严重', rule: 'dependency.effectiveCycle',
+        basis: '合同约定支付/收到款项后生效，但付款又以交付或验收为前提；而交付、验收等履行义务原则上应在合同生效后进行，形成“未生效不能履行、不履行不能生效”的循环。建议改为签字盖章生效。',
+        citations: [{ kind: '原文', line: lineOf(body, effectivePay.index), offset: effectivePay.index, quote: effectivePay[0] }, { kind: '原文', line: lineOf(body, payTrigger.index), offset: payTrigger.index, quote: payTrigger[0] }],
+        replacement: '合同生效：本合同自双方法定代表人或授权代表签字并加盖公章之日起生效。',
+      });
+    }
+
+    // 3) 付款比例合计
+    const cumulative = /(?:支付|付|累计)至[^。\n]{0,12}\d+(?:\.\d+)?\s*[%％]|付至/.test(body);
+    if (!cumulative) {
+      /** @type {{value:number,index:number,quote:string}[]} */
+      const ratios = [];
+      const PAY_STAGE = /(?:预付(?:款)?|首付款?|进度款|到货款|验收款|尾款|余款|质保金|质量保证金)/;
+      for (const m of body.matchAll(/(\d+(?:\.\d+)?)\s*[%％]/g)) {
+        const before = body.slice(Math.max(0, m.index - 16), m.index);
+        const after = body.slice(m.index + m[0].length, m.index + m[0].length + 12);
+        const segBefore = before.split(/[。\n；;，,]/).pop() || '';
+        const segAfter = after.split(/[。\n；;，,]/)[0] || '';
+        if (PAY_STAGE.test(segBefore) || PAY_STAGE.test(segAfter)) {
+          ratios.push({ value: Number(m[1]), index: m.index, quote: body.slice(Math.max(0, m.index - 6), Math.min(body.length, m.index + m[0].length + 8)) });
+        }
+      }
+      if (ratios.length >= 2) {
+        const sum = Math.round(ratios.reduce((total, item) => total + item.value, 0) * 100) / 100;
+        if (sum > 100.5 || sum < 99.5) {
+          ratios.sort((a, b) => a.index - b.index);
+          push({
+            ...anchorText(body, ratios[0].index), issue: '付款比例合计为 ' + sum + '%，与合同总价' + (sum > 100 ? '不一致（超出 ' + Math.round((sum - 100) * 100) / 100 + '%）' : '存在缺口（' + Math.round((100 - sum) * 100) / 100 + '%）'),
+            risk: sum > 100.5 ? '严重' : '高', rule: 'dependency.paymentSum',
+            basis: '各付款节点比例相加为 ' + ratios.map(item => item.value + '%').join(' + ') + ' = ' + sum + '%。请核对是否遗漏尾款/质保金，或存在累计表述。',
+            citations: ratios.map(item => ({ kind: '原文', line: lineOf(body, item.index), offset: item.index, quote: item.quote.slice(0, 120) })),
+          });
+        }
+      }
+    }
+
+    // 4) 期限倒挂：交付前验收；交付/验收晚于合同有效期截止日
+    const acceptBeforeDelivery = /(?:交付|交货|到货)(?:之)?前[^。\n]{0,10}验收/.exec(body);
+    if (acceptBeforeDelivery) {
+      push({
+        ...span(acceptBeforeDelivery), issue: '约定在交付前验收，与常规顺序不一致', risk: '中', rule: 'dependency.acceptBeforeDelivery',
+        basis: '条款要求在交付/到货前完成验收，可能指到货前检验或预验收；请明确是“到货前检验”还是“交付后验收”，避免无法执行。',
+        citations: [{ kind: '原文', line: lineOf(body, acceptBeforeDelivery.index), offset: acceptBeforeDelivery.index, quote: acceptBeforeDelivery[0] }],
+      });
+    }
+    const termEnd = /(?:合同)?(?:有效期|服务期限|合同期限|合作期限)[^。\n]{0,12}(?:至|到|截止(?:到|至)?)\s*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/.exec(body);
+    if (termEnd) {
+      const end = parseDate(termEnd[1]);
+      /** @type {[string, RegExp][]} */
+      const datePatterns = [['deliveryDate', /(?:交付日期|交货日期|交付时间|交货时间)[：:\s]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/], ['acceptDate', /(?:验收日期|验收时间)[：:\s]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/]];
+      for (const [key, pattern] of datePatterns) {
+        const later = pattern.exec(body);
+        const date = later ? parseDate(later[1]) : null;
+        if (later && end && date && date.iso > end.iso) {
+          push({
+            ...span(later), issue: (key === 'deliveryDate' ? '交付日期' : '验收日期') + '晚于合同有效期截止日', risk: '高', rule: 'dependency.deadlineAfterTerm',
+            basis: '合同有效期/服务期限至 ' + end.iso + '，但' + (key === 'deliveryDate' ? '交付日期' : '验收日期') + '为 ' + date.iso + '，履行节点超出合同期限。请调整期限或延长合同有效期。',
+            citations: [{ kind: '原文', line: lineOf(body, termEnd.index), offset: termEnd.index, quote: termEnd[0] }, { kind: '原文', line: lineOf(body, later.index), offset: later.index, quote: later[0] }],
+          });
+        }
+      }
+    }
+
+    // 5) 定金与违约金并存（提示）
+    const deposit = /定金/.exec(body);
+    const penalty = /违约金/.exec(body);
+    if (deposit && penalty) {
+      push({
+        ...span(deposit), issue: '同时约定定金与违约金，请明确适用规则', risk: '提示', rule: 'dependency.depositPenalty',
+        basis: '法律规定定金与违约金不能同时适用（守约方只能择一主张）；请在条款中明确选择适用定金或违约金，或分别约定适用情形。',
+        citations: [{ kind: '原文', line: lineOf(body, deposit.index), offset: deposit.index, quote: deposit[0] }, { kind: '原文', line: lineOf(body, penalty.index), offset: penalty.index, quote: penalty[0] }],
+      });
+    }
+    return findings.sort((x, y) => x.start - y.start);
+  }
+
+  // ---------- 审查覆盖率与漏审检测 ----------
+  const IMPORTANT_TOPICS = [
+    { key: 'parties', name: '当事人信息', pattern: /甲方|乙方|买方|卖方|需方|供方|委托方|受托方|当事人/ },
+    { key: 'subject', name: '标的与质量', pattern: /标的|规格|型号|质量|数量/ },
+    { key: 'price', name: '价款与金额', pattern: /价款|合同金额|合同总价|总价|金额|单价|预算/ },
+    { key: 'payment', name: '付款与结算', pattern: /付款|支付|结算|账期|预付|发票/ },
+    { key: 'delivery', name: '交付与履行', pattern: /交付|交货|履行期限|工期|服务期限|到货/ },
+    { key: 'acceptance', name: '验收', pattern: /验收/ },
+    { key: 'breach', name: '违约责任', pattern: /违约|赔偿|定金/ },
+    { key: 'effect', name: '生效与解除', pattern: /生效|解除|终止/ },
+    { key: 'dispute', name: '争议解决', pattern: /争议|仲裁|诉讼|管辖/ },
+    { key: 'confidential', name: '保密与知识产权', pattern: /保密|知识产权|著作权|专利/ },
+  ];
+  const SECTION_HEADING = /^\s*(?:#{1,6}\s+|第[一二三四五六七八九十百千零〇\d]+[编章节条]\s*|[一二三四五六七八九十]+、\s*|（[一二三四五六七八九十]+）\s*|\d+(?:\.\d+)*[、.．]\s*)/;
+
+  /** @param {string} body */
+  function splitSections(body) {
+    const lines = body.split('\n');
+    /** @type {{start:number,end:number,line:number,title:string}[]} */
+    const sections = [];
+    let offset = 0;
+    /** @type {{start:number,end:number,line:number,title:string}|null} */
+    let current = null;
+    for (let i = 0; i < lines.length; i++) {
+      const lineStart = offset;
+      const lineEnd = offset + lines[i].length;
+      offset = lineEnd + 1;
+      const heading = SECTION_HEADING.test(lines[i]);
+      if (heading || !current) {
+        if (current) { current.end = lineStart; sections.push(current); }
+        current = { start: lineStart, end: body.length, line: i + 1, title: heading ? lines[i].trim().slice(0, 50) : '开头段落' };
+      }
+    }
+    if (current) { current.end = body.length; sections.push(current); }
+    return sections.filter(section => body.slice(section.start, section.end).trim().length > 0);
+  }
+
+  /** 审查覆盖率与漏审检测：按章节/表格/附件统计已覆盖与未覆盖的重要单元。
+   * @param {string} body @param {any[]} findings @param {{modelCovered?:boolean, attachmentNames?:string[], extraCovered?:any[]}} [options] */
+  function analyzeCoverage(body, findings, options = {}) {
+    const modelCovered = !!options.modelCovered;
+    const sections = splitSections(body);
+    const lines = body.split('\n');
+    // 表格块（连续 | 行，至少 2 行）
+    /** @type {{kind:string,title:string,line:number,start:number,end:number}[]} */
+    const extras = [];
+    let offset = 0;
+    let tableStart = -1, tableLine = 0, tableCount = 0, tableOffset = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const isRow = /^\s*\|.*\|\s*$/.test(lines[i]);
+      if (isRow && tableStart < 0) { tableStart = i; tableLine = i + 1; tableOffset = offset; tableCount = 0; }
+      if (isRow) tableCount++;
+      if (!isRow && tableStart >= 0) {
+        if (tableCount >= 2) extras.push({ kind: 'table', title: '表格（第 ' + tableLine + ' 行起，' + tableCount + ' 行）', line: tableLine, start: tableOffset, end: offset });
+        tableStart = -1;
+      }
+      offset += lines[i].length + 1;
+    }
+    if (tableStart >= 0 && tableCount >= 2) extras.push({ kind: 'table', title: '表格（第 ' + tableLine + ' 行起，' + tableCount + ' 行）', line: tableLine, start: tableOffset, end: body.length });
+    // 附件引用
+    const attachments = [];
+    const seenAttachment = new Set();
+    for (const match of body.matchAll(/附件\s*[0-9一二三四五六七八九十]*\s*[:：、.]?\s*([^\n，。；;]{1,30})/g)) {
+      const name = match[1].trim();
+      if (!name || /^(?:如|见|另|包括|清单|说明)/.test(name) || seenAttachment.has(name)) continue;
+      seenAttachment.add(name);
+      attachments.push({ kind: 'attachment', title: '附件「' + name + '」', line: lineOf(body, match.index), start: match.index, end: match.index + match[0].length });
+    }
+    const list = findings || [];
+    const extraCovered = Array.isArray(options.extraCovered) ? options.extraCovered : [];
+    const isExtraCovered = (/** @type {number} */ start) => extraCovered.some((/** @type {any} */ entry) => Array.isArray(entry) ? entry[0] === start : entry === start);
+    const sectionReports = sections.map(section => {
+      const text = body.slice(section.start, section.end);
+      const topics = IMPORTANT_TOPICS.filter(topic => topic.pattern.test(text)).map(topic => topic.name);
+      const count = list.filter(item => Number.isSafeInteger(item.start) && item.start >= section.start && item.start < section.end + 1).length;
+      return { line: section.line, title: section.title, start: section.start, end: section.end, topics, findings: count,
+        covered: modelCovered || count > 0 || isExtraCovered(section.start), modelCovered };
+    });
+    const important = sectionReports.filter(section => section.topics.length > 0);
+    /** @type {any[]} */
+    const missed = [];
+    for (const section of important) {
+      if (section.covered) continue;
+      missed.push({ kind: 'clause', title: section.title, line: section.line, start: section.start, end: section.end,
+        topics: section.topics, reason: '本地规则未命中且未经模型复核（' + section.topics.join('、') + '）', supplemental: true });
+    }
+    for (const extra of extras) {
+      if (modelCovered || isExtraCovered(extra.start)) continue;
+      missed.push({ kind: 'table', title: extra.title, line: extra.line, start: extra.start, end: extra.end, topics: ['表格'],
+        reason: '表格未经过模型逐行核对，建议补充审查', supplemental: true });
+    }
+    const reviewedAttachments = new Set(options.attachmentNames || []);
+    for (const attachment of attachments) {
+      const name = attachment.title.slice(3, -1);
+      if (reviewedAttachments.has(name)) continue;
+      missed.push({ kind: 'attachment', title: attachment.title, line: attachment.line, start: attachment.start, end: attachment.end, topics: ['附件'],
+        reason: '附件未提供正文，无法自动审查，请上传附件或人工核对', supplemental: false });
+    }
+    const total = important.length + extras.length + attachments.length;
+    const coveredCount = important.filter(section => section.covered).length + extras.filter(extra => modelCovered || isExtraCovered(extra.start)).length;
+    const ratio = total ? Math.round(100 * coveredCount / total) : 100;
+    return { ratio, covered: coveredCount, total, modelCovered, localScanned: true,
+      sections: sectionReports, tables: extras.length, attachments: attachments.map(item => item.title), missed };
+  }
+
+  // ---------- 证据充分性与反向验证 ----------
+  const CLAIM_RULES = ['fact.verified_claim', 'finance.paid_status', 'compliance.approved_claim', 'law.contract_claim'];
+
+  /** 判断单条结论的证据是否充分：充分 / 基本充分 / 不足。 @param {any} finding */
+  function assessEvidence(finding) {
+    const citations = Array.isArray(finding.citations) ? finding.citations : [];
+    const hasStandard = citations.some(/** @param {any} c */ c => c && c.kind === '标准');
+    const hasCross = citations.some(/** @param {any} c */ c => c && c.kind === '对照材料');
+    const rule = String(finding.rule || '');
+    const issue = String(finding.issue || finding.label || '');
+    const isModel = rule.startsWith('model.');
+    const isClaim = CLAIM_RULES.includes(rule);
+    const isDeterministic = !isModel && !isClaim;
+    /** @type {string[]} */
+    const reasons = [];
+    /** @type {string[]} */
+    const missing = [];
+    let score = 0;
+    if (isDeterministic && rule) { score += 0.55; reasons.push('命中确定性规则 ' + rule); }
+    else if (isModel) { score += 0.3; reasons.push('模型意见（' + (finding.kind || '语义') + '）'); if (issue.includes('双模型一致')) { score += 0.1; reasons.push('双模型一致'); } }
+    else if (isClaim) { score += 0.25; reasons.push('断言类表述需外部原始记录佐证'); missing.push('需提供原始凭证/流水/审批记录'); }
+    if (hasStandard) { score += 0.2; reasons.push('已匹配制度/法规依据'); } else missing.push('未匹配到制度/法规依据');
+    if (hasCross) { score += 0.2; reasons.push('有对照材料原文'); } else if (!isDeterministic) missing.push('缺少对照材料原文');
+    if (finding.quote) score += 0.05;
+    if (isModel && issue === '模型建议复核') missing.push('仅单模型提出，建议人工复核或双模型交叉验证');
+    score = Math.max(0, Math.min(1, Math.round(score * 100) / 100));
+    const level = score >= 0.7 ? '充分' : score >= 0.45 ? '基本充分' : '不足';
+    return { score, level, reasons, missing };
+  }
+
+  /** 反向验证：主动寻找可推翻/弱化当前结论的原文、例外、口径或对照材料证据。
+   * @param {any} finding @param {{body?:string, references?:any[]}} [options] */
+  function counterVerify(finding, options = {}) {
+    const body = options.body || '';
+    const references = Array.isArray(options.references) ? options.references : [];
+    /** @type {{source:string,title:string,line:number,quote:string,reason:string}[]} */
+    const evidence = [];
+    const rule = String(finding.rule || '');
+    const issue = String(finding.issue || finding.label || '');
+    const quote = String(finding.quote || '');
+    const start = Number.isSafeInteger(finding.start) ? finding.start : (quote ? body.indexOf(quote) : -1);
+    // 1) 原文同句的否定、例外、优先约定
+    if (start >= 0 && quote && body.slice(start, start + quote.length) === quote) {
+      const left = body.slice(0, start);
+      const sentStart = Math.max(left.lastIndexOf('。'), left.lastIndexOf('\n'), left.lastIndexOf('；'), left.lastIndexOf('！'), left.lastIndexOf('？')) + 1;
+      const rest = body.slice(start + quote.length);
+      const endOffset = rest.search(/[。\n；！？]/);
+      const sentEnd = endOffset >= 0 ? start + quote.length + endOffset : body.length;
+      const sentence = body.slice(sentStart, sentEnd);
+      if (/(?:尚未|并未|未曾|未予|并非|不是|不得|禁止|无需|无须|不承担|不视为|不构成|不适用)/.test(sentence) &&
+          !/(?:尚未|并未|未|不得|禁止|无需|无须|不承担|不视为)/.test(quote) && !rule.startsWith('dependency.')) {
+        evidence.push({ source: '原文', title: '当前文稿', line: lineOf(body, sentStart), quote: sentence.slice(0, 160), reason: '同一句含否定/禁止表述，结论可能不成立' });
+      }
+      if (/(?:除[^。；\n]{1,24}外|除非|除外|例外|另有约定|另有规定|以[^。；\n]{1,14}为准)/.test(sentence) && !/除[^。；\n]{0,24}外|除非|除外|例外|另有约定|另有规定/.test(quote)) {
+        evidence.push({ source: '原文', title: '当前文稿', line: lineOf(body, sentStart), quote: sentence.slice(0, 160), reason: '同一句含例外或优先约定，可能已排除该风险' });
+      }
+    }
+    // 2) 金额口径：不含税 vs 含税
+    if (/^(?:cross\.|trace\.)/.test(rule)) {
+      const texts = (Array.isArray(finding.citations) ? finding.citations : []).map(/** @param {any} c */ c => String(c.quote || '')).join(' ') + ' ' + quote;
+      if (/不含税|未税/.test(texts) && /含税|价税合计/.test(texts) && /金额|价税|total/.test(rule + issue)) {
+        evidence.push({ source: '口径', title: '金额口径', line: finding.line || 1, quote: quote.slice(0, 120), reason: '比对双方分别为不含税与含税口径，需换算后比较' });
+      }
+    }
+    // 3) 断言类规则：对照材料是否显示相关记录已存在
+    if (CLAIM_RULES.includes(rule)) {
+      const positive = /已(?:支付|付款|结清|到账|签署|生效|获批|批准|核对|核验)/.test(quote) || /审批|签署|生效|核验/.test(issue + quote);
+      if (positive) {
+        for (const ref of references) {
+          const text = String(ref.body || '');
+          const hitLine = (text.match(/[^\n]*(?:付款回单|银行回单|回单编号|已支付|已到账|已结清|已签署|已批准|批准文件|会议纪要)[^\n]*/) || [''])[0];
+          if (hitLine && /(?:成功|已支付|已到账|已结清|已签署|已批准|同意|生效)/.test(hitLine)) {
+            evidence.push({ source: '对照材料', title: ref.title || '参考材料', line: lineOf(text, text.indexOf(hitLine)), quote: hitLine.slice(0, 140), reason: '对照材料显示相关记录已存在，可能支持该表述，请人工确认对应关系' });
+            break;
+          }
+        }
+      }
+    }
+    let verdict = '维持';
+    if (evidence.length) {
+      if (evidence.some(item => item.reason.includes('可能不成立') || item.reason.includes('可能已排除'))) verdict = '可推翻';
+      else verdict = '弱化';
+    }
+    return { verdict, evidence: evidence.slice(0, 3), checked: ['原文上下文', '否定/例外/口径', '对照材料'] };
+  }
+
+  // ---------- 制度效力层级冲突检测 ----------
+  /** @type {Record<string, number>} */
+  const AUTHORITY_RANK = { 法律法规: 4, 行业规范: 3, 集团制度: 2, 部门规定: 1 };
+  /** @type {[string, RegExp][]} */
+  const STANDARD_DOMAINS = [
+    ['差旅住宿', /住宿|酒店|房费|差旅/],
+    ['采购招标', /采购|招标|比价|询价|单一来源/],
+    ['报销管理', /报销|费用|票据/],
+    ['付款账期', /付款|账期|结算|支付/],
+    ['审批权限', /审批|批准|签批|授权/],
+    ['休假管理', /年假|事假|病假|请假|休假/],
+    ['违约金', /违约金|滞纳金/],
+    ['保密期限', /保密|涉密/],
+    ['质保期限', /质保|保修/],
+    ['培训服务期', /培训|服务期/],
+    ['合同审查时限', /合同审查|审查期限|审核时限/],
+  ];
+  /** @param {string} unit */
+  function unitBucket(unit) {
+    if (/万元|元/.test(unit)) return 'money';
+    if (/%|％/.test(unit)) return 'percent';
+    if (/工作日/.test(unit)) return 'workdays';
+    if (/日|天/.test(unit)) return 'days';
+    if (/月/.test(unit)) return 'months';
+    if (/年/.test(unit)) return 'years';
+    return unit;
+  }
+  /** @param {number} value @param {string} unit */
+  function unitValue(value, unit) {
+    if (/万元/.test(unit)) return { value: value * 10000, unit: '元' };
+    if (/[%％]/.test(unit)) return { value, unit: '%' };
+    if (/自然日|^日$|^天$/.test(unit)) return { value, unit: '日' };
+    if (/工作日/.test(unit)) return { value, unit: '工作日' };
+    if (/个月|^月$/.test(unit)) return { value, unit: '月' };
+    return { value, unit };
+  }
+
+  /** 制度冲突检测：同一事项在不同制度中数值或要求不一致时给出冲突与效力层级处理建议。
+   * @param {any[]} standards */
+  function detectStandardConflicts(standards) {
+    /** @type {Map<string, any[]>} */
+    const groups = new Map();
+    for (const standard of standards || []) {
+      const body = String(standard.body || '');
+      if (!body) continue;
+      let offset = 0;
+      for (const rawLine of body.split('\n')) {
+        const line = rawLine.trim();
+        const lineStart = offset;
+        offset += rawLine.length + 1;
+        if (!line) continue;
+        const domain = STANDARD_DOMAINS.find(([, pattern]) => pattern.test(line));
+        if (!domain) continue;
+        const re = /(\d+(?:\.\d+)?)\s*(万元|元|%|％|个?工作日|个?自然日|个月|年|天|日)/g;
+        for (const match of line.matchAll(re)) {
+          const rawUnit = String(match[2] || '');
+          const bucket = unitBucket(rawUnit);
+          const normalized = unitValue(Number(match[1]), rawUnit);
+          const key = domain[0] + '|' + bucket;
+          const item = { domain: domain[0], bucket, unit: normalized.unit, value: normalized.value, raw: match[0], quote: line.slice(0, 160),
+            line: lineOf(body, lineStart), doc: standard.doc || '', title: standard.title || standard.doc || '未命名制度',
+            revision: standard.revision || 1, authority: standard.authority || '未分层', effective: standard.effective || '', expires: standard.expires || '' };
+          let bucketList = groups.get(key);
+          if (!bucketList) { bucketList = []; groups.set(key, bucketList); }
+          bucketList.push(item);
+        }
+      }
+    }
+    /** @type {any[]} */
+    const conflicts = [];
+    for (const items of groups.values()) {
+      const docs = new Map();
+      for (const item of items) if (!docs.has(item.doc)) docs.set(item.doc, item);
+      if (docs.size < 2) continue;
+      const values = [...docs.values()];
+      const distinct = new Set(values.map(item => item.value));
+      if (distinct.size < 2) continue;
+      const ranked = values.slice().sort((a, b) => (AUTHORITY_RANK[b.authority] || 0) - (AUTHORITY_RANK[a.authority] || 0) ||
+        String(b.effective).localeCompare(String(a.effective)) || b.revision - a.revision);
+      const topRank = AUTHORITY_RANK[ranked[0].authority] || 0;
+      const top = ranked.filter(item => (AUTHORITY_RANK[item.authority] || 0) === topRank);
+      conflicts.push({
+        topic: values[0].domain, bucket: values[0].bucket,
+        values: values.map(item => ({ doc: item.doc, title: item.title, revision: item.revision, authority: item.authority,
+          effective: item.effective, expires: item.expires, value: item.value, unit: item.unit, raw: item.raw, quote: item.quote, line: item.line })),
+        recommended: top.map(item => ({ title: item.title, authority: item.authority, value: item.value, unit: item.unit, raw: item.raw })),
+        hint: '同一事项数值不一致：按效力层级 法律法规 > 行业规范 > 集团制度 > 部门规定 优先适用；同层级以生效日期较新者或特别规定优先。',
+        rule: 'standard.conflict.' + values[0].domain + '.' + values[0].bucket,
+      });
+    }
+    return conflicts.sort((a, b) => a.topic.localeCompare(b.topic));
+  }
+
   // ---------- 风险评分 / 风险增量 / 反馈学习 ----------
   /** @param {any} finding */
   function dimensionOf(finding) {
@@ -794,6 +1356,7 @@
     parseChineseAmount, parseAmount, parsePercent, parseQuantity, parseDate,
     classifyDocument, extractFields, crossReview, missingClauses, stanceReview, scoreFindings, dimensionOf,
     fingerprint, riskDelta, applyLearning,
+    clauseDependency, splitSections, analyzeCoverage, assessEvidence, counterVerify, detectStandardConflicts, AUTHORITY_RANK,
   };
   if (typeof module !== 'undefined') { module.exports = api; return; }
   /** @type {any} */ (window).OfficeReviewAdv = api;

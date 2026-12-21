@@ -270,6 +270,15 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
   };
 }
 
+/** 为后台会审结果补充证据充分性、反向验证与审查覆盖率。 @param {any} result @param {string} body */
+function attachReviewQuality(result, body) {
+  const attach = (/** @type {any} */ item) => ({ ...item, evidence: item.evidence || adv.assessEvidence(item), counter: item.counter || adv.counterVerify(item, { body }) });
+  result.findings = result.findings.map(attach);
+  result.local = result.local.map(attach);
+  const modelCovered = result.stats.models.includes('主模型');
+  result.coverage = adv.analyzeCoverage(body, [...result.findings, ...result.local], { modelCovered });
+}
+
 /** @param {any} service @param {string} actor @param {any} opts */
 function loadSources(service, actor, opts) {
   const sources = Array.isArray(opts.sources) ? opts.sources.slice(0, 20) : [];
@@ -311,6 +320,7 @@ async function tick(service, options = {}) {
     const localLearned = adv.applyLearning(local, learned);
     if (mode === 'fast') {
       const result = aggregate(job.body, roles, chunks, [], [], localLearned);
+      attachReviewQuality(result, job.body);
       result.mode = mode; result.stance = stance; result.docType = docType;
       db.prepare("UPDATE review_jobs SET state='完成', result=?, total=0, done=0, models='', error='', updated=? WHERE id=? AND state='执行'")
         .run(JSON.stringify(result), new Date().toISOString(), job.id);
@@ -392,6 +402,7 @@ async function tick(service, options = {}) {
     const result = aggregate(job.body, roles, chunks, itemRows, models.map(model => model.key), localLearned);
     result.findings = adv.applyLearning(result.findings, learned);
     result.score = adv.scoreFindings([...result.findings, ...result.local]);
+    attachReviewQuality(result, job.body);
     result.mode = mode; result.stance = stance; result.docType = docType;
     db.prepare("UPDATE review_jobs SET state='完成', result=?, done=total, error=?, updated=? WHERE id=? AND state='执行'")
       .run(JSON.stringify(result), failedCount ? '部分模型调用失败：' + failedCount + ' 项' : '', new Date().toISOString(), job.id);

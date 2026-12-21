@@ -32,7 +32,7 @@ async function boot(t, docs) {
   const service = server.service;
   service.getDocument = id => docs.get(id);
   service.listDocuments = ({ actor } = {}) => [...docs.values()].filter(doc => !doc.owner || doc.owner === actor);
-  const insert = service.store.db.prepare("INSERT INTO office_standards VALUES (?,?,'企业制度','2099-01-01',?,?)");
+  const insert = service.store.db.prepare("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES (?,?,'企业制度','2099-01-01',?,?)");
   for (const doc of docs.values()) {
     if (!doc.standard) continue;
     insert.run(doc.id, doc.documentHash, doc.revision || 1, doc.owner || 'admin');

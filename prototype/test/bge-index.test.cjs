@@ -19,7 +19,7 @@ test('索引暂停、失败重试、跨重启复用、局部更新与撤销', {s
   const file={documentHash:'v1',title:'考勤',body:'请假\n出差'};
   server.service.getDocument=()=>file;
   const db=server.service.store.db;
-  db.exec("INSERT INTO office_standards VALUES ('d','v1','企业制度','2099-01-01',1,'admin'); UPDATE bge_control SET paused=1");
+  db.exec("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES ('d','v1','企业制度','2099-01-01',1,'admin'); UPDATE bge_control SET paused=1");
   indexer.sync(server.service);
   assert.equal(await indexer.tick(server.service),false);
   assert.equal(indexer.status(db).total,3);

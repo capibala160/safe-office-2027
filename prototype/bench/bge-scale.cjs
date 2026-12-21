@@ -87,7 +87,7 @@ async function runSize(size) {
       const doc = byId.get(id);
       return doc ? { ...doc, documentHash: id, body: doc.body, title: doc.title, level: '公开' } : null;
     };
-    const insert = server.service.store.db.prepare("INSERT OR REPLACE INTO office_standards VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
+    const insert = server.service.store.db.prepare("INSERT OR REPLACE INTO office_standards(doc,digest,category,expires,revision,editor) VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
     const started=performance.now();
     server.service.store._transaction(()=>{
       for (const doc of docs) insert.run(doc.id, doc.id);

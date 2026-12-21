@@ -114,7 +114,8 @@ function rank(query,rows,vectors,scores) {
     const semantic = similarity >= (scores ? 0.42 : 0.65);
     const score = semantic ? Math.max(lexical,0.8*similarity+0.2*lexical) : lexical;
     if (score) hits.push({title:row.title,doc:row.doc,revision:row.revision,category:row.category,
-      expires:row.expires,line:row.line,quote:row.quote,offset:row.offset,score,semantic});
+      expires:row.expires,line:row.line,quote:row.quote,offset:row.offset,score,semantic,
+      ...(row.authority!==undefined?{authority:row.authority}:{}) ,...(row.effective!==undefined?{effective:row.effective}:{}),...(row.digest!==undefined?{digest:row.digest}:{})});
   }
   return hits.sort((a,b) => b.score-a.score).slice(0,12);
 }
@@ -133,7 +134,7 @@ const corpora = new WeakMap();
 function corpusSignature(standards) {
   const hash = crypto.createHash('sha256');
   for (const row of standards) {
-    hash.update([row.doc,row.digest,row.revision,row.category,row.expires,row.editor].join('\u0001'));
+    hash.update([row.doc,row.digest,row.revision,row.category,row.expires,row.editor,row.effective||'',row.authority||''].join('\u0001'));
     hash.update('\u0002');
   }
   return standards.length + ':' + hash.digest('hex');
@@ -154,10 +155,39 @@ function buildCorpus(service,standards) {
     const title = file.title;
     const titleHash = fingerprint(title.slice(0,384));
     const rows = segments([{doc:row.doc,title,body:file.body,revision:row.revision,category:row.category,expires:row.expires}],384)
-      .map((/** @type {any} */ segment) => ({...segment,hash:fingerprint(segment.quote),titleHash,...lexical(segment.quote)}));
+      .map((/** @type {any} */ segment) => ({...segment,hash:fingerprint(segment.quote),titleHash,...lexical(segment.quote),
+        authority:row.authority||'',effective:row.effective||'',digest:row.digest}));
     docs.set(row.doc,{row,title,body:file.body,rows});
   }
   return docs;
+}
+
+/** 按业务发生日期选择当时有效的制度版本（使用 office_standard_history 快照）。
+ * @param {any} service @param {any} db @param {Set<string>} visible @param {string} asOf @param {string} [category] */
+function buildTemporalEntries(service,db,visible,asOf,category) {
+  const {fingerprint} = require('./bge-index.cjs');
+  const standards = db.prepare('SELECT * FROM office_standards').all();
+  const historyStmt = db.prepare('SELECT * FROM office_standard_history WHERE doc=? ORDER BY revision DESC');
+  const entries = [];
+  for (const row of standards) {
+    if (!visible.has(row.doc) || (category && category!==row.category)) continue;
+    const versions = historyStmt.all(row.doc);
+    const chosen = versions.find((/** @type {any} */ version) => {
+      const effective = version.effective || (version.published ? String(version.published).slice(0,10) : '0000-01-01');
+      return typeof version.snapshot === 'string' && effective <= asOf && String(version.expires||'') >= asOf;
+    });
+    if (!chosen) continue;
+    let title = row.doc;
+    try { const file = service.getDocument(row.doc,{actor:row.editor,role:'管理员'}); if (file?.title) title = file.title; } catch { /* 保留文档编号作为标题 */ }
+    const body = chosen.snapshot;
+    const authority = chosen.authority || row.authority || '';
+    const effective = chosen.effective || '';
+    const titleHash = fingerprint(title.slice(0,384));
+    const rows = segments([{doc:row.doc,title,body,revision:chosen.revision,category:chosen.category,expires:chosen.expires}],384)
+      .map((/** @type {any} */ segment) => ({...segment,hash:fingerprint(segment.quote),titleHash,...lexical(segment.quote),authority,effective,digest:chosen.digest}));
+    entries.push({row,title,body,rows,revision:chosen.revision,category:chosen.category,expires:chosen.expires,digest:chosen.digest,authority,effective});
+  }
+  return entries;
 }
 
 /** @param {string} query @param {any[]} entries @param {any} db */
@@ -226,7 +256,7 @@ function handle(service, context, auth, input, ErrorType) {
     const from = input.from || '0000-01-01';
     const to = input.to || day;
     require('./office-workbench.cjs').prepare(db);
-    const rows = db.prepare(`SELECT c.actor,c.created,c.total,c.pending,c.id,c.roles,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type
+    const rows = db.prepare(`SELECT c.actor,c.created,c.total,c.pending,c.id,c.roles,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type,m.coverage
       FROM office_checks c LEFT JOIN office_check_meta m ON m.check_id=c.id
       WHERE (c.actor=? OR ?=1) AND substr(c.created,1,10) BETWEEN ? AND ? ORDER BY c.created`)
       .all(actor,Number(admin),from,to);
@@ -299,7 +329,23 @@ function handle(service, context, auth, input, ErrorType) {
   }
   if (input.action === 'search') {
     const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
-    const standards = db.prepare('SELECT * FROM office_standards WHERE expires>=?').all(day);
+    const asOf = typeof input.asOf === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.asOf) && Number.isFinite(Date.parse(input.asOf)) && new Date(input.asOf).toISOString().slice(0,10) === input.asOf ? input.asOf : day;
+    const authority = typeof input.authority === 'string' ? input.authority.trim() : '';
+    const temporal = !!input.asOf && asOf < day;
+    if (temporal) {
+      const entries = buildTemporalEntries(service,db,visible,asOf,input.category).filter(entry => !authority || entry.authority === authority);
+      return retrieve(required(input.query,200000),entries,db).then(result=>{
+        const current = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
+        const allowed = new Map(entries.map(entry => [entry.row.doc,entry]));
+        result.hits = result.hits.filter(hit => {
+          if (!current.has(hit.doc)) return false;
+          const entry = allowed.get(hit.doc);
+          return !!entry && entry.revision === hit.revision && entry.expires >= asOf;
+        });
+        return {...result, asOf, temporal:true};
+      });
+    }
+    const standards = db.prepare('SELECT * FROM office_standards WHERE expires>=?').all(asOf);
     const signature = corpusSignature(standards);
     let corpus = corpora.get(db);
     if (!corpus || corpus.signature !== signature) {
@@ -309,21 +355,23 @@ function handle(service, context, auth, input, ErrorType) {
     const entries = [];
     for (const row of standards) {
       if (!visible.has(row.doc) || (input.category && input.category!==row.category)) continue;
+      if (row.effective && row.effective > asOf) continue;
+      if (authority && (row.authority || '') !== authority) continue;
       const entry = corpus.docs.get(row.doc);
       if (entry) entries.push(entry);
     }
     return retrieve(required(input.query,200000),entries,db).then(result=>{
       // Access or policy revisions can change while the worker is encoding.
       const current = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
-      const lookup=db.prepare('SELECT digest,revision,expires FROM office_standards WHERE doc=?');
+      const lookup=db.prepare('SELECT digest,revision,expires,effective FROM office_standards WHERE doc=?');
       result.hits=result.hits.filter(hit=>{
         if (!current.has(hit.doc)) return false;
         const standard=lookup.get(hit.doc);
-        if (!standard || standard.revision!==hit.revision || standard.expires<new Date().toISOString().slice(0,10)) return false;
+        if (!standard || standard.revision!==hit.revision || standard.expires<asOf || (standard.effective && standard.effective>asOf)) return false;
         const file=service.getDocument(hit.doc,context);
         return file.body && !file.tainted && file.level!=='机密' && file.documentHash===standard.digest;
       });
-      return result;
+      return { ...result, asOf, temporal:false };
     });
   }
   if (input.action === 'publish') {
@@ -337,6 +385,43 @@ function handle(service, context, auth, input, ErrorType) {
     db.prepare('INSERT INTO review_skills VALUES (?,?,?,?,?,?,?)').run(name,version,phrase,advice,template,actor,now);
     service.auditAction(actor,'发布共享审查技能',{name,version});
     return {version};
+  }
+  if (input.action === 'standard-conflicts') {
+    if (!actor) fail('请登录后操作');
+    const adv = require('../public/office-review-advanced.js');
+    const asOf = typeof input.asOf === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.asOf) && new Date(input.asOf).toISOString().slice(0,10) === input.asOf ? input.asOf : day;
+    const visible = new Set(service.listDocuments(context).filter((/** @type {any} */ d)=>!d.deleted).map((/** @type {any} */ d)=>d.id));
+    const authority = typeof input.authority === 'string' ? input.authority.trim() : '';
+    const temporal = asOf < day;
+    const rows = db.prepare('SELECT * FROM office_standards').all();
+    const historyStmt = db.prepare('SELECT * FROM office_standard_history WHERE doc=? ORDER BY revision DESC');
+    const docs = [];
+    for (const row of rows) {
+      if (!visible.has(row.doc) || (input.category && input.category!==row.category)) continue;
+      try {
+        if (temporal) {
+          const chosen = historyStmt.all(row.doc).find((/** @type {any} */ version) => {
+            const effective = version.effective || (version.published ? String(version.published).slice(0,10) : '0000-01-01');
+            return typeof version.snapshot === 'string' && effective <= asOf && String(version.expires||'') >= asOf;
+          });
+          if (!chosen) continue;
+          const chosenAuthority = chosen.authority || row.authority || '';
+          if (authority && chosenAuthority !== authority) continue;
+          let title = row.doc;
+          try { const file = service.getDocument(row.doc,{actor:row.editor,role:'管理员'}); if (file?.title) title = file.title; } catch { /* 使用编号 */ }
+          docs.push({ doc: row.doc, title, body: chosen.snapshot, revision: chosen.revision, category: chosen.category,
+            expires: chosen.expires, authority: chosenAuthority || '未分层', effective: chosen.effective || '' });
+        } else {
+          if (row.effective && row.effective > asOf) continue;
+          if (authority && (row.authority || '') !== authority) continue;
+          const file = service.getDocument(row.doc,{actor:row.editor,role:'管理员'});
+          if (!file?.body || file.deleted || file.tainted || file.level==='机密' || file.documentHash!==row.digest) continue;
+          docs.push({ doc: row.doc, title: file.title, body: file.body, revision: row.revision, category: row.category,
+            expires: row.expires, authority: row.authority || '未分层', effective: row.effective || '' });
+        }
+      } catch { /* 资料不可用时跳过 */ }
+    }
+    return { asOf, temporal, checked: docs.length, conflicts: adv.detectStandardConflicts(docs) };
   }
   if (input.action === 'feedback-stats') {
     if (!actor) fail('请登录后操作');

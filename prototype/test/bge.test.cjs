@@ -19,7 +19,7 @@ test('制度检索通过本地 BGE 召回不同措辞，遵循可见范围及版
   ];
   t.mock.method(service,'listDocuments',()=>files);
   t.mock.method(service,'getDocument',id=>({documentHash:id,...files.find(file=>file.id===id)}));
-  const insert=service.store.db.prepare("INSERT INTO office_standards VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
+  const insert=service.store.db.prepare("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
   for(const file of files) insert.run(file.id,file.id);
   async function search(query) {
     const response = await fetch(server.url+'/api/writing/center',{
@@ -51,7 +51,7 @@ test('可用内存不足时 BGE 降级为本地词语检索而不加载模型', 
   const {service}=server;
   t.mock.method(service,'listDocuments',()=>[{id:'d1',title:'差旅费用管理办法',body:'员工出差住宿费限额为每天五百元。'}]);
   t.mock.method(service,'getDocument',()=>({documentHash:'d1',body:'员工出差住宿费限额为每天五百元。',title:'差旅费用管理办法',level:'公开'}));
-  service.store.db.prepare("INSERT INTO office_standards VALUES ('d1','d1','企业制度','2099-01-01',1,'admin')").run();
+  service.store.db.prepare("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES ('d1','d1','企业制度','2099-01-01',1,'admin')").run();
   const response=await fetch(server.url+'/api/writing/center',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'search',query:'报销标准'})});
   assert.equal(response.status,200);
   const body=await response.json();

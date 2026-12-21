@@ -58,7 +58,7 @@ async function main() {
     db.exec('UPDATE bge_control SET paused=1');
     service.listDocuments = ({ actor } = {}) => allDocs.filter(doc => !actors.includes(doc.id) || doc.id === actor);
     service.getDocument = id => byId.get(id);
-    const insert = db.prepare("INSERT INTO office_standards VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
+    const insert = db.prepare("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
     db.exec('BEGIN IMMEDIATE');
     for (const doc of allDocs) insert.run(doc.id, doc.id);
     db.exec('COMMIT');

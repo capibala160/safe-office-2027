@@ -1022,10 +1022,15 @@ function createConsoleServer({
           if (input.action === 'publish') {
             if (!admin) throw new ConsoleError('FORBIDDEN', '只有管理员可维护制度库', 403);
             const { doc, category, expires, revision } = input;
+            const effective = typeof input.effective === 'string' ? input.effective.trim() : '';
+            const authority = typeof input.authority === 'string' ? input.authority.trim() : '';
+            const AUTHORITIES = ['', '法律法规', '行业规范', '集团制度', '部门规定'];
             if (!['企业制度','法规','业务模板'].includes(category) || typeof doc !== 'string'
               || typeof expires !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(expires)
-              || !Number.isFinite(Date.parse(expires)) || new Date(expires).toISOString().slice(0,10) !== expires) {
-              throw new ConsoleError('BAD_REQUEST', '请填写类别与有效期');
+              || !Number.isFinite(Date.parse(expires)) || new Date(expires).toISOString().slice(0,10) !== expires
+              || (effective && (!/^\d{4}-\d{2}-\d{2}$/.test(effective) || !Number.isFinite(Date.parse(effective)) || new Date(effective).toISOString().slice(0,10) !== effective))
+              || !AUTHORITIES.includes(authority)) {
+              throw new ConsoleError('BAD_REQUEST', '请填写类别、有效期、效力层级（可选）与生效日期（可选）');
             }
             checkWritingSources(service, context, input);
             const file = service.getDocument(doc, context);
@@ -1034,12 +1039,12 @@ function createConsoleServer({
             db.exec('BEGIN IMMEDIATE');
             try {
             const saved = !revision
-              ? db.prepare('INSERT OR IGNORE INTO office_standards VALUES (?,?,?,?,1,?)').run(doc,file.documentHash,category,expires,actor)
-              : db.prepare('UPDATE office_standards SET digest=?,category=?,expires=?,revision=revision+1,editor=? WHERE doc=? AND revision=?')
-                .run(file.documentHash,category,expires,actor,doc,revision);
+              ? db.prepare('INSERT OR IGNORE INTO office_standards(doc,digest,category,expires,revision,editor,effective,authority) VALUES (?,?,?,?,1,?,?,?)').run(doc,file.documentHash,category,expires,actor,effective,authority)
+              : db.prepare('UPDATE office_standards SET digest=?,category=?,expires=?,revision=revision+1,editor=?,effective=?,authority=? WHERE doc=? AND revision=?')
+                .run(file.documentHash,category,expires,actor,effective,authority,doc,revision);
             if (!saved.changes) throw new ConsoleError('CONFLICT', '制度版本已更新，请刷新', 409);
-            db.prepare(`INSERT INTO office_standard_history(doc,revision,digest,category,expires,editor,published,snapshot)
-              SELECT doc,revision,digest,category,expires,editor,?,? FROM office_standards WHERE doc=?`)
+            db.prepare(`INSERT INTO office_standard_history(doc,revision,digest,category,expires,editor,published,snapshot,effective,authority)
+              SELECT doc,revision,digest,category,expires,editor,?,?,effective,authority FROM office_standards WHERE doc=?`)
               .run(new Date().toISOString(),file.body,doc);
             require('./src/bge-index.cjs').sync(service,doc);
             db.exec('COMMIT');
@@ -1065,11 +1070,12 @@ function createConsoleServer({
           return [{ ...row, valid: row.expires >= today && !!file.body && !file.tainted && file.level !== '机密' && file.documentHash === row.digest }];
         });
         require('./src/office-workbench.cjs').prepare(db);
-        const historySql = `SELECT c.*,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type FROM office_checks c
+        const historySql = `SELECT c.*,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type,m.coverage FROM office_checks c
           LEFT JOIN office_check_meta m ON m.check_id=c.id`;
         const history = admin
           ? db.prepare(historySql + ' ORDER BY c.created DESC LIMIT 100').all()
           : db.prepare(historySql + ' WHERE c.actor=? ORDER BY c.created DESC LIMIT 100').all(actor);
+        for (const row of history) { if (typeof row.coverage === 'string') { try { row.coverage = JSON.parse(row.coverage); } catch { row.coverage = null; } } }
         const stats = require('./src/office-workbench.cjs').statistics(db,history);
         const second = !!process.env.SAFE_OFFICE_REVIEW_MODEL && process.env.SAFE_OFFICE_REVIEW_MODEL !== process.env.SAFE_OFFICE_LLM_MODEL;
         return sendJson(res,200,{ ok:true,admin,standards,history,stats,second,required:process.env.SAFE_OFFICE_REQUIRE_REVIEW === '1',

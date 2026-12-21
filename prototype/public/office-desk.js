@@ -54,11 +54,19 @@ window.officeDesk = async function officeDesk(root) {
       const current = standards.find(item => item.doc === file.id);
       if (!admin && !current) continue;
       const line = row(get('standards'), file.title + (current ? ' · ' + current.category + ' v' + current.revision +
+        (current.authority ? ' · ' + current.authority : '') + (current.effective ? ' · 生效 ' + current.effective : '') +
         ' · 至 ' + current.expires + (current.valid ? ' · 生效' : ' · 失效或已变更') : ''));
       if (!admin) continue;
       const category = document.createElement('select');
       for (const name of ['企业制度','法规','业务模板']) category.add(new Option(name,name));
       category.value = current?.category || '企业制度';
+      const authority = document.createElement('select');
+      for (const name of ['', '法律法规', '行业规范', '集团制度', '部门规定']) authority.add(new Option(name || '效力层级（可选）', name));
+      authority.value = current?.authority || '';
+      const effective = document.createElement('input');
+      effective.type = 'date';
+      effective.value = current?.effective || '';
+      effective.title = '生效日期（可选，留空按发布时间）';
       const expires = document.createElement('input');
       expires.type = 'date';
       expires.value = current?.expires || '';
@@ -71,12 +79,13 @@ window.officeDesk = async function officeDesk(root) {
           const { document: doc } = await window.API.get('/api/documents/' + encodeURIComponent(file.id));
           if (!doc.body) throw new Error('请先授权读取正文');
           await window.API.post(url,{ action:'publish', doc:file.id, category:category.value, expires:expires.value,
+            authority: authority.value, effective: effective.value,
             sources:[file.id], sourceHashes:{ [file.id]:doc.documentHash }, revision:current?.revision });
           if (status.isConnected) await window.officeDesk(root);
         } catch (err) { window.UI.toast(err.message,'error'); }
         finally { publish.disabled = false; }
       };
-      line.append(category, expires, publish);
+      line.append(authority, effective, category, expires, publish);
       if (current) {
         const historyButton = document.createElement('button');
         historyButton.className = 'btn ghost small';
@@ -90,7 +99,7 @@ window.officeDesk = async function officeDesk(root) {
             for (const item of response.versions) {
               const entry = document.createElement('details');
               const caption = document.createElement('summary');
-              caption.textContent = 'v' + item.revision + ' · ' + item.category + ' · ' + item.editor + ' · 有效至 ' + item.expires;
+              caption.textContent = 'v' + item.revision + ' · ' + item.category + (item.authority ? ' · ' + item.authority : '') + (item.effective ? ' · 生效 ' + item.effective : '') + ' · ' + item.editor + ' · 有效至 ' + item.expires;
               const snapshot = document.createElement('pre');
               snapshot.style.whiteSpace = 'pre-wrap';
               entry.append(caption,snapshot);

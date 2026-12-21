@@ -643,6 +643,39 @@ test('智能审查中心：模式、立场、缺失条款、评分与批量修�
   await dialog.locator('[role=status]').filter({ hasText: '已登记' }).waitFor();
 });
 
+test('智能审查中心：覆盖率、漏审补充审查、证据充分性与反向验证', { timeout: 45000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/chat', async route => {
+    const payload = route.request().postDataJSON();
+    const content = payload.messages?.[0]?.content || '';
+    const quote = content.includes('设备一台') ? '设备一台' : '验收合格后付款';
+    await route.fulfill({ json: { reply: JSON.stringify([{ kind: '违规', quote, question: '设备的规格型号与质量要求是否需要明确？' }]) } });
+  });
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-title', '采购合同');
+  await page.fill('#w-body', '第一条 标的\n设备一台\n第二条 付款\n验收合格后付款\n第三条 保密\n双方保密');
+  await page.click('#w-check-center');
+  const dialog = page.locator('.office-review');
+  await dialog.locator('[data-doctype]').filter({ hasText: '合同' }).waitFor();
+  await dialog.locator('[data-asof]').waitFor();
+  await dialog.getByText(/审查覆盖率 \d+%/).waitFor();
+  await dialog.getByText(/重点条款 · 第 1 行/).waitFor();
+  await dialog.getByText('证据充分性：').first().waitFor();
+  await dialog.getByText('反向验证：').first().waitFor();
+  const buttons = dialog.getByRole('button', { name: '补充审查' });
+  assert.ok(await buttons.count() >= 1);
+  const before = await dialog.locator('[data-coverage]').innerText();
+  await buttons.first().click();
+  await dialog.locator('[role=status]').filter({ hasText: /补充审查完成/ }).waitFor({ timeout: 15000 });
+  await dialog.getByText(/规格型号与质量要求/).first().waitFor();
+  const after = await dialog.locator('[data-coverage]').innerText();
+  assert.notEqual(before, after);
+});
+
 test('产品验收：多轮写作、偏好、质量评价与 A4 排版导出', { timeout: 45000 }, async t => {
   const server = await startServer({ port: 0 });
   t.after(() => server.close());

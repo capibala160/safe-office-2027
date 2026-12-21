@@ -11,8 +11,10 @@ function digest(input) {
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS office_check_meta (
     check_id TEXT PRIMARY KEY, score REAL, grade TEXT, level TEXT,
-    counts TEXT, dimensions TEXT, delta TEXT, mode TEXT, stance TEXT, doc_type TEXT, created TEXT
+    counts TEXT, dimensions TEXT, delta TEXT, mode TEXT, stance TEXT, doc_type TEXT, coverage TEXT, created TEXT
   );`);
+  const metaColumns = /** @type {any[]} */ (db.prepare('PRAGMA table_info(office_check_meta)').all()).map((/** @type {any} */ column) => column.name);
+  if (!metaColumns.includes('coverage')) db.exec('ALTER TABLE office_check_meta ADD COLUMN coverage TEXT');
   require('./review-feedback.cjs').prepare(db);
 }
 
@@ -52,6 +54,41 @@ function sanitizeCitations(citations) {
     if (Object.keys(clean).length) out.push(clean);
   }
   return out;
+}
+
+/** @param {any} value @param {any} adv @param {any} item */
+function sanitizeEvidence(value, adv, item) {
+  if (value && typeof value === 'object' && ['充分', '基本充分', '不足'].includes(value.level)) {
+    return { score: Number(value.score) || 0, level: String(value.level),
+      reasons: (Array.isArray(value.reasons) ? value.reasons : []).slice(0, 4).map((/** @type {any} */ r) => String(r).slice(0, 120)),
+      missing: (Array.isArray(value.missing) ? value.missing : []).slice(0, 4).map((/** @type {any} */ r) => String(r).slice(0, 120)) };
+  }
+  const fallback = adv.assessEvidence({ ...item, issue: item.issue || item.label });
+  return fallback;
+}
+/** @param {any} value @param {any} adv @param {any} item @param {string} body */
+function sanitizeCounter(value, adv, item, body) {
+  if (value && typeof value === 'object' && ['维持', '弱化', '可推翻'].includes(value.verdict)) {
+    return { verdict: value.verdict, evidence: (Array.isArray(value.evidence) ? value.evidence : []).slice(0, 3).map((/** @type {any} */ e) => ({
+      source: String(e?.source || '').slice(0, 20), title: String(e?.title || '').slice(0, 60), line: Number(e?.line) || 1,
+      quote: String(e?.quote || '').slice(0, 160), reason: String(e?.reason || '').slice(0, 160) })) };
+  }
+  return adv.counterVerify({ ...item, issue: item.issue || item.label }, { body });
+}
+/** @param {any} value */
+function sanitizeCoverage(value) {
+  if (!value || typeof value !== 'object') return null;
+  try {
+    if (JSON.stringify(value).length > 20000) return null;
+    const missed = (Array.isArray(value.missed) ? value.missed : []).slice(0, 30).map((/** @type {any} */ m) => ({
+      kind: String(m?.kind || 'clause').slice(0, 16), title: String(m?.title || '').slice(0, 80), line: Number(m?.line) || 1,
+      topics: (Array.isArray(m?.topics) ? m.topics : []).slice(0, 6).map((/** @type {any} */ t) => String(t).slice(0, 30)),
+      reason: String(m?.reason || '').slice(0, 160), supplemental: !!m?.supplemental }));
+    return { ratio: Math.round(Number(value.ratio) || 0), covered: Number(value.covered) || 0, total: Number(value.total) || 0,
+      modelCovered: !!value.modelCovered, localScanned: value.localScanned !== false,
+      tables: Number(value.tables) || 0, attachments: (Array.isArray(value.attachments) ? value.attachments : []).slice(0, 10).map((/** @type {any} */ a) => String(a).slice(0, 60)),
+      missed };
+  } catch { return null; }
 }
 
 /** @param {any} db @param {string} actor @param {any} input @param {any} ErrorType */
@@ -107,6 +144,9 @@ async function record(db,actor,input,ErrorType) {
     if (typeof item.replacement === 'string' && item.replacement.trim()) stored.replacement = item.replacement.slice(0,600);
     const citations = sanitizeCitations(item.citations);
     if (citations.length) stored.citations = citations;
+    const evidence = sanitizeEvidence(item.evidence, adv, item);
+    stored.evidence = evidence;
+    stored.counter = sanitizeCounter(item.counter, adv, item, body);
     if (item.learned && typeof item.learned === 'object') {
       stored.learned = { from: String(item.learned.from || ''), to: String(item.learned.to || ''),
         adopts: Number(item.learned.adopts || 0), dismisses: Number(item.learned.dismisses || 0), rate: Number(item.learned.rate || 0) };
@@ -135,6 +175,7 @@ async function record(db,actor,input,ErrorType) {
     const rule = typeof decision.rule === 'string' && decision.rule.trim() ? decision.rule.trim() : (matched?.rule || ('manual.' + String(decision.role || '未知')));
     events.push({ rule, role: String(decision.role || ''), issue: String(decision.issue || ''), action: 'dismiss', reason: decision.reason.trim().slice(0,200) });
   }
+  const coverage = sanitizeCoverage(input.coverage);
   const id = crypto.randomUUID();
   const hash = digest(input);
   const refs = evidence(db,input,ErrorType);
@@ -143,9 +184,9 @@ async function record(db,actor,input,ErrorType) {
   try {
     db.prepare('INSERT INTO office_checks VALUES (?,?,?,?,?,?,?,NULL)').run(id,actor,hash,now,findings.length,pending,JSON.stringify(roles));
     db.prepare('INSERT INTO office_check_detail VALUES (?,?,?,?)').run(id,series,refs,JSON.stringify(findings));
-    db.prepare(`INSERT OR REPLACE INTO office_check_meta(check_id,score,grade,level,counts,dimensions,delta,mode,stance,doc_type,created)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, score.overall, score.grade, score.level, JSON.stringify(score.counts),
-      JSON.stringify(score.dimensions), delta ? JSON.stringify(delta) : null, mode, stance, docType, now);
+    db.prepare(`INSERT OR REPLACE INTO office_check_meta(check_id,score,grade,level,counts,dimensions,delta,mode,stance,doc_type,coverage,created)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, score.overall, score.grade, score.level, JSON.stringify(score.counts),
+      JSON.stringify(score.dimensions), delta ? JSON.stringify(delta) : null, mode, stance, docType, coverage ? JSON.stringify(coverage) : null, now);
     feedback.recordEvents(db, actor, events, [mode, stance, docType].join(':'));
     db.exec('COMMIT');
   } catch (error) {
@@ -154,7 +195,7 @@ async function record(db,actor,input,ErrorType) {
   }
   return { id, series, pending, digest:hash, total:findings.length,
     score: score.overall, grade: score.grade, level: score.level, counts: score.counts, dimensions: score.dimensions,
-    docType, delta };
+    docType, delta, coverage };
 }
 
 /** @param {any} db @param {string} actor @param {any} input @param {any} ErrorType */

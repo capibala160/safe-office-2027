@@ -163,8 +163,8 @@
     return issues;
   }
 
-  /** @param {string} text @param {string[]} roles @param {string[]} sources @param {Record<string,string>} sourceHashes @param {() => boolean} current @param {(done:number,total:number) => void} progress @param {boolean} dual @param {any} [options] */
-  async function consult(text, roles, sources, sourceHashes, current, progress, dual, options) {
+  /** @param {string} text @param {string[]} roles @param {string[]} sources @param {Record<string,string>} sourceHashes @param {() => boolean} current @param {(done:number,total:number) => void} progress @param {boolean} dual @param {any} [options] @param {number} [baseOffset] @param {string} [full] */
+  async function consult(text, roles, sources, sourceHashes, current, progress, dual, options, baseOffset = 0, full = text) {
     const tasks = [];
     const findings = [];
     for (let offset = 0; offset < text.length;) {
@@ -173,8 +173,8 @@
       const next = cut > offset + 1500 ? cut + 1 : end;
       const chunk = text.slice(offset, next);
       if (chunk.trim()) for (const role of roles) {
-        tasks.push({ role, chunk, offset, second: false });
-        if (dual) tasks.push({ role, chunk, offset, second: true });
+        tasks.push({ role, chunk, offset: baseOffset + offset, second: false });
+        if (dual) tasks.push({ role, chunk, offset: baseOffset + offset, second: true });
       }
       offset = next;
     }
@@ -190,7 +190,7 @@
             writing: true, second, action: '专业审查', originalText: chunk, sources, sourceHashes,
             messages: [{ role: 'user', content }],
           });
-          findings.push(...parseOpinion(result.reply, chunk, role + (second ? ' · 复核模型' : ' · 主模型'), offset, text));
+          findings.push(...parseOpinion(result.reply, chunk, role + (second ? ' · 复核模型' : ' · 主模型'), offset, full));
         } catch { failed++; }
         done++;
         if (current()) progress(done, total);
@@ -218,6 +218,7 @@
         list.push(...clauseFindings.filter((/** @type {any} */ item) => !roles.length || roles.includes(item.role)));
       }
       if (options.stance) list.push(...A.stanceReview(body, { stance: options.stance, docType, title: options.title || '' }));
+      if (options.dependency !== false) list.push(...A.clauseDependency(body, { title: options.title || '', docType }));
     } else {
       list.push(...compareSources(body, references, roles));
     }
@@ -234,11 +235,13 @@
     const A = window.OfficeReviewAdv;
     const dialog = document.createElement('dialog');
     dialog.className = 'dialog office-review';
+    const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
     dialog.innerHTML = '<div class="spread"><h2>智能审查中心</h2><button class="btn ghost" data-close>关闭</button></div>' +
       '<div class="w-actions"><label>审查模式 <select class="input" data-mode aria-label="审查模式">' +
       '<option value="custom">自定义</option><option value="fast">快速（仅本地规则与跨文件）</option>' +
       '<option value="standard">标准（本地 + 主模型）</option><option value="deep">深度（本地 + 双模型交叉会审）</option></select></label>' +
       '<label>审查立场 <select class="input" data-stance aria-label="审查立场"><option value="中立">中立</option><option value="甲方">甲方</option><option value="乙方">乙方</option></select></label>' +
+      '<label>业务发生日期 <input class="input" type="date" data-asof aria-label="业务发生日期" value="' + today + '"></label>' +
       '<span data-doctype></span></div>' +
       '<details open><summary>技能中心 · 选择审查范围</summary><div class="w-actions" data-roles></div>' +
       '<div class="w-actions"><button class="btn ghost small" data-save>保存为本稿方案</button><button class="btn ghost small" data-all>全选角色</button></div></details>' +
@@ -249,7 +252,7 @@
       '<select class="input" data-format aria-label="报告格式"><option value="txt">TXT</option><option value="docx">Word</option><option value="pdf">PDF</option></select>' +
       '<button class="btn ghost" data-report>导出审查报告</button>' +
       '<button class="btn ghost" data-batch>批量采纳可修订项</button><button class="btn ghost" data-undo>撤销上一步</button></div>' +
-      '<p role="status"></p><div data-score></div><p data-delta aria-live="polite"></p>' +
+      '<p role="status"></p><div data-score></div><p data-delta aria-live="polite"></p><div data-coverage></div>' +
       '<div class="w-actions"><label><input type="checkbox" data-dual disabled>第二模型交叉审查</label>' +
       '<label><input type="checkbox" data-auto checked>修改后自动复审</label>' +
       '<button class="btn ghost" data-record>登记复审结果</button></div>' +
@@ -259,6 +262,8 @@
     const list = find('[data-list]');
     const scoreBox = find('[data-score]');
     const deltaBox = find('[data-delta]');
+    const coverageBox = find('[data-coverage]');
+    const asOfBox = find('[data-asof]');
     const filterBox = find('[data-filter]');
     const profile = title.value + ' ' + (draft.kind || '');
     const roles = [...new Set(rules.map(rule => rule.role))];
@@ -313,6 +318,13 @@
     let skipped = 0;
     let selected = [];
     let docType = '其他';
+    let asOf = today;
+    let lastDocs = [];
+    let lastSearchable = '';
+    /** @type {any} */
+    let lastCoverage = null;
+    let lastModelCovered = false;
+    const supplemented = new Set();
     const history = draft.checkHistory || [];
     /** @type {Map<string, any>} */
     const citationCache = new Map();
@@ -327,12 +339,15 @@
     }
     function describe(item) {
       const cites = (item.citations || []).map(c => c.kind === '标准'
-        ? '依据 · ' + c.title + ' v' + (c.revision ?? 0) + '（' + (c.category || '制度') + '）第 ' + c.line + ' 行：' + c.quote + (c.matched ? '［' + c.matched + '］' : '')
+        ? '依据 · ' + c.title + ' v' + (c.revision ?? 0) + '（' + (c.category || '制度') + (c.authority ? ' · ' + c.authority : '') + (c.effective ? ' · 生效 ' + c.effective : '') + (c.validAt === false ? ' · 业务日期不在有效期内' : '') + '）第 ' + c.line + ' 行：' + c.quote + (c.matched ? '［' + c.matched + '］' : '')
         : c.kind === '技能' ? '依据 · 共享技能「' + c.name + '」v' + c.version
         : c.kind === '对照材料' ? '对照 · ' + c.title + (c.docType ? '（' + c.docType + '）' : '') + ' 第 ' + c.line + ' 行：' + c.quote
         : c.kind === '规则' ? '依据 · 规则 ' + c.rule : c.kind === '原文' ? '位置 · 第 ' + c.line + ' 行' : '');
+      const quality = [];
+      if (item.evidence) quality.push('证据充分性：' + item.evidence.level + '（' + Math.round((Number(item.evidence.score) || 0) * 100) + '%）' + (item.evidence.missing?.length ? ' · 缺口：' + item.evidence.missing.join('；') : ''));
+      if (item.counter) quality.push('反向验证：' + item.counter.verdict + (item.counter.evidence?.length ? ' · ' + item.counter.evidence.map(e => e.reason + '（' + e.title + '第 ' + e.line + ' 行）').join('；') : ' · 未发现推翻材料'));
       return [item.risk + ' · ' + item.role + ' · 第 ' + item.line + ' 行 · ' + item.issue + (item.learned ? '（反馈学习降级：' + item.learned.from + '→' + item.learned.to + '，驳回 ' + item.learned.dismisses + '/' + (item.learned.adopts + item.learned.dismisses) + '）' : ''),
-        '原文「' + item.quote + '」', item.basis, ...cites,
+        '原文「' + item.quote + '」', item.basis, ...cites, ...quality,
         item.replacement ? (item.missing ? '建议补充条款「' + item.replacement + '」' : '建议改为「' + item.replacement + '」') : '请人工复核'].join('\n');
     }
     function paintScore() {
@@ -373,6 +388,54 @@
       };
       deltaBox.append(details);
     }
+    function paintCoverage() {
+      coverageBox.replaceChildren();
+      if (!lastCoverage) return;
+      const c = lastCoverage;
+      const head = document.createElement('p');
+      head.textContent = '审查覆盖率 ' + c.ratio + '% · 已覆盖 ' + c.covered + '/' + c.total + ' 个重要单元 · 本地规则已全文扫描' +
+        (c.modelCovered ? ' · 模型已覆盖全文' : ' · 未经过模型复核');
+      coverageBox.append(head);
+      for (const missed of c.missed || []) {
+        const line = document.createElement('p');
+        const kind = missed.kind === 'attachment' ? '附件' : missed.kind === 'table' ? '表格' : '重点条款';
+        line.textContent = kind + ' · 第 ' + missed.line + ' 行 · ' + missed.title + ' — ' + missed.reason;
+        if (missed.supplemental && !draft.archived) {
+          const btn = document.createElement('button');
+          btn.className = 'btn ghost small';
+          btn.textContent = '补充审查';
+          btn.onclick = () => supplement(missed).catch(error => { status.textContent = error.message; });
+          line.append(' ', btn);
+        }
+        coverageBox.append(line);
+      }
+    }
+    async function supplement(missed) {
+      if (!active()) { status.textContent = '正文已变化，请重新审查。'; return; }
+      const section = snapshot.slice(missed.start, missed.end);
+      if (!section.trim()) return;
+      const id = runId;
+      const valid = () => id === runId && active();
+      const rolesFor = (selected.length ? selected : ['法务', '合规']).slice(0, 4);
+      status.textContent = '补充审查：' + missed.title + '…';
+      const batch = await consult(section, rolesFor, sources, sourceHashes, valid,
+        (done, total) => { status.textContent = '补充审查 ' + done + '/' + total; }, false,
+        { stance, docType, mode: 'supplement' }, missed.start, snapshot);
+      if (!valid()) return;
+      const extra = [];
+      for (const item of batch.findings) {
+        if (results.some(other => other.start === item.start && other.quote === item.quote && other.issue === item.issue)) continue;
+        item.evidence = A.assessEvidence(item);
+        item.counter = A.counterVerify(item, { body: snapshot, references: lastDocs });
+        extra.push(item);
+      }
+      results = A.applyLearning(results.concat(extra).sort((a, b) => a.start - b.start), learnedStats);
+      supplemented.add(missed.start);
+      lastCoverage = A.analyzeCoverage(lastSearchable || snapshot, results, { modelCovered: lastModelCovered, extraCovered: [...supplemented] });
+      inspected = results.slice();
+      paint();
+      status.textContent = '补充审查完成 · 新增 ' + extra.length + ' 项' + (batch.failed ? ' · 部分请求失败' : '') + ' · 已覆盖「' + (missed.title || '').slice(0, 30) + '」';
+    }
     function paint() {
       list.replaceChildren();
       recordButton.disabled = !!draft.archived || !!skipped || !selected.length;
@@ -388,6 +451,7 @@
         (skipped ? ' · ' + skipped + ' 份参考资料不可用或已变更' : '');
       paintScore();
       paintDelta();
+      paintCoverage();
       const filter = filterBox.value;
       for (const item of results) {
         if (filter !== '全部' && filter !== item.risk) continue;
@@ -449,14 +513,17 @@
       const keyword = (item.issue + ' ' + (item.replacement || '')).replace(/缺失条款：|模型建议复核|双模型一致建议复核|存在不同表述|请人工复核/g, '').trim().slice(0, 80);
       if (!keyword) return;
       try {
-        if (!citationCache.has(keyword)) {
-          citationCache.set(keyword, window.API.post(center, { action: 'search', query: keyword }).catch(() => ({ hits: [] })));
+        const cacheKey = asOf + '\u0001' + keyword;
+        if (!citationCache.has(cacheKey)) {
+          citationCache.set(cacheKey, window.API.post(center, { action: 'search', query: keyword, ...(asOf ? { asOf } : {}) }).catch(() => ({ hits: [] })));
         }
-        const evidence = await citationCache.get(keyword);
+        const evidence = await citationCache.get(cacheKey);
         if (token !== runId) return;
         for (const hit of (evidence.hits || []).slice(0, 2)) {
           if (!hit || hit.doc === undefined) continue;
           item.citations.push({ kind: '标准', doc: hit.doc, title: hit.title, revision: hit.revision, category: hit.category, expires: hit.expires,
+            authority: hit.authority || '', effective: hit.effective || '', digest: hit.digest || '',
+            validAt: asOf ? (asOf <= hit.expires && (!hit.effective || asOf >= hit.effective)) : true,
             line: hit.line, offset: hit.offset, quote: (hit.quote || '').slice(0, 160), matched: hit.semantic ? '语义' : '词语',
             score: typeof hit.score === 'number' ? Number(hit.score.toFixed(3)) : undefined });
         }
@@ -466,6 +533,8 @@
       const id = ++runId;
       mode = find('[data-mode]').value;
       stance = find('[data-stance]').value;
+      asOf = asOfBox && asOfBox.value ? asOfBox.value : today;
+      supplemented.clear();
       find('[data-ai]').disabled = false;
       snapshot = body.value;
       original.textContent = snapshot;
@@ -488,8 +557,10 @@
       }));
       if (id !== runId || !dialog.isConnected) return;
       const usableDocs = docs.filter(Boolean);
+      lastDocs = usableDocs;
       skipped = docs.filter(doc => !doc).length;
       const searchable = snapshot.split('\n').map(line => line.startsWith('![图片') && line.includes('](data:image/') ? ' '.repeat(line.length) : line).join('\n');
+      lastSearchable = searchable;
       docType = A.classifyDocument(title.value, searchable).type;
       find('[data-doctype]').textContent = '文件类型：' + docType;
       const recommendations = find('[data-recommendations]');
@@ -501,7 +572,7 @@
         try {
           const [deskState, evidence, feedback] = await Promise.all([
             window.API.post(center,{action:'list'}),
-            window.API.post(center,{action:'search',query:searchable.slice(0,200000)}),
+            window.API.post(center,{action:'search',query:searchable.slice(0,200000),...(asOf?{asOf}:{})}),
             window.API.post(center,{action:'feedback-stats'}).catch(() => ({ rules: [] })),
           ]);
           if (id !== runId) return;
@@ -539,6 +610,9 @@
       results = A.applyLearning(local, learnedStats);
       const wantsAI = ai === true || (ai === undefined && (mode === 'standard' || mode === 'deep'));
       let modeNote = '';
+      let aiAttempted = false;
+      let aiTotal = 0;
+      let aiFailed = 0;
       if (wantsAI && snapshot.trim()) {
         find('[data-ai]').disabled = true;
         if (snapshot.includes('](data:image/')) modeNote = ' · 图文稿仅使用本地检查，请选用纯文本稿进行模型审查';
@@ -549,6 +623,7 @@
           const batch = await consult(snapshot, selected, sources, sourceHashes, valid,
             (n, total) => { status.textContent = '模型审查 ' + n + '/' + total; }, dual, { stance, docType, mode });
           if (!valid()) return;
+          aiAttempted = true; aiTotal = batch.total; aiFailed = batch.failed;
           try {
             for (const key of sources) {
               const { document: doc } = await window.API.get('/api/documents/' + encodeURIComponent(key));
@@ -595,6 +670,13 @@
       // 为每条结论补充精准依据（标准库语义/词语命中 + 原文位置）
       for (const item of results.slice(0, 40)) await ensureCitations(item, id);
       if (id !== runId) return;
+      // 证据充分性、反向验证与审查覆盖率（漏审检测）
+      for (const item of results) {
+        if (!item.evidence) item.evidence = A.assessEvidence(item);
+        if (!item.counter) item.counter = A.counterVerify(item, { body: snapshot, references: usableDocs });
+      }
+      lastModelCovered = aiAttempted && aiTotal > 0 && aiFailed === 0;
+      lastCoverage = A.analyzeCoverage(searchable, results, { modelCovered: lastModelCovered, extraCovered: [...supplemented] });
       const delta = previousResults ? A.riskDelta(previousResults, results) : null;
       lastDelta = delta;
       previousResults = results.map(item => ({ ...item }));
@@ -613,6 +695,7 @@
     find('[data-ai]').onclick = () => run(true);
     find('[data-mode]').onchange = () => { run(); };
     find('[data-stance]').onchange = () => { run(); };
+    asOfBox.onchange = () => { previousResults = null; lastCoverage = null; run(); };
     find('[data-batch]').onclick = () => {
       if (!active() || draft.archived) return;
       const targets = results.filter(item => item.replacement);
@@ -648,11 +731,12 @@
       try {
         const saved = await window.API.post(workspace, { action: 'record', body: snapshot, title: title.value,
           total: initialCount, pending, roles: selected, sources, sourceHashes, series: draft.reviewSeries,
-          mode, stance, adopted: adoptedLog,
-          findings: inspected.map(({ role, start, quote, issue, risk, rule, kind, missing, replacement, citations }) => ({
+          mode, stance, adopted: adoptedLog, coverage: lastCoverage,
+          findings: inspected.map(({ role, start, quote, issue, risk, rule, kind, missing, replacement, citations, evidence, counter }) => ({
             role, start, quote, issue, risk, rule, kind, missing: !!missing,
             replacement: typeof replacement === 'string' ? replacement.slice(0, 600) : undefined,
             citations: Array.isArray(citations) ? citations.slice(0, 4).map(c => ({ ...c, quote: String(c.quote || '').slice(0, 160) })) : undefined,
+            evidence, counter,
           })), decisions });
         if (revision !== runId || !active()) return;
         draft.reviewRequired = true;
@@ -705,17 +789,27 @@
       const revision = runId;
       const format = find('[data-format]').value;
       const summary = A.scoreFindings(results);
+      const evidenceCounts = { '充分': 0, '基本充分': 0, '不足': 0 };
+      const counterCounts = { '维持': 0, '弱化': 0, '可推翻': 0 };
+      for (const item of results) { if (item.evidence && item.evidence.level in evidenceCounts) evidenceCounts[item.evidence.level]++; if (item.counter && item.counter.verdict in counterCounts) counterCounts[item.counter.verdict]++; }
       const management = ['【管理层摘要】', '综合评分：' + summary.overall + ' 分 · 等级 ' + summary.grade + '（' + summary.label + '）· 最高风险 ' + summary.level,
         '风险分布：严重 ' + summary.counts['严重'] + ' · 高 ' + summary.counts['高'] + ' · 中 ' + summary.counts['中'] + ' · 低 ' + summary.counts['低'] + ' · 提示 ' + summary.counts['提示'],
         '维度评分：' + A.DIMENSIONS.map(dim => dim + ' ' + summary.dimensions[dim]).join(' · '),
         '审查结论：' + (summary.counts['严重'] + summary.counts['高'] + summary.counts['中'] === 0 ? '未发现阻断性风险，可按流程送审。' : '存在需处理的严重/高/中风险，请完成整改或书面说明后再送审。'),
+        '重点条款覆盖率：' + (lastCoverage ? lastCoverage.ratio + '%（已覆盖 ' + lastCoverage.covered + '/' + lastCoverage.total + ' 个重要单元，漏审风险 ' + lastCoverage.missed.length + ' 项）' : '未计算'),
+        '证据充分性：充分 ' + evidenceCounts['充分'] + ' · 基本充分 ' + evidenceCounts['基本充分'] + ' · 不足 ' + evidenceCounts['不足'] + '；反向验证：可推翻 ' + counterCounts['可推翻'] + ' · 弱化 ' + counterCounts['弱化'] + ' · 维持 ' + counterCounts['维持'],
         lastDelta ? '修改前后风险变化：已消除 ' + lastDelta.counts.resolved + ' 项、新增 ' + lastDelta.counts.added + ' 项、仍存在 ' + lastDelta.counts.persisting + ' 项' : ''].filter(Boolean).join('\n');
       const checklist = ['【整改清单】', ...results.map((item, index) => (index + 1) + '. [' + item.risk + '] ' + item.role + ' · 第 ' + item.line + ' 行 · ' + item.issue +
         (item.replacement ? '\n   建议：' + item.replacement : '\n   处理：请人工复核'))].join('\n');
       const basisList = ['【审查依据】', ...results.flatMap(item => (item.citations || []).filter(c => c.kind === '标准').map(c =>
-        item.issue + ' → ' + c.title + ' v' + (c.revision ?? 0) + '（' + (c.category || '制度') + '）第 ' + c.line + ' 行：' + c.quote + (c.matched ? '［' + c.matched + '］' : '')))].join('\n');
+        item.issue + ' → ' + c.title + ' v' + (c.revision ?? 0) + '（' + (c.category || '制度') + (c.authority ? ' · ' + c.authority : '') + (c.effective ? ' · 生效 ' + c.effective : '') + '）第 ' + c.line + ' 行：' + c.quote + (c.matched ? '［' + c.matched + '］' : '')))].join('\n');
+      const coverageSection = ['【审查覆盖率与漏审检测】', lastCoverage ? ('覆盖率 ' + lastCoverage.ratio + '% · 已覆盖 ' + lastCoverage.covered + '/' + lastCoverage.total + ' · 业务发生日期 ' + asOf) : '未计算',
+        ...(lastCoverage && lastCoverage.missed.length ? lastCoverage.missed.map(m => '· ' + (m.kind === 'attachment' ? '附件' : m.kind === 'table' ? '表格' : '重点条款') + ' 第 ' + m.line + ' 行 ' + m.title + '：' + m.reason) : ['未发现漏审单元'])].join('\n');
+      const evidenceSection = ['【证据充分性与反向验证】', ...results.map(item =>
+        '· ' + item.risk + ' · ' + item.role + ' · ' + item.issue + ' → 证据' + (item.evidence ? item.evidence.level + '（' + Math.round((Number(item.evidence.score) || 0) * 100) + '%）' + (item.evidence.missing?.length ? '，缺口：' + item.evidence.missing.join('；') : '') : '未评估') +
+        (item.counter ? '；反向验证 ' + item.counter.verdict + (item.counter.evidence?.length ? '（' + item.counter.evidence.map(e => e.reason).join('；') + '）' : '') : ''))].join('\n');
       const report = [title.value, new Date().toLocaleString(), modeLabel[mode] + (stance !== '中立' ? ' · ' + stance + '视角' : '') + ' · 文件类型 ' + docType, selected.join('、'),
-        management, checklist, basisList,
+        management, checklist, basisList, coverageSection, evidenceSection,
         '全文共 ' + results.length + ' 项 · 参考资料不可用 ' + skipped + ' 份 · 依据文件编号 ' + (sources.join('、') || '仅正文'),
         ...results.map(describe), '处理记录', find('[data-history]').textContent, '复核人签字 __________    日期 __________'].join('\n\n');
       const link = document.createElement('a');

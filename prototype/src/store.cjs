@@ -300,6 +300,18 @@ class OperationStore {
     if (!columns.includes('policy_hash')) {
       this.db.exec("ALTER TABLE operations ADD COLUMN policy_hash TEXT NOT NULL DEFAULT ''");
     }
+    // v0.80：制度效力层级（法律法规/行业规范/集团制度/部门规定）与生效日期（旧库补列；空值按发布时间/长期有效处理）
+    for (const table of ['office_standards', 'office_standard_history']) {
+      const info = this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+      if (!info.includes('effective')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN effective TEXT NOT NULL DEFAULT ''`);
+      if (!info.includes('authority')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN authority TEXT NOT NULL DEFAULT ''`);
+    }
+    try {
+      this.db.exec(`UPDATE office_standard_history SET
+        effective=COALESCE((SELECT s.effective FROM office_standards s WHERE s.doc=office_standard_history.doc AND s.revision=office_standard_history.revision AND s.effective<>''), effective),
+        authority=COALESCE((SELECT s.authority FROM office_standards s WHERE s.doc=office_standard_history.doc AND s.revision=office_standard_history.revision AND s.authority<>''), authority)
+        WHERE effective='' OR authority=''`);
+    } catch { /* 无历史记录时忽略 */ }
   }
 
   /** @param {() => any} fn @returns {any} */

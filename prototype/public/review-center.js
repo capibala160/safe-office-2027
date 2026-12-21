@@ -158,16 +158,31 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   const query=field(knowledge,'输入业务描述或条款关键词');
   const category=el(knowledge,'select');
   for(const value of ['','企业制度','法规','业务模板'])category.add(new Option(value || '全部分类',value));
+  const authoritySel=el(knowledge,'select');
+  for(const value of ['','法律法规','行业规范','集团制度','部门规定'])authoritySel.add(new Option(value ? '效力层级：' + value : '全部效力层级',value));
+  const asOfInput=field(knowledge,'业务发生日期','date');
+  asOfInput.value=new Date(Date.now()+28800000).toISOString().slice(0,10);
   const hits=el(knowledge,'div');
   click(knowledge,'查找条款',async()=>{
-    const response=await api('search',{query:query.value,category:category.value});
+    const response=await api('search',{query:query.value,category:category.value,authority:authoritySel.value,asOf:asOfInput.value});
     hits.replaceChildren();
     if(response.engine==='bge-small-zh-v1.5')el(hits,'small','本地语义检索 · BGE-small-zh-v1.5');
+    el(hits,'small','业务发生日期 '+response.asOf+(response.temporal?'（按历史版本核对）':'')+' · 效力层级 '+(authoritySel.value||'全部'));
     if(response.missing)el(hits,'p','部分向量尚未就绪，未编码条款使用词语匹配。');
     if(response.engine==='fallback')el(hits,'small','BGE 暂不可用，已使用本地词语检索');
-    for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+' · 第 '+item.line+' 行第 '+(item.offset+1)+' 列 · '+
+    for(const item of response.hits)el(hits,'p',item.title+' v'+item.revision+(item.authority?' · '+item.authority:'')+(item.effective?' · 生效 '+item.effective:'')+' · 第 '+item.line+' 行第 '+(item.offset+1)+' 列 · '+
       (item.semantic?'向量匹配':'词语匹配')+' · 有效至 '+item.expires+' · '+item.quote);
     if(!response.hits.length)el(hits,'p','未找到匹配的生效条款');
+  });
+  click(knowledge,'制度冲突检测',async()=>{
+    const result=await api('standard-conflicts',{asOf:asOfInput.value,authority:authoritySel.value});
+    hits.replaceChildren();
+    el(hits,'p','已检查 '+result.checked+' 项有效制度 · 发现冲突 '+result.conflicts.length+' 组（业务日期 '+result.asOf+'）');
+    for(const c of result.conflicts){
+      el(hits,'p','冲突 · '+c.topic+' · '+c.values.map(v=>v.title+' v'+v.revision+(v.authority?'（'+v.authority+'）':'')+'：'+v.raw+(v.effective?'（生效 '+v.effective+'）':'')+' 第'+v.line+'行').join('  vs  ')+' · 建议优先：'+c.recommended.map(v=>v.title+' '+v.raw).join('、'));
+      el(hits,'small',c.hint);
+    }
+    if(!result.conflicts.length)el(hits,'p','未发现同一事项数值冲突。');
   });
   const skills=section('共享技能与报告模板');
   const selector=el(skills,'select');

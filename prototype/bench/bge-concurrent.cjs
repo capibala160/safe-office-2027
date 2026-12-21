@@ -41,7 +41,7 @@ async function main() {
   try {
     service.listDocuments=({actor})=>files.filter(file=>file.id.startsWith('doc') || file.id===actor);
     service.getDocument=id=>map.get(id);
-    const insert=db.prepare("INSERT INTO office_standards VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
+    const insert=db.prepare("INSERT INTO office_standards(doc,digest,category,expires,revision,editor) VALUES (?,?,'企业制度','2099-01-01',1,'admin')");
     for(const file of map.values()) insert.run(file.id,file.documentHash);
     const started=performance.now();
     index.sync(service);
