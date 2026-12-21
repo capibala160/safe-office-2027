@@ -1064,9 +1064,12 @@ function createConsoleServer({
           const file = service.getDocument(row.doc,context);
           return [{ ...row, valid: row.expires >= today && !!file.body && !file.tainted && file.level !== '机密' && file.documentHash === row.digest }];
         });
+        require('./src/office-workbench.cjs').prepare(db);
+        const historySql = `SELECT c.*,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type FROM office_checks c
+          LEFT JOIN office_check_meta m ON m.check_id=c.id`;
         const history = admin
-          ? db.prepare('SELECT * FROM office_checks ORDER BY created DESC LIMIT 100').all()
-          : db.prepare('SELECT * FROM office_checks WHERE actor=? ORDER BY created DESC LIMIT 100').all(actor);
+          ? db.prepare(historySql + ' ORDER BY c.created DESC LIMIT 100').all()
+          : db.prepare(historySql + ' WHERE c.actor=? ORDER BY c.created DESC LIMIT 100').all(actor);
         const stats = require('./src/office-workbench.cjs').statistics(db,history);
         const second = !!process.env.SAFE_OFFICE_REVIEW_MODEL && process.env.SAFE_OFFICE_REVIEW_MODEL !== process.env.SAFE_OFFICE_LLM_MODEL;
         return sendJson(res,200,{ ok:true,admin,standards,history,stats,second,required:process.env.SAFE_OFFICE_REQUIRE_REVIEW === '1',

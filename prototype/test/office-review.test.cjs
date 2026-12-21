@@ -34,11 +34,11 @@ test('智能审查定位、金额复算、角色选择及否定语气', async ()
   assert.equal((await review('1200元+800元=2000元。', ['财务'])).length, 0);
 });
 
-test('原句匹配保留待核实状态', async () => {
+test('原句匹配归入中等风险（五级风险：严重/高/中/低/提示）', async () => {
   const body = '项目经费已支付。';
   const [item] = await review(body, ['财务'], [{ body, title: '申请表' }]);
   assert.match(item.basis, /申请表/);
-  assert.equal(item.risk, '待核实');
+  assert.equal(item.risk, '中');
 });
 
 

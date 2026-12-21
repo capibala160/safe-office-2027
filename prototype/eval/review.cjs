@@ -46,7 +46,7 @@ async function main() {
       ['审批通过',true],['若审批通过则执行',false],
     ]) {
       const findings=await review('项目'+i+'：'+text+'。',['财务','法务','合规'],[]);
-      rows.push({expected,flagged:findings.some(item=>['高','待核实'].includes(item.risk))});
+      rows.push({expected,flagged:findings.some(item=>['严重','高','中','待核实'].includes(item.risk))});
     }
   }
   return {syntheticLocalRules:metrics(rows,'flagged')};

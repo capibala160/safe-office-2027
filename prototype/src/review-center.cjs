@@ -225,7 +225,10 @@ function handle(service, context, auth, input, ErrorType) {
     const tasks = db.prepare('SELECT * FROM review_actions WHERE owner=? OR assignee=? OR ?=1 ORDER BY due').all(actor,actor,Number(admin));
     const from = input.from || '0000-01-01';
     const to = input.to || day;
-    const rows = db.prepare('SELECT actor,created,total,pending FROM office_checks WHERE (actor=? OR ?=1) AND substr(created,1,10) BETWEEN ? AND ? ORDER BY created')
+    require('./office-workbench.cjs').prepare(db);
+    const rows = db.prepare(`SELECT c.actor,c.created,c.total,c.pending,c.id,c.roles,m.score,m.grade,m.level,m.delta,m.mode,m.stance,m.doc_type
+      FROM office_checks c LEFT JOIN office_check_meta m ON m.check_id=c.id
+      WHERE (c.actor=? OR ?=1) AND substr(c.created,1,10) BETWEEN ? AND ? ORDER BY c.created`)
       .all(actor,Number(admin),from,to);
     const days = new Map();
     const heat = new Map();
@@ -335,13 +338,26 @@ function handle(service, context, auth, input, ErrorType) {
     service.auditAction(actor,'发布共享审查技能',{name,version});
     return {version};
   }
+  if (input.action === 'feedback-stats') {
+    if (!actor) fail('请登录后操作');
+    const feedbackStats = require('./review-feedback.cjs');
+    return feedbackStats.stats(db, actor, admin);
+  }
+  if (input.action === 'feedback-reset') {
+    if (!admin) throw new ErrorType('FORBIDDEN','限管理员重置反馈学习',403);
+    const feedbackReset = require('./review-feedback.cjs');
+    const rule = typeof input.rule === 'string' && input.rule.trim() ? input.rule.trim() : null;
+    const removed = feedbackReset.reset(db, rule);
+    service.auditAction(actor,'重置审查反馈学习',{rule: rule || '全部', removed});
+    return { removed, ...feedbackReset.stats(db, actor, admin) };
+  }
   const row = db.prepare('SELECT c.*,d.series,d.findings FROM office_checks c JOIN office_check_detail d ON c.id=d.id WHERE c.id=?').get(input.id || '');
   const task = db.prepare('SELECT * FROM review_actions WHERE id=?').get(input.task || '');
   if (!row || !(admin || row.actor===actor || (task && task.check_id===row.id && task.assignee===actor))) {
     throw new ErrorType('FORBIDDEN','无权操作此审查记录',403);
   }
   const series = row.series;
-  const history = db.prepare('SELECT c.id,c.created,c.total,c.pending,c.operation,c.digest FROM office_checks c JOIN office_check_detail d ON c.id=d.id WHERE d.series=? AND c.actor=? ORDER BY c.rowid').all(series,row.actor);
+  const history = db.prepare('SELECT c.id,c.created,c.total,c.pending,c.operation,c.digest,m.score,m.grade,m.delta FROM office_checks c JOIN office_check_detail d ON c.id=d.id LEFT JOIN office_check_meta m ON m.check_id=c.id WHERE d.series=? AND c.actor=? ORDER BY c.rowid').all(series,row.actor);
   const timeline = () => {
     const log = db.prepare(`SELECT e.seq,e.actor,e.action,e.note,e.created,
       CASE WHEN v.body IS NOT NULL THEN 1 ELSE 0 END AS snapshot
@@ -349,6 +365,12 @@ function handle(service, context, auth, input, ErrorType) {
       WHERE e.series=? AND e.owner=? ORDER BY e.seq`).all(series,row.actor);
     for (const check of history) {
       log.push({actor:row.actor,action:'登记复审',note:check.id+' · 待处理 '+check.pending,created:check.created});
+      if (check.delta) {
+        try {
+          const d = JSON.parse(check.delta).counts || {};
+          log.push({actor:row.actor,action:'复审对比',note:'已消除 '+(d.resolved||0)+' · 新增 '+(d.added||0)+' · 仍存在 '+(d.persisting||0)+(check.score!=null?' · 综合评分 '+check.score+' '+check.grade:''),created:check.created});
+        } catch { /* 旧数据无风险对比 */ }
+      }
       if (check.operation) {
         const sent = service.store.getOutboxByOperation(check.operation);
         if (sent) log.push({actor:row.actor,action:'投递 · '+sent.state,note:sent.messageId || sent.outboxId,created:sent.updatedAt || check.created});

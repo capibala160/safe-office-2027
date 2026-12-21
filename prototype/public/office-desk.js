@@ -37,7 +37,7 @@ window.officeDesk = async function officeDesk(root) {
     const chart = document.createElement('details');
     chart.innerHTML = '<summary>每日风险趋势与统计口径</summary>';
     row(chart,'最近 100 次登记按 UTC 日期汇总。按同稿角色、问题和引文逐项比对，最新复审消失计入整改，忽略单列。');
-    for (const day of trend.slice().reverse()) row(chart,day.day + ' · 检查 ' + day.checks + ' 次 · 高风险 ' + day.high + ' · 待核实 ' + day.verify);
+    for (const day of trend.slice().reverse()) row(chart,day.day + ' · 检查 ' + day.checks + ' 次 · 严重 ' + (day.serious || 0) + ' · 高风险 ' + day.high + ' · 中等 ' + day.verify + ' · 低 ' + (day.low || 0) + ' · 提示 ' + (day.info || 0));
     get('stats').append(chart);
     const drafts = space.drafts.filter(d => !d.trash && d.body);
     for (const draft of drafts) {
@@ -117,8 +117,11 @@ window.officeDesk = async function officeDesk(root) {
         for (const issue of h.findings) row(details,issue.risk + ' · ' + issue.role + ' · ' + issue.label + (issue.reason ? ' · 忽略理由 ' + issue.reason : ''));
         get('history').append(details);
       }
+      let deltaNote = '';
+      if (h.delta) { try { const c = JSON.parse(h.delta).counts; deltaNote = ' · 较上次 已消除 ' + c.resolved + ' / 新增 ' + c.added + ' / 仍存在 ' + c.persisting; } catch { /* 旧记录 */ } }
       row(get('history'), new Date(h.created).toLocaleString() + ' · ' + (h.actor || '演示') + ' · ' +
-        h.total + ' 项意见 · 待处理 ' + h.pending + ' 项 · ' + h.id.slice(0,8) + (h.operation ? ' · ' + h.operation : ''));
+        h.total + ' 项意见 · 待处理 ' + h.pending + ' 项' + (h.score != null ? ' · 综合评分 ' + h.score + '（' + h.grade + '）' : '') +
+        deltaNote + ' · ' + h.id.slice(0,8) + (h.operation ? ' · ' + h.operation : ''));
     }
   } catch (error) { status.textContent = error.message; }
 };

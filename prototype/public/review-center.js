@@ -242,6 +242,14 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     label.append(role);
     bgChoices.push(box);
   }
+  const bgMode=el(bg,'select');
+  for(const [value,label] of [['deep','深度审查（互查：主模型 + 复核模型交叉会审）'],['standard','标准审查（主模型单审）'],['fast','快速审查（仅本地规则与跨文件，不调用模型）'],['custom','自定义（按角色与第二模型开关）']])bgMode.add(new Option(label,value));
+  const bgStance=el(bg,'select');
+  for(const value of ['中立','甲方','乙方'])bgStance.add(new Option('审查立场：'+value,value));
+  const bgDual=el(bg,'label');
+  const bgDualBox=el(bgDual,'input');
+  bgDualBox.type='checkbox';bgDualBox.checked=true;
+  bgDual.append(' 自定义模式使用第二模型');
   el(bg,'p',desk.second?'主模型 + 复核模型后台执行；两侧引文重叠视为同一问题一致采纳，未被采纳的单侧意见保留人工复核。':'未配置独立复核模型，将仅用主模型后台执行。');
   const bgLog=el(bg,'div');
   let bgTimer;
@@ -253,7 +261,7 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     bgLog.replaceChildren();
     for(const job of jobs){
       const row=el(bgLog,'details');
-      el(row,'summary',(job.title||'任务 '+job.id)+' · '+job.state+' · '+job.done+'/'+job.total);
+      el(row,'summary',(job.title||'任务 '+job.id)+' · '+job.state+' · '+job.done+'/'+job.total+(job.mode?' · '+job.mode:'')+(job.stance&&job.stance!=='中立'?' · '+job.stance+'视角':''));
       const control=(label,action)=>click(row,label,async()=>{
         await api(action,{id:job.id});
         await refreshBg();
@@ -265,6 +273,9 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       if(job.result){
         const s=job.result.stats;
         el(row,'p','意见 '+s.findings+' 项 · 双模型一致 '+s.agreed+' · 争议采纳 '+s.adoptedByLocal+' · 待人工复核 '+(s.pendingReview??s.dismissed??0)+' · 本地规则 '+s.local);
+        if(job.result.score){const sc=job.result.score;
+          el(row,'p','综合评分 '+sc.overall+'（'+sc.grade+' '+sc.label+'）· 最高风险 '+sc.level+' · 严重 '+sc.counts['严重']+' · 高 '+sc.counts['高']+' · 中 '+sc.counts['中']+' · 低 '+sc.counts['低']+' · 提示 '+sc.counts['提示']+(job.result.stance?' · 立场 '+job.result.stance:''));}
+        for(const f of job.result.local || [])el(row,'p','本地 · '+f.risk+' · '+f.role+' · 第 '+f.line+' 行 · '+f.issue+' · '+f.quote+(f.replacement?' — 建议：'+f.replacement.slice(0,120):''));
         for(const f of job.result.findings)el(row,'p',f.risk+' · '+f.role+' · 第 '+f.line+' 行 · '+f.issue+' · '+f.quote+' — '+f.basis);
         for(const f of job.result.suggestions || [])el(row,'p','文字建议 · '+f.model+' · '+f.quote+' — '+f.question);
         if(job.result.disputes.length){
@@ -280,10 +291,25 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     const roles=bgChoices.filter(b=>b.checked).map(b=>b.value);
     if(!items.length || items.length>50)throw new Error('请选择 1 至 50 份草稿');
     if(!roles.length)throw new Error('请至少选择一个审查角色');
-    await api('bg-enqueue',{version:space.version,items,roles});
+    await api('bg-enqueue',{version:space.version,items,roles,mode:bgMode.value,stance:bgStance.value,dual:bgDualBox.checked});
     await refreshBg();
   });
   await refreshBg();
+  const learn=section('审查反馈学习');
+  const learnLog=el(learn,'div');
+  async function refreshLearn(){
+    const data=await api('feedback-stats');
+    learnLog.replaceChildren();
+    el(learnLog,'p','统计范围：'+data.scope+' · 驳回率 ≥60%（≥3 条）的规则自动降一级，≥80%（≥5 条）降至“提示”，只降不升。');
+    if(!data.rules.length)el(learnLog,'p','暂无反馈记录：在智能审查中心采纳或忽略意见并登记复审后自动累计。');
+    for(const r of data.rules){
+      const line=el(learnLog,'p',r.rule+' · 采纳 '+r.adopts+' / 驳回 '+r.dismisses+' · 驳回率 '+(r.dismissRate*100).toFixed(0)+'% · 策略 '+r.action+(r.issues?.length?' · 示例：'+r.issues[0]:''));
+      if(state.admin)click(line,'清除该规则',async()=>{await api('feedback-reset',{rule:r.rule});await refreshLearn();});
+    }
+    if(state.admin&&data.rules.length)click(learnLog,'清空全部反馈',async()=>{await api('feedback-reset',{});await refreshLearn();});
+  }
+  click(learn,'刷新统计',refreshLearn);
+  refreshLearn().catch(error=>{learnLog.textContent=error.message;});
   const tasks=section('整改与复核 · '+state.tasks.filter(t=>t.state!=='已关闭').length+' 项待办');
   const pushState=state.push||{};
   el(tasks,'p',pushState.configured?(pushState.reminders?'自动催办已开启（每 30 秒扫描，VAPID 已配置）':'自动催办未开启：需设置 SAFE_OFFICE_REVIEW_REMINDERS=1'):'未配置 VAPID 密钥，无法推送提醒');
@@ -359,7 +385,7 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   };
   for(const record of desk.history.filter(h=>h.findings)){
     const line=el(trace,'details');
-    el(line,'summary',record.created.slice(0,10)+' · '+record.id.slice(0,8)+' · '+record.actor);
+    el(line,'summary',record.created.slice(0,10)+' · '+record.id.slice(0,8)+' · '+record.actor+(record.score!=null?' · 评分 '+record.score+' '+record.grade:'')+(record.stance&&record.stance!=='中立'?' · '+record.stance+'视角':''));
     const events=el(line,'div');
     click(line,'查看时间线',async()=>{
       const result=await api('timeline',{id:record.id});
@@ -394,7 +420,8 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     if(state.admin||record.actor===state.actor)click(line,'导出签章 PDF',async()=>{
       const timeline=await api('timeline',{id:record.id});
       const report=['审查报告','业务编号 '+timeline.series,'复审记录 '+record.id,'审查人 '+record.actor,'时间 '+record.created,
-        ...record.findings.map(f=>f.risk+' · '+f.role+' · '+f.label+(f.reason?' · 忽略理由 '+f.reason:'')),
+        ...(record.score!=null?['综合评分 '+record.score+'（'+record.grade+'）'+(record.delta?' · 风险变化 '+record.delta:'' )]:[]),
+        ...record.findings.map(f=>f.risk+' · '+f.role+' · '+f.label+(f.reason?' · 忽略理由 '+f.reason:'')+(f.rule?' · 规则 '+f.rule:'')),
         '业务时间线',...timeline.events.map(e=>e.created+' · '+e.actor+' · '+e.action+' · '+e.note)].join('\n\n');
       const response=await fetch('/api/writing/export',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({title:'审查报告',body:report,format:'pdf',sign:true})});

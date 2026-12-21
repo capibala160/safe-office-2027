@@ -895,7 +895,7 @@ window.Views.writing = async function writing(root, { store }) {
     get('feedback').textContent = '正在送审…';
     try {
       const policy = await window.API.get('/api/writing/workbench');
-      if ((policy.required || current.reviewRequired) && !current.checkId) throw new Error('请完成当前稿件复审并处理待核实事项');
+      if ((policy.required || current.reviewRequired) && !current.checkId) throw new Error('请完成当前稿件复审并处理中等及以上风险事项');
       const result = await window.API.post('/api/writing/mail', {
         checkId: current.checkId,
         to: get('to').value.trim(), title: title.value, body: body.value, sourceHashes: current.checkEvidence?.sourceHashes || current.sourceHashes, sources: current.checkEvidence?.sources || current.sources || [],

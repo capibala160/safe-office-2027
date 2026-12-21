@@ -4,6 +4,8 @@ const crypto = require('node:crypto');
 
 const ROLES = ['财务','事实核验','法务','合规','公文规范','信息安全','逻辑'];
 const { reviewPrompt, sameIssue } = require('../public/office-review.js');
+const adv = require('../public/office-review-advanced.js');
+const feedback = require('./review-feedback.cjs');
 const active = new WeakSet();
 
 
@@ -23,6 +25,10 @@ function prepare(db) {
     state TEXT NOT NULL, findings TEXT, error TEXT,
     PRIMARY KEY(job,role,chunk,model)
   );`);
+  const columns = /** @type {any[]} */ (db.prepare('PRAGMA table_info(review_jobs)').all()).map((/** @type {any} */ column) => column.name);
+  if (!columns.includes('options')) db.exec("ALTER TABLE review_jobs ADD COLUMN options TEXT NOT NULL DEFAULT '{}'");
+  require('./office-workbench.cjs').prepare(db);
+  feedback.prepare(db);
   db.prepare("UPDATE review_jobs SET state='重试' WHERE state='执行'").run();
 }
 
@@ -42,7 +48,11 @@ function chunksOf(text) {
 
 /** @param {any} row */
 function jobView(row) {
+  /** @type {any} */
+  let options = {};
+  try { options = JSON.parse(row.options || '{}'); } catch { options = {}; }
   return {
+    mode: options.mode || 'deep', stance: options.stance || '中立',
     id: row.id, actor: row.actor, series: row.series, title: row.title, digest: row.digest,
     state: row.state, attempts: row.attempts, due: row.due,
     roles: JSON.parse(row.roles), total: row.total, done: row.done,
@@ -60,9 +70,15 @@ function listJobs(db, actor, admin) {
   return rows.map(jobView);
 }
 
-/** @param {any} db @param {string} actor @param {any} input @param {any} ErrorType */
-function enqueue(db, actor, input, ErrorType) {
+/** @param {any} db @param {string} actor @param {any} input @param {any} ErrorType @param {boolean} [admin] */
+function enqueue(db, actor, input, ErrorType, admin = false) {
   const fail = (/** @type {string} */ message) => { throw new ErrorType('BAD_REQUEST', message, 400); };
+  const MODES = ['fast','standard','deep','custom'];
+  const mode = input.mode === undefined ? 'deep' : String(input.mode);
+  if (!MODES.includes(mode)) fail('审查模式无效');
+  const stance = input.stance === undefined ? '中立' : String(input.stance);
+  if (!['中立','甲方','乙方'].includes(stance)) fail('审查立场无效');
+  const dual = input.dual === undefined ? true : !!input.dual;
   if (!Number.isSafeInteger(input.version) || !Array.isArray(input.items) || !input.items.length || input.items.length > 50) {
     fail('请选择 1 至 50 份草稿');
   }
@@ -74,8 +90,8 @@ function enqueue(db, actor, input, ErrorType) {
   const pending = db.prepare("SELECT COUNT(*) AS c FROM review_jobs WHERE actor=? AND state IN ('排队','执行','重试')").get(actor).c;
   if (pending + input.items.length > 20) fail('排队任务过多，请等待完成');
   const load = db.prepare('SELECT data FROM writing_drafts WHERE owner=? AND position=?');
-  const save = db.prepare(`INSERT INTO review_jobs(actor,series,title,digest,state,due,roles,body,created,updated)
-    VALUES (?,?,?,?,'排队',?,?,?,?,?)`);
+  const save = db.prepare(`INSERT INTO review_jobs(actor,series,title,digest,state,due,roles,body,created,updated,options)
+    VALUES (?,?,?,?,'排队',?,?,?,?,?,?)`);
   const now = new Date().toISOString();
   /** @type {number[]} */
   const ids = [];
@@ -92,7 +108,10 @@ function enqueue(db, actor, input, ErrorType) {
     const title = typeof draft.title === 'string' ? draft.title.slice(0, 120) : '';
     const series = typeof draft.reviewSeries === 'string' && /^[a-zA-Z0-9-]{8,80}$/.test(draft.reviewSeries) ? draft.reviewSeries : null;
     const digest = crypto.createHash('sha256').update(JSON.stringify([draft.title || '', draft.body])).digest('hex');
-    const info = save.run(actor, series, title, digest, Date.now(), JSON.stringify(roles), draft.body, now, now);
+    const options = JSON.stringify({ mode, stance, dual, role: admin ? '管理员' : '员工',
+      sources: (Array.isArray(draft.sources) ? draft.sources : []).slice(0, 20),
+      sourceHashes: draft.sourceHashes && typeof draft.sourceHashes === 'object' ? draft.sourceHashes : {} });
+    const info = save.run(actor, series, title, digest, Date.now(), JSON.stringify(roles), draft.body, now, now, options);
     ids.push(Number(info.lastInsertRowid));
   }
   return { jobs: listJobs(db, actor, false).filter((/** @type {any} */ job) => ids.includes(job.id)) };
@@ -130,7 +149,7 @@ function control(db, actor, admin, input, ErrorType) {
 
 /** @param {any} db @param {string} actor @param {boolean} admin @param {any} input @param {any} ErrorType */
 function handle(db, actor, admin, input, ErrorType) {
-  if (input.action === 'bg-enqueue') return enqueue(db, actor, input, ErrorType);
+  if (input.action === 'bg-enqueue') return enqueue(db, actor, input, ErrorType, admin);
   if (input.action === 'bg-jobs') return { jobs: listJobs(db, actor, admin) };
   return control(db, actor, admin, input, ErrorType);
 }
@@ -153,7 +172,8 @@ function overlapRatio(a,b) {
 }
 
 /** @param {string} body @param {string[]} roles @param {Array<{text:string,offset:number}>} chunks
- *  @param {any[]} itemRows @param {string[]} modelKeys @param {any[]} local */
+ *  @param {any[]} itemRows @param {string[]} modelKeys @param {any[]} local
+ *  @returns {any} */
 function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
   const hasSecondary = modelKeys.includes('复核模型') || itemRows.some(row => row.model === '复核模型');
   /** @type {Map<string,{role:string,chunk:number,primary:any[],secondary:any[]}>} */
@@ -185,7 +205,8 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
     if (!hasSecondary) {
       for (const item of entry.primary) {
         findings.push({ role: entry.role, start: item.start, quote: item.quote, line: lineOf(item.start),
-          issue: '模型建议复核', risk: '待核实',
+          issue: '模型建议复核', risk: '中', kind: item.kind || '模型',
+          rule: 'model.' + entry.role + '.' + (item.kind || 'general'),
           basis: '模型意见，需人工验证 · ' + item.question, models: ['主模型'] });
       }
       continue;
@@ -206,7 +227,8 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
       const first = primary.item;
       const second = best.item;
       findings.push({ role: entry.role, start: first.start, quote: first.quote, line: lineOf(first.start),
-        issue: '双模型一致建议复核', risk: '待核实',
+        issue: '双模型一致建议复核', risk: '中', kind: first.kind || '模型',
+        rule: 'model.' + entry.role + '.' + (first.kind || 'general'),
         basis: '模型意见，需人工验证 · ' + first.question +
           (first.question === second.question ? '' : '\n复核模型：' + second.question),
         models: ['主模型', '复核模型'] });
@@ -220,7 +242,8 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
       if (supported) {
         adoptedByLocal++;
         findings.push({ role: entry.role, start: item.start, quote: item.quote, line: lineOf(item.start),
-          issue: '争议裁决 · 本地规则支持', risk: '待核实',
+          issue: '争议裁决 · 本地规则支持', risk: '中', kind: item.kind || '模型',
+          rule: 'model.' + entry.role + '.' + (item.kind || 'general'),
           basis: '模型意见，需人工验证 · ' + item.question + '\n裁决依据：本地规则同样命中', models: [item.side] });
       } else {
         pendingReview++;
@@ -232,14 +255,36 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
   }
   findings.sort((a, b) => a.start - b.start);
   const localFindings = local.map(item => ({ role: item.role, start: item.start, quote: item.quote,
-    line: item.line, issue: item.issue, risk: item.risk, basis: item.basis }));
+    line: item.line, issue: item.issue, risk: adv.normalizeRisk(item.risk), basis: item.basis,
+    ...(item.rule ? { rule: item.rule } : {}), ...(item.kind ? { kind: item.kind } : {}),
+    ...(item.missing ? { missing: true } : {}), ...(item.replacement ? { replacement: item.replacement } : {}),
+    ...(item.learned ? { learned: item.learned } : {}), ...(item.stance ? { stance: item.stance } : {}),
+    ...(Array.isArray(item.citations) && item.citations.length ? { citations: item.citations } : {}) }));
+  const score = adv.scoreFindings([...findings, ...localFindings]);
   return {
-    findings, local: localFindings, disputes, suggestions,
+    findings, local: localFindings, disputes, suggestions, score,
     stats: {
       models: modelKeys, agreed, adoptedByLocal, pendingReview, dismissed: pendingReview,
       disputes: disputes.length, findings: findings.length, local: localFindings.length, roles,
     },
   };
+}
+
+/** @param {any} service @param {string} actor @param {any} opts */
+function loadSources(service, actor, opts) {
+  const sources = Array.isArray(opts.sources) ? opts.sources.slice(0, 20) : [];
+  const hashes = opts.sourceHashes && typeof opts.sourceHashes === 'object' ? opts.sourceHashes : {};
+  const role = opts.role === '管理员' ? '管理员' : '员工';
+  const docs = [];
+  for (const id of sources) {
+    try {
+      const file = service.getDocument(id, { actor, role });
+      if (file?.body && !file.tainted && file.level !== '机密' && hashes[id] && file.documentHash === hashes[id]) {
+        docs.push({ id, title: file.title, body: file.body, documentHash: file.documentHash });
+      }
+    } catch { /* 来源资料不可用时跳过跨文件核对 */ }
+  }
+  return docs;
 }
 
 /** @param {any} service @param {{primary?: Function, secondary?: Function|null}} [options] */
@@ -255,10 +300,30 @@ async function tick(service, options = {}) {
     if (!started.changes) return false;
     const roles = JSON.parse(job.roles);
     const chunks = chunksOf(job.body);
+    const opts = (() => { try { return JSON.parse(job.options || '{}'); } catch { return {}; } })();
+    const mode = ['fast', 'standard', 'deep', 'custom'].includes(opts.mode) ? opts.mode : 'deep';
+    const stance = ['甲方', '乙方'].includes(opts.stance) ? opts.stance : '中立';
+    const docs = loadSources(service, job.actor, opts);
+    const docType = adv.classifyDocument(job.title, job.body).type;
+    const { review } = require('../public/office-review.js');
+    const local = await review(job.body, roles, docs, { advanced: true, title: job.title, docType, stance, clauses: true, cross: docs.length > 0 });
+    const learned = new Map(feedback.stats(db, job.actor, false).rules.map(rule => [rule.rule, rule]));
+    const localLearned = adv.applyLearning(local, learned);
+    if (mode === 'fast') {
+      const result = aggregate(job.body, roles, chunks, [], [], localLearned);
+      result.mode = mode; result.stance = stance; result.docType = docType;
+      db.prepare("UPDATE review_jobs SET state='完成', result=?, total=0, done=0, models='', error='', updated=? WHERE id=? AND state='执行'")
+        .run(JSON.stringify(result), new Date().toISOString(), job.id);
+      if (typeof service.auditAction === 'function') {
+        service.auditAction(job.actor, '后台本地规则审查', { job: job.id, local: result.stats.local, score: result.score.overall });
+      }
+      return true;
+    }
     const primaryChat = options.primary || (async (/** @type {any[]} */ messages) => (await service.chat(messages)).reply);
     const secondaryChat = options.secondary !== undefined ? options.secondary : makeSecondary();
+    const useSecondary = !!secondaryChat && (mode === 'deep' || (mode === 'custom' && opts.dual !== false));
     const models = [{ key: '主模型', chat: primaryChat }];
-    if (secondaryChat) models.push({ key: '复核模型', chat: secondaryChat });
+    if (useSecondary) models.push({ key: '复核模型', chat: secondaryChat });
     const insertItem = db.prepare("INSERT OR IGNORE INTO review_job_items(job,role,chunk,model,state) VALUES (?,?,?,?,'待执行')");
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
       for (const role of roles) for (const model of models) insertItem.run(job.id, role, chunkIndex, model.key);
@@ -280,7 +345,7 @@ async function tick(service, options = {}) {
         const item = pending[cursor++];
         const chunk = chunks[item.chunk];
         const model = models.find(entry => entry.key === item.model);
-        const content = reviewPrompt(item.role,chunk.text);
+        const content = reviewPrompt(item.role, chunk.text, (stance !== '中立' || docType !== '其他') ? { stance, docType, mode } : undefined);
         try {
           if (!model) throw new Error('模型不可用');
           if (content.length > 4000) throw new Error('审查片段过长');
@@ -324,9 +389,10 @@ async function tick(service, options = {}) {
         .run(new Date().toISOString(), job.id);
       return true;
     }
-    const { review } = require('../public/office-review.js');
-    const local = await review(job.body, roles, []);
-    const result = aggregate(job.body, roles, chunks, itemRows, models.map(model => model.key), local);
+    const result = aggregate(job.body, roles, chunks, itemRows, models.map(model => model.key), localLearned);
+    result.findings = adv.applyLearning(result.findings, learned);
+    result.score = adv.scoreFindings([...result.findings, ...result.local]);
+    result.mode = mode; result.stance = stance; result.docType = docType;
     db.prepare("UPDATE review_jobs SET state='完成', result=?, done=total, error=?, updated=? WHERE id=? AND state='执行'")
       .run(JSON.stringify(result), failedCount ? '部分模型调用失败：' + failedCount + ' 项' : '', new Date().toISOString(), job.id);
     if (typeof service.auditAction === 'function') {

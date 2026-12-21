@@ -610,6 +610,39 @@ test('智能审查中心：采纳后复审、定位与历史', { timeout: 30000 
   assert.equal(await page.locator('#w-body').evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), '已支付');
 });
 
+test('智能审查中心：模式、立场、缺失条款、评分与批量修订撤销', { timeout: 45000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  page.on('dialog', dialog => dialog.accept());
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-title', '采购合同');
+  await page.fill('#w-body', '采购合同\n甲方：A公司\n乙方：B公司\n合同金额：100000元\n验收合格后90日内支付全部货款。\n甲方有权随时单方解除合同。');
+  await page.click('#w-check-center');
+  const dialog = page.locator('.office-review');
+  await dialog.locator('[data-doctype]').filter({ hasText: '合同' }).waitFor();
+  await dialog.getByText('缺失条款：违约责任').waitFor();
+  await dialog.getByText(/综合评分 \d+/).waitFor();
+  await dialog.locator('[data-mode]').selectOption('fast');
+  await dialog.locator('[data-stance]').selectOption('乙方');
+  await dialog.getByText(/回款风险高/).first().waitFor();
+  await dialog.locator('[role=status]').filter({ hasText: '快速审查' }).waitFor();
+  assert.match(await dialog.locator('[role=status]').innerText(), /乙方视角/);
+  const before = await page.inputValue('#w-body');
+  await dialog.locator('[data-batch]').click();
+  await page.waitForFunction(prev => document.querySelector('#w-body').value !== prev, before);
+  const after = await page.inputValue('#w-body');
+  assert.match(after, /违约责任/);
+  await dialog.locator('[data-history]').filter({ hasText: '批量' }).waitFor({ state: 'attached' });
+  await dialog.locator('[data-undo]').click();
+  await page.waitForFunction(prev => document.querySelector('#w-body').value === prev, before);
+  await dialog.locator('[data-delta]').filter({ hasText: /修改后自动复审/ }).waitFor();
+  await dialog.locator('[data-record]').click();
+  await dialog.locator('[role=status]').filter({ hasText: '已登记' }).waitFor();
+});
+
 test('产品验收：多轮写作、偏好、质量评价与 A4 排版导出', { timeout: 45000 }, async t => {
   const server = await startServer({ port: 0 });
   t.after(() => server.close());
