@@ -17,7 +17,8 @@
 npm start            # 办公套件控制台 → http://127.0.0.1:7812（v0.12）
 node demo.cjs        # 攻防演示（答辩预演脚本：正常流 / 能力分级 / 沙箱双锁 / 图片通道 / 注入 / 端云边界 / 越权 / 冻结闭环 / 近场 / 回滚 / 回溯 / 风险行为因子 / 点名 5+1 类攻击速览 / Agent 角色分级 / 委托令牌 / 时延开销）
 npm run demo:nearfield  # WS63 确认适配器演示（6 幕：正常/取消/超时/重放/篡改/错设备，无硬件）
-npm test             # 自动化测试（840 项：838 通过 + 2 跳过；另有 npm run e2e 56 项）
+npm test             # 自动化测试（853 项：851 通过 + 2 跳过；另有 npm run e2e 58 项）
+# 智能会议中心：启动后打开 #/meetings；媒体加密库 data/meeting-media.db（首次使用会议录制/附件时生成）与 .key
 npm run bench        # HTTP 压测：p50/p95/p99 / RPS / RSS（docs/53）
 npm run bench:bge-long  # 万篇长文档检索并发基准（docs/133）
 npm run bench:bge-http  # 万篇长文档 + 真实登录 + HTTP 联合压测（docs/133）

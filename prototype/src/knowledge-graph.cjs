@@ -96,6 +96,35 @@ function build(service, options = {}) {
     }
   }
 
+  // 会议、决议与督办任务（v0.82）
+  try {
+    const meetingCenter = require("./meeting-center.cjs");
+    meetingCenter.prepare(db);
+    const meetings = /** @type {any[]} */ (db.prepare("SELECT * FROM meetings WHERE status<>'已销毁'").all());
+    for (const meeting of meetings) {
+      /** @type {string[]} */ let parts = [];
+      try { const parsed = JSON.parse(meeting.participants || "[]"); if (Array.isArray(parsed)) parts = parsed.filter((/** @type {any} */ item) => typeof item === "string"); } catch { parts = []; }
+      if (!(admin || (actor && (meeting.owner === actor || parts.includes(actor))))) continue;
+      if (meeting.owner) referenced.add(meeting.owner);
+      for (const p of parts) referenced.add(p);
+      const mid = addNode("meeting:" + meeting.id, "会议", meeting.title, { status: meeting.status, level: meeting.level, date: String(meeting.ended_at || meeting.started_at || meeting.scheduled_at || meeting.created || "").slice(0, 10) });
+      if (meeting.owner) addEdge(mid, "person:" + meeting.owner, "发起");
+      for (const p of parts) addEdge(mid, "person:" + p, "参会");
+      if (meeting.case_id) { addNode("case:" + meeting.case_id, "案卷", meeting.case_id); addEdge(mid, "case:" + meeting.case_id, "关联案卷"); }
+      const decisions = /** @type {any[]} */ (db.prepare("SELECT * FROM meeting_decisions WHERE meeting_id=? AND confirmed=1").all(meeting.id));
+      for (const decision of decisions) {
+        const did = addNode("decision:" + decision.id, "会议决议", String(decision.text).slice(0, 36), { status: decision.status, amount: decision.amount });
+        addEdge(mid, did, "形成决议");
+      }
+      const tasks = /** @type {any[]} */ (db.prepare("SELECT * FROM meeting_tasks WHERE meeting_id=? AND confirmed=1").all(meeting.id));
+      for (const task of tasks) {
+        const tid = addNode("task:" + task.id, "督办任务", String(task.title).slice(0, 36), { status: task.status, due: task.due, assignee: task.assignee });
+        addEdge(mid, tid, "督办");
+        if (task.assignee) { referenced.add(task.assignee); addEdge(tid, "person:" + task.assignee, "负责"); }
+      }
+    }
+  } catch { /* 会议数据不可用时不影响图谱 */ }
+
   // 人员与部门（管理员看全部账号；普通账号仅本人及图谱中被引用的人员）
   const people = (Array.isArray(users) ? users : []).filter((/** @type {any} */ user) => admin || referenced.has(user.username));
   for (const user of people) {

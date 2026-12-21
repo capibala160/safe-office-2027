@@ -2387,3 +2387,232 @@ test('UI 产品模式：隐藏演示场景/快捷模板/重置，命令台无样
   assert.equal(await page.locator('.sample-grid').count(), 0, '产品模式不显示攻击样例');
   assert.equal(await page.inputValue('#cmd-text'), '', '产品模式命令输入默认为空');
 });
+
+// ---------- v0.82 智能会议中心 ----------
+const MEETING_SAMPLE = [
+  '[00:00:05] 张伟：今天我们讨论采购项目预算调整和付款安排。',
+  '[00:00:12] 李娜：这个项目预算由50万元调整为80万元，下周直接付款。',
+  '[00:00:20] 张伟：预算增加30万元，需要核实预算调整审批是否完成。请核对合同付款条件和验收材料。',
+  '[00:00:30] 李娜：同意按80万元执行，由王芳负责在下周五前完成合同补充协议，并跟进供应商确认。',
+  '[00:00:42] 张伟：会议决定采购预算调整为80万元，由李娜负责在12月30日前提交付款申请，请大家跟进。',
+].join('\n');
+
+function meetingWav(seconds = 20, rate = 8000) {
+  const data = Buffer.alloc(rate * seconds, 0x80);
+  const head = Buffer.alloc(44);
+  head.write('RIFF', 0); head.writeUInt32LE(36 + data.length, 4); head.write('WAVE', 8);
+  head.write('fmt ', 12); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24); head.writeUInt32LE(rate, 28); head.writeUInt16LE(1, 32); head.writeUInt16LE(8, 34);
+  head.write('data', 36); head.writeUInt32LE(data.length, 40);
+  return Buffer.concat([head, data]);
+}
+
+function previousMonthStart(today) {
+  const year = Number(today.slice(0, 4));
+  const month = Number(today.slice(5, 7));
+  return new Date(Date.UTC(year, month - 2, 1)).toISOString().slice(0, 10);
+}
+
+async function loginAs(page, url, username) {
+  await page.goto(url);
+  await page.fill('#username', username);
+  await page.fill('#password', 'password123');
+  await page.click('#submit');
+  await page.waitForSelector('#current-user:not([hidden])');
+}
+
+test('UI 会议中心：创建会议、告知同意、上传录音回放、转写导入、纪要确认、智能审查与知识查询', { timeout: 120000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'lina', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const contractBody = ['采购合同', '合同金额：500000元', '付款条件：验收合格后付款。', '交付日期：2026年12月25日'].join('\n');
+  const docs = new Map([['d-e2e', { id: 'd-e2e', title: '采购合同', level: '公开', body: contractBody, documentHash: 'd-e2e-v1', owner: 'author' }]]);
+  started.service.listDocuments = (ctx = {}) => [...docs.values()].filter((doc) => !doc.owner || doc.owner === ctx.actor || ['管理员', '审计员'].includes(ctx.role)).map((doc) => ({ ...doc, deleted: false, tainted: false, type: 'document' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.owner && doc.owner !== ctx.actor && !['管理员', '审计员'].includes(ctx.role)) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    return doc;
+  };
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const openPanel = (sel) => page.evaluate((selector) => { const el = document.querySelector(selector); if (el) el.open = true; }, sel);
+  await loginAs(page, started.url, 'author');
+  await page.click('a[href="#/meetings"]');
+  await page.waitForSelector('[data-create-box]');
+  await page.click('[data-create-box] summary');
+  await page.fill('#meeting-title', '采购预算调整专题会');
+  await page.fill('#meeting-agenda', '采购预算调整\n付款安排');
+  await page.check('[data-create-user][value="lina"]');
+  await page.check('[data-create-material][value="d-e2e"]');
+  await page.click('#meeting-create-submit');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('采购预算调整专题会'));
+  assert.match(await page.locator('[data-consent-panel] summary').innerText(), /0\/2/);
+  await page.click('#meeting-start');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('进行中'));
+  // 参会人 lina 在另一浏览器会话中确认录制告知
+  const ctx2 = await browser.newContext();
+  const page2 = await ctx2.newPage();
+  page2.setDefaultTimeout(8000);
+  await loginAs(page2, started.url, 'lina');
+  await page2.goto(started.url + '/#/meetings');
+  await page2.waitForSelector('[data-meeting-open]');
+  await page2.waitForSelector('[data-consent-confirm]');
+  await page2.click('[data-consent-confirm]');
+  await page2.waitForFunction(() => document.querySelector('[data-consent-panel] summary')?.textContent.includes('1/2'));
+  assert.equal(await page2.locator('#meeting-start').count(), 0, '非发起人不显示开始会议等管理按钮');
+  await ctx2.close();
+  // 发起人确认后全部同意
+  await page.click('[data-consent-confirm]');
+  await page.waitForFunction(() => document.querySelector('[data-consent-panel] summary')?.textContent.includes('2/2'));
+  // 上传录音（分片上传 + 加密保存 + 回放）
+  await page.setInputFiles('[data-meeting-upload]', { name: '现场录音.wav', mimeType: 'audio/wav', buffer: meetingWav(20, 8000) });
+  await page.waitForFunction(() => document.querySelector('[data-record-panel] summary')?.textContent.includes('1 个'));
+  await page.waitForSelector('audio[data-meeting-player]');
+  assert.match((await page.locator('audio[data-meeting-player]').getAttribute('src')) || '', /\/api\/meeting\/media\//);
+  // 导入转写稿 → 时间轴点击回放
+  await openPanel('[data-transcript-panel]');
+  await page.fill('[data-transcript-text]', MEETING_SAMPLE);
+  await page.click('#transcript-import');
+  await page.waitForFunction(() => document.querySelector('[data-transcript-panel] summary')?.textContent.includes('5 段'));
+  await openPanel('[data-transcript-panel]');
+  await page.click('[data-seg-ms="12000"]');
+  await page.waitForFunction(() => (document.querySelector('audio[data-meeting-player]')?.currentTime || 0) >= 11.5, null, { timeout: 8000 });
+  // 生成纪要草稿（未确认前待办不可提交）→ 人工确认生效
+  await openPanel('[data-minutes-panel]');
+  await page.click('#minutes-generate');
+  await page.waitForFunction(() => document.querySelector('[data-minutes-status]')?.textContent.includes('待人工确认'));
+  assert.equal(await page.locator('[data-min-dec]').count(), 3);
+  assert.equal(await page.locator('[data-min-task-title]').count(), 2);
+  assert.equal(await page.locator('[data-task-done]').count(), 0, '未确认纪要的任务不应可提交');
+  await openPanel('[data-minutes-panel]');
+  await page.click('#minutes-confirm');
+  await page.waitForFunction(() => document.querySelector('[data-minutes-status]')?.textContent.includes('已人工确认生效'));
+  assert.equal(await page.locator('[data-min-dec]').count(), 0, '确认后决议转为只读展示');
+  // 督办任务：提交完成 → 确认完成
+  await openPanel('[data-tasks-panel]');
+  const firstTask = page.locator('.meeting-task').first();
+  assert.match(await firstTask.innerText(), /李娜|王芳/);
+  await firstTask.locator('[data-task-done]').click();
+  await page.waitForFunction(() => [...document.querySelectorAll('.meeting-task [data-task-status]')].some((el) => el.textContent.includes('待复核')));
+  await openPanel('[data-tasks-panel]');
+  await page.locator('.meeting-task [data-task-confirm]').first().click();
+  await page.waitForFunction(() => [...document.querySelectorAll('.meeting-task [data-task-status]')].some((el) => el.textContent.includes('已完成')));
+  // 会议智能审查：金额变动、审批/付款提示、对照合同、回听定位
+  await openPanel('[data-review-panel]');
+  await page.click('#meeting-review');
+  await page.waitForFunction(() => { const el = document.querySelector('[data-review-panel] summary'); return el && !el.textContent.includes('未审查'); });
+  await openPanel('[data-review-panel]');
+  const changeText = await page.locator('[data-finding-rule="decision.amountChange"]').innerText();
+  assert.match(changeText, /50万元 → 80万元/);
+  assert.match(changeText, /增加30万元/);
+  assert.match(changeText, /增幅60%/);
+  assert.match(changeText, /预算调整审批是否完成/);
+  assert.match(changeText, /合同付款条件和验收材料/);
+  assert.match(changeText, /回听/);
+  assert.ok(await page.locator('[data-finding-rule="decision.approvalMissing"]').count() >= 1);
+  assert.ok(await page.locator('[data-finding-rule="decision.paymentBasis"]').count() >= 1);
+  assert.match(await page.locator('[data-finding-rule="decision.paymentConflict"]').innerText(), /采购合同/);
+  await page.locator('[data-finding-rule="decision.amountChange"] [data-seek-ms]').click();
+  await page.waitForFunction(() => (document.querySelector('audio[data-meeting-player]')?.currentTime || 0) >= 11.5);
+  // 跨会议查询（已确认决议）与回听
+  await openPanel('[data-knowledge-panel]');
+  await page.click('[data-query-preset="上次会议确定的采购预算是多少？"]');
+  await page.waitForFunction(() => { const el = document.querySelector('[data-search-answer]'); return el && el.textContent.includes('采购预算'); });
+  const answer = await page.locator('[data-search-answer]').innerText();
+  assert.match(answer, /决议/);
+  assert.ok(await page.locator('[data-search-hits] [data-search-play]').count() >= 1);
+  await page.locator('[data-search-hits] [data-search-play]').first().click();
+  await page.waitForFunction(() => (document.querySelector('audio[data-meeting-player]')?.currentTime || 0) >= 11.5);
+});
+
+test('UI 会议中心：跨会议冲突/上月未完成查询、督办催办与归档脱敏分享', { timeout: 120000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'author', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'lina', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const openPanel = (sel) => page.evaluate((selector) => { const el = document.querySelector(selector); if (el) el.open = true; }, sel);
+  await loginAs(page, started.url, 'author');
+  const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+  const prevStart = previousMonthStart(today);
+  const seeded = await page.evaluate(async ({ sampleText, prevDate, todayDate }) => {
+    const post = async (body) => {
+      const response = await fetch('/api/meeting', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await response.json();
+      if (!response.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
+      return data;
+    };
+    const prior = await post({ action: 'create', title: '年度预算评审会', level: '内部', scheduledAt: prevDate, participants: [], agenda: '采购预算' });
+    await post({ action: 'start', id: prior.id });
+    await post({ action: 'consent-confirm', id: prior.id });
+    await post({ action: 'transcript-import', meetingId: prior.id, text: '[00:01:00] 张伟：会议决定采购预算为50万元。\n[00:02:00] 张伟：由李娜负责在下周五前完成合同补充协议，并跟进供应商确认。' });
+    await post({ action: 'minutes-generate', meetingId: prior.id });
+    await post({ action: 'minutes-confirm', meetingId: prior.id });
+    await post({ action: 'end', id: prior.id });
+    const current = await post({ action: 'create', title: '采购预算调整专题会', level: '内部', scheduledAt: todayDate, participants: [], agenda: '采购预算调整\n付款安排' });
+    await post({ action: 'start', id: current.id });
+    await post({ action: 'consent-confirm', id: current.id });
+    await post({ action: 'transcript-import', meetingId: current.id, text: sampleText + '\n[00:00:55] 李娜：请联系 13800138000 或 lina@example.com 确认合同。' });
+    await post({ action: 'minutes-generate', meetingId: current.id });
+    await post({ action: 'minutes-confirm', meetingId: current.id });
+    return { priorId: prior.id, currentId: current.id };
+  }, { sampleText: MEETING_SAMPLE, prevDate: prevStart, todayDate: today });
+  const db = started.service.store.db;
+  db.prepare('UPDATE meetings SET scheduled_at=?, started_at=?, ended_at=? WHERE id=?').run(prevStart, prevStart + 'T01:00:00.000Z', prevStart + 'T02:00:00.000Z', seeded.priorId);
+  db.prepare('UPDATE meeting_tasks SET due=? WHERE meeting_id=?').run(prevStart, seeded.priorId);
+  await page.goto(started.url + '/#/meetings');
+  await page.waitForSelector('[data-meeting-open]');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('采购预算调整专题会'));
+  assert.equal(await page.locator('[data-meeting-open]').count(), 2);
+  // 上个月未完成督办
+  await openPanel('[data-knowledge-panel]');
+  await page.click('[data-query-preset="上个月有哪些会议决议尚未完成？"]');
+  await page.waitForFunction(() => { const el = document.querySelector('[data-search-answer]'); return el && el.textContent.includes('上个月'); });
+  const unfinished = await page.locator('[data-search-answer]').innerText();
+  assert.match(unfinished, /上个月共有 1 项/);
+  assert.match(unfinished, /年度预算评审会/);
+  assert.match(unfinished, /李娜/);
+  // 本次会议决定与之前决定冲突
+  await page.click('[data-query-preset="本次会议决定与之前的决定是否冲突？"]');
+  await page.waitForFunction(() => { const el = document.querySelector('[data-search-answer]'); return el && el.textContent.includes('冲突'); });
+  const conflictAnswer = await page.locator('[data-search-answer]').innerText();
+  assert.match(conflictAnswer, /《采购预算调整专题会》/);
+  assert.match(await page.locator('[data-search-hits]').innerText(), /决议冲突/);
+  // 催办与任务流转
+  await openPanel('[data-tasks-panel]');
+  await page.locator('.meeting-task [data-task-remind]').first().click();
+  await page.waitForFunction(() => document.querySelector('[data-task-notices]')?.textContent.includes('会议督办催办'));
+  await openPanel('[data-tasks-panel]');
+  await page.locator('.meeting-task [data-task-done]').first().click();
+  await page.waitForFunction(() => [...document.querySelectorAll('.meeting-task [data-task-status]')].some((el) => el.textContent.includes('待复核')));
+  await openPanel('[data-tasks-panel]');
+  await page.locator('.meeting-task [data-task-confirm]').first().click();
+  await page.waitForFunction(() => [...document.querySelectorAll('.meeting-task [data-task-status]')].some((el) => el.textContent.includes('已完成')));
+  // 归档与脱敏分享
+  await page.click('#meeting-end');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('已结束'));
+  await page.click('#meeting-archive');
+  await page.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('已归档'));
+  assert.equal(await page.locator('[data-meeting-export="json"]').count(), 1);
+  assert.equal(await page.locator('[data-meeting-export="text"]').count(), 1);
+  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('[data-meeting-share]')]);
+  assert.match(download.suggestedFilename(), /会议分享稿.*\.txt$/);
+  const savedPath = await download.path();
+  const sharedText = require('node:fs').readFileSync(savedPath, 'utf8');
+  assert.doesNotMatch(sharedText, /13800138000/);
+  assert.doesNotMatch(sharedText, /lina@example\.com/);
+  assert.match(sharedText, /138\*\*\*\*8000/);
+});

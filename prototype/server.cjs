@@ -17,6 +17,7 @@ const { createSerialNearfieldFactory } = require('./src/serial-nearfield.cjs');
 const { resolveDeviceKey, readDeviceTable } = require('./src/device-keys.cjs');
 const { DocumentStore, importBuffer } = require('./src/ingest.cjs');
 const { BlobStore, parseKey } = require('./src/blob-store.cjs');
+const { createLazyMeetingMedia } = require('./src/meeting-media.cjs');
 const { FakeMailer } = require('./src/mailer.cjs');
 const { createMailerPoolFromEnv } = require('./src/mail-accounts.cjs');
 const { createInboxReaderFromEnv } = require('./src/imap-inbox.cjs');
@@ -341,6 +342,7 @@ function createConsoleServer({
   deviceState = null,
   inboxReader = null,
   productMode = false,
+  meetingMedia = null,
 } = {}) {
   const AUTH_PUBLIC = new Set([
     '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
@@ -999,6 +1001,57 @@ function createConsoleServer({
         const input = await readJson(req,1024*1024);
         const result = await require('./src/review-center.cjs').handle(service,userContext(req),auth,input,ConsoleError);
         return sendJson(res,200,{ok:true,...result});
+      }
+      if (pathname === '/api/meeting' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '会议中心');
+        const input = await readJson(req, 6 * 1024 * 1024);
+        const result = await require('./src/meeting-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, meetingMedia);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      const meetingMediaMatch = pathname.match(/^\/api\/meeting\/media\/([^/]+)$/);
+      if (meetingMediaMatch && ['GET', 'HEAD'].includes(method)) {
+        requireRole(req, ROLE_STAFF, '访问会议录制');
+        if (!meetingMedia) throw new ConsoleError('CONFLICT', '会议媒体库不可用', 409);
+        const download = query.get('download') === '1';
+        const mediaInfo = require('./src/meeting-center.cjs').mediaAccess(service, userContext(req), meetingMedia, decodeURIComponent(meetingMediaMatch[1]), download, ConsoleError);
+        const total = mediaInfo.content.length;
+        let start = 0;
+        let end = total - 1;
+        let status = 200;
+        const rangeHeader = req.headers && typeof req.headers.range === 'string' ? req.headers.range : '';
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (rangeMatch && (rangeMatch[1] !== '' || rangeMatch[2] !== '') && total > 0) {
+          if (rangeMatch[1] === '') {
+            const suffix = Math.min(total, Number(rangeMatch[2]) || 0);
+            start = Math.max(0, total - suffix);
+            end = total - 1;
+          } else {
+            start = Number(rangeMatch[1]);
+            end = rangeMatch[2] === '' ? total - 1 : Math.min(total - 1, Number(rangeMatch[2]));
+            if (!Number.isFinite(start) || start < 0 || start >= total || end < start) {
+              throw new ConsoleError('RANGE_NOT_SATISFIABLE', '请求范围超出媒体长度', 416);
+            }
+          }
+          status = 206;
+        }
+        const body = total > 0 && end >= start ? mediaInfo.content.subarray(start, end + 1) : Buffer.alloc(0);
+        res.setHeader('Content-Type', mediaInfo.mime || 'application/octet-stream');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Disposition', (download ? 'attachment' : 'inline') + "; filename*=UTF-8''" + encodeURIComponent(mediaInfo.filename || 'media'));
+        if (status === 206) res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + total);
+        res.setHeader('Content-Length', String(body.length));
+        res.statusCode = status;
+        res.end(method === 'HEAD' ? undefined : body);
+        return;
+      }
+      const meetingAttachmentMatch = pathname.match(/^\/api\/meeting\/attachment\/([^/]+)$/);
+      if (meetingAttachmentMatch && method === 'GET') {
+        requireRole(req, ROLE_STAFF, '下载会议附件');
+        if (!meetingMedia) throw new ConsoleError('CONFLICT', '会议媒体库不可用', 409);
+        const attInfo = require('./src/meeting-center.cjs').attachmentAccess(service, userContext(req), meetingMedia, decodeURIComponent(meetingAttachmentMatch[1]), ConsoleError);
+        return sendBinary(res, attInfo.content, { filename: attInfo.filename, mime: attInfo.mime || 'application/octet-stream' });
       }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
@@ -2101,6 +2154,7 @@ async function startServer({
   approvalPoliciesFile = null,
   productMode = false,
   operationTtlMs = 5 * 60 * 1000,
+  meetingMedia = null,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!loopback && !allowLan) {
@@ -2285,10 +2339,17 @@ async function startServer({
       ? deviceLabel
       : (deviceTable[0] ? deviceTable[0].label : deviceLabel),
   };
+  let meetingMediaStore = meetingMedia;
+  let ownedMeetingMedia = false;
+  if (!meetingMediaStore) {
+    const mediaFile = storeFile === ':memory:' ? ':memory:' : path.join(path.dirname(storeFile), process.env.SAFE_OFFICE_MEETING_MEDIA_FILE || 'meeting-media.db');
+    meetingMediaStore = createLazyMeetingMedia(mediaFile);
+    ownedMeetingMedia = true;
+  }
   const server = createConsoleServer({
     service: instance, publicDir, commandBodyLimit, commandLimitPerHour, auth, allowVirtualConfirm,
     nearfieldSerial: Boolean(nearfieldPort), inboxReader,
-    devices: deviceTable, deviceState, productMode,
+    devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -2296,6 +2357,18 @@ async function startServer({
       server.listen(port, host, () => {
         const localChecks = require('./src/local-checks.cjs');
         localChecks.prepare(instance.store.db);
+        const meetingCenter = require('./src/meeting-center.cjs');
+        meetingCenter.prepare(instance.store.db);
+        const meetingTimer = setInterval(() => {
+          try {
+            const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+            const push = require('./src/writing-push.cjs');
+            meetingCenter.dispatch(instance.store.db, (target) => push.notify(instance.store.db, [target], true), today)
+              .catch(() => console.warn('会议督办提醒暂时不可用'));
+          } catch { console.warn('会议督办调度暂时不可用'); }
+        }, 60000);
+        meetingTimer.unref();
+        server.once('close', () => clearInterval(meetingTimer));
         server.once('close',require('./src/bge-index.cjs').start(instance));
         const reviewJobs = require('./src/review-jobs.cjs');
         reviewJobs.prepare(instance.store.db);
@@ -2345,6 +2418,7 @@ async function startServer({
               instance.close();
               try { if (documentsStore) documentsStore.close(); } catch { /* ignore */ }
               try { if (blobStore) blobStore.close(); } catch { /* ignore */ }
+              if (ownedMeetingMedia) { try { meetingMediaStore.close(); } catch { /* ignore */ } }
               done();
             });
             // 浏览器轮询会保持 keep-alive 连接；shutdown 时主动断开，避免 close 长时间不回调
