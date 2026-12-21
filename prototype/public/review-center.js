@@ -325,6 +325,44 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   }
   click(learn,'刷新统计',refreshLearn);
   refreshLearn().catch(error=>{learnLog.textContent=error.message;});
+  const obligationsPanel=section('履约风险预警');
+  const obLog=el(obligationsPanel,'div');
+  async function refreshObligations(){
+    const data=await api('obligations');
+    obLog.replaceChildren();
+    const list=data.items||[];
+    const alerts=list.filter(o=>!o.done&&o.daysLeft<=7);
+    el(obLog,'p','业务日期 '+data.today+' · 未完成 '+list.filter(o=>!o.done).length+' 项 · 7 日内到期或逾期 '+alerts.length+' 项（自动推送每日一次，需配置 VAPID 并开启提醒）');
+    for(const item of list.slice(0,60)){
+      const line=el(obLog,'p',(item.status==='已逾期'||item.status==='今日到期'?'⚠ ':'')+item.kind+' · '+item.title+' · 到期 '+item.due+'（'+(item.daysLeft>=0?'剩余 '+item.daysLeft+' 日':'逾期 '+Math.abs(item.daysLeft)+' 日')+'）· '+item.status+' · 负责 '+item.actor);
+      if(!item.done)click(line,'标记完成',async()=>{await api('obligation-done',{id:item.id});await refreshObligations();});
+    }
+    if(!list.length)el(obLog,'p','暂无履约事项：登记含日期的合同/审查记录后自动抽取交付、验收、付款、合同到期、续约与质保节点。');
+  }
+  click(obligationsPanel,'刷新预警',refreshObligations);
+  refreshObligations().catch(error=>{obLog.textContent=error.message;});
+  const graphPanel=section('企业知识图谱');
+  const graphLog=el(graphPanel,'div');
+  const graphQuery=field(graphPanel,'按关键词筛选节点（人员/部门/单位/案卷/合同编号）');
+  let graphData=null;
+  function drawGraph(){
+    if(!graphData)return;
+    graphLog.replaceChildren();
+    const keyword=graphQuery.value.trim();
+    const nodes=graphData.nodes.filter(n=>!keyword||(n.label+' '+n.id).includes(keyword));
+    el(graphLog,'p','范围：'+graphData.scope+' · 节点 '+graphData.nodes.length+' · 关系 '+graphData.edgeCount+' · '+Object.entries(graphData.counts).map(([k,v])=>k+' '+v).join(' · '));
+    for(const node of nodes.slice(0,80)){
+      const related=graphData.edges.filter(e=>e.from===node.id||e.to===node.id).slice(0,6).map(e=>{
+        const other=e.from===node.id?e.to:e.from;
+        const target=graphData.nodes.find(n=>n.id===other);
+        return (e.from===node.id?'→ ':'← ')+e.type+' · '+(target?target.label:other);
+      }).join('；');
+      el(graphLog,'p','['+node.type+'] '+node.label+(related?' — '+related:''));
+    }
+    if(!nodes.length)el(graphLog,'p','无匹配节点');
+  }
+  click(graphPanel,'刷新图谱',async()=>{graphData=await api('knowledge-graph');drawGraph();});
+  graphQuery.oninput=drawGraph;
   const tasks=section('整改与复核 · '+state.tasks.filter(t=>t.state!=='已关闭').length+' 项待办');
   const pushState=state.push||{};
   el(tasks,'p',pushState.configured?(pushState.reminders?'自动催办已开启（每 30 秒扫描，VAPID 已配置）':'自动催办未开启：需设置 SAFE_OFFICE_REVIEW_REMINDERS=1'):'未配置 VAPID 密钥，无法推送提醒');

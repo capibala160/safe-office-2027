@@ -253,6 +253,12 @@
       '<button class="btn ghost" data-report>导出审查报告</button>' +
       '<button class="btn ghost" data-batch>批量采纳可修订项</button><button class="btn ghost" data-undo>撤销上一步</button></div>' +
       '<p role="status"></p><div data-score></div><p data-delta aria-live="polite"></p><div data-coverage></div>' +
+      '<details data-sandbox-panel><summary>审查沙盘 · 参数模拟（预付款比例 / 违约金比例 / 付款账期）</summary>' +
+      '<div class="w-actions"><label>预付款比例% <input class="input" type="number" data-sim-prepay min="0" max="100" step="1"></label>' +
+      '<label>违约金比例% <input class="input" type="number" data-sim-penalty min="0" max="100" step="1"></label>' +
+      '<label>付款账期(日) <input class="input" type="number" data-sim-term min="0" max="365" step="1"></label>' +
+      '<button class="btn ghost small" data-sim-run>模拟</button></div><div data-sim-out aria-live="polite"></div></details>' +
+      '<div class="w-actions"><button class="btn ghost small" data-negotiate>生成谈判要点</button></div><pre data-negotiation></pre>' +
       '<div class="w-actions"><label><input type="checkbox" data-dual disabled>第二模型交叉审查</label>' +
       '<label><input type="checkbox" data-auto checked>修改后自动复审</label>' +
       '<button class="btn ghost" data-record>登记复审结果</button></div>' +
@@ -264,6 +270,11 @@
     const deltaBox = find('[data-delta]');
     const coverageBox = find('[data-coverage]');
     const asOfBox = find('[data-asof]');
+    const simPrepay = find('[data-sim-prepay]');
+    const simPenalty = find('[data-sim-penalty]');
+    const simTerm = find('[data-sim-term]');
+    const simOut = find('[data-sim-out]');
+    const negOut = find('[data-negotiation]');
     const filterBox = find('[data-filter]');
     const profile = title.value + ' ' + (draft.kind || '');
     const roles = [...new Set(rules.map(rule => rule.role))];
@@ -324,6 +335,8 @@
     /** @type {any} */
     let lastCoverage = null;
     let lastModelCovered = false;
+    let lastNegotiation = '';
+    let sandboxTouched = false;
     const supplemented = new Set();
     const history = draft.checkHistory || [];
     /** @type {Map<string, any>} */
@@ -344,6 +357,7 @@
         : c.kind === '对照材料' ? '对照 · ' + c.title + (c.docType ? '（' + c.docType + '）' : '') + ' 第 ' + c.line + ' 行：' + c.quote
         : c.kind === '规则' ? '依据 · 规则 ' + c.rule : c.kind === '原文' ? '位置 · 第 ' + c.line + ' 行' : '');
       const quality = [];
+      if (item.impact && Number(item.impact.amount) > 0) quality.push('风险金额：' + (item.impact.label || (item.impact.type + ' 约 ' + item.impact.amount + ' 元')) + (item.impact.detail ? '（' + item.impact.detail + '）' : ''));
       if (item.evidence) quality.push('证据充分性：' + item.evidence.level + '（' + Math.round((Number(item.evidence.score) || 0) * 100) + '%）' + (item.evidence.missing?.length ? ' · 缺口：' + item.evidence.missing.join('；') : ''));
       if (item.counter) quality.push('反向验证：' + item.counter.verdict + (item.counter.evidence?.length ? ' · ' + item.counter.evidence.map(e => e.reason + '（' + e.title + '第 ' + e.line + ' 行）').join('；') : ' · 未发现推翻材料'));
       return [item.risk + ' · ' + item.role + ' · 第 ' + item.line + ' 行 · ' + item.issue + (item.learned ? '（反馈学习降级：' + item.learned.from + '→' + item.learned.to + '，驳回 ' + item.learned.dismisses + '/' + (item.learned.adopts + item.learned.dismisses) + '）' : ''),
@@ -358,6 +372,12 @@
         ' · 最高风险 ' + summary.level + ' · 严重 ' + summary.counts['严重'] + ' · 高 ' + summary.counts['高'] +
         ' · 中 ' + summary.counts['中'] + ' · 低 ' + summary.counts['低'] + ' · 提示 ' + summary.counts['提示'];
       scoreBox.append(head);
+      const exposure = A.exposureSummary(results);
+      if (exposure.count) {
+        const line = document.createElement('p');
+        line.textContent = '风险金额敞口（分项合计，仅供参考）：约 ' + exposure.total.toLocaleString('zh-CN') + ' 元 · ' + Object.entries(exposure.byType).map(([key, value]) => key + ' ' + value + ' 元').join(' · ');
+        scoreBox.append(line);
+      }
       for (const dim of A.DIMENSIONS) {
         const line = document.createElement('p');
         const bar = document.createElement('progress');
@@ -670,7 +690,16 @@
       // 为每条结论补充精准依据（标准库语义/词语命中 + 原文位置）
       for (const item of results.slice(0, 40)) await ensureCitations(item, id);
       if (id !== runId) return;
-      // 证据充分性、反向验证与审查覆盖率（漏审检测）
+      // 风险金额量化、证据充分性、反向验证与审查覆盖率（漏审检测）
+      results = A.quantifyFindings(results, { body: snapshot });
+      if (!sandboxTouched) {
+        const pm = /预付(?:款)?[^。\n]{0,12}?(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%[^。\n]{0,6}?预付/.exec(snapshot);
+        const vm = /违约金[^。\n]{0,16}?(\d+(?:\.\d+)?)\s*%/.exec(snapshot);
+        const tm = /(?:验收|交付|发票)[^。\n]{0,12}?(?:后|之日起)[^。\n]{0,8}?(\d+)\s*日(?:内)?(?:支付|付款)/.exec(snapshot);
+        simPrepay.value = pm ? String(Number(pm[1] || pm[2])) : '30';
+        simPenalty.value = vm ? String(Number(vm[1])) : '10';
+        simTerm.value = tm ? String(Number(tm[1])) : '30';
+      }
       for (const item of results) {
         if (!item.evidence) item.evidence = A.assessEvidence(item);
         if (!item.counter) item.counter = A.counterVerify(item, { body: snapshot, references: usableDocs });
@@ -696,6 +725,26 @@
     find('[data-mode]').onchange = () => { run(); };
     find('[data-stance]').onchange = () => { run(); };
     asOfBox.onchange = () => { previousResults = null; lastCoverage = null; run(); };
+    for (const input of [simPrepay, simPenalty, simTerm]) input.addEventListener('input', () => { sandboxTouched = true; });
+    find('[data-sim-run]').onclick = () => {
+      const result = A.sandbox({ prepay: Number(simPrepay.value), penalty: Number(simPenalty.value), termDays: Number(simTerm.value) }, results, { stance });
+      simOut.replaceChildren();
+      const head = document.createElement('p');
+      head.textContent = '沙盘模拟：基准评分 ' + result.before.overall + '（' + result.before.grade + '）→ 模拟评分 ' + result.after.overall + '（' + result.after.grade + '）· 变化 ' + (result.delta > 0 ? '+' : '') + result.delta + ' 分 · 最高风险 ' + result.after.level;
+      simOut.append(head);
+      if (!result.simulated.length) { const p = document.createElement('p'); p.textContent = '该参数组合下未触发新的沙盘风险。'; simOut.append(p); }
+      for (const item of result.simulated) {
+        const p = document.createElement('p');
+        p.textContent = item.risk + ' · ' + item.issue + ' — ' + item.basis + (item.replacement ? ' ｜ 建议：' + item.replacement : '');
+        simOut.append(p);
+      }
+    };
+    find('[data-negotiate]').onclick = () => {
+      const brief = A.negotiationBrief(results, { stance });
+      lastNegotiation = ['【谈判要点 · ' + (stance === '中立' ? '中立视角' : stance + '视角') + '】', brief.summary,
+        ...brief.points.map((p, i) => (i + 1) + '. [' + p.priority + '] ' + p.issue + '\n   我方立场：' + p.position + '\n   备选/底线：' + p.fallback + (p.clause ? '\n   备选条款：' + p.clause : ''))].join('\n');
+      negOut.textContent = lastNegotiation;
+    };
     find('[data-batch]').onclick = () => {
       if (!active() || draft.archived) return;
       const targets = results.filter(item => item.replacement);
@@ -732,8 +781,8 @@
         const saved = await window.API.post(workspace, { action: 'record', body: snapshot, title: title.value,
           total: initialCount, pending, roles: selected, sources, sourceHashes, series: draft.reviewSeries,
           mode, stance, adopted: adoptedLog, coverage: lastCoverage,
-          findings: inspected.map(({ role, start, quote, issue, risk, rule, kind, missing, replacement, citations, evidence, counter }) => ({
-            role, start, quote, issue, risk, rule, kind, missing: !!missing,
+          findings: inspected.map(({ role, start, quote, issue, risk, rule, kind, missing, replacement, citations, evidence, counter, impact }) => ({
+            role, start, quote, issue, risk, rule, kind, missing: !!missing, impact,
             replacement: typeof replacement === 'string' ? replacement.slice(0, 600) : undefined,
             citations: Array.isArray(citations) ? citations.slice(0, 4).map(c => ({ ...c, quote: String(c.quote || '').slice(0, 160) })) : undefined,
             evidence, counter,
@@ -798,6 +847,7 @@
         '审查结论：' + (summary.counts['严重'] + summary.counts['高'] + summary.counts['中'] === 0 ? '未发现阻断性风险，可按流程送审。' : '存在需处理的严重/高/中风险，请完成整改或书面说明后再送审。'),
         '重点条款覆盖率：' + (lastCoverage ? lastCoverage.ratio + '%（已覆盖 ' + lastCoverage.covered + '/' + lastCoverage.total + ' 个重要单元，漏审风险 ' + lastCoverage.missed.length + ' 项）' : '未计算'),
         '证据充分性：充分 ' + evidenceCounts['充分'] + ' · 基本充分 ' + evidenceCounts['基本充分'] + ' · 不足 ' + evidenceCounts['不足'] + '；反向验证：可推翻 ' + counterCounts['可推翻'] + ' · 弱化 ' + counterCounts['弱化'] + ' · 维持 ' + counterCounts['维持'],
+        '风险金额敞口（分项合计，仅供参考）：约 ' + A.exposureSummary(results).total + ' 元' + (A.exposureSummary(results).count ? '（' + Object.entries(A.exposureSummary(results).byType).map(([key, value]) => key + ' ' + value + ' 元').join('；') + '）' : ''),
         lastDelta ? '修改前后风险变化：已消除 ' + lastDelta.counts.resolved + ' 项、新增 ' + lastDelta.counts.added + ' 项、仍存在 ' + lastDelta.counts.persisting + ' 项' : ''].filter(Boolean).join('\n');
       const checklist = ['【整改清单】', ...results.map((item, index) => (index + 1) + '. [' + item.risk + '] ' + item.role + ' · 第 ' + item.line + ' 行 · ' + item.issue +
         (item.replacement ? '\n   建议：' + item.replacement : '\n   处理：请人工复核'))].join('\n');
@@ -809,7 +859,7 @@
         '· ' + item.risk + ' · ' + item.role + ' · ' + item.issue + ' → 证据' + (item.evidence ? item.evidence.level + '（' + Math.round((Number(item.evidence.score) || 0) * 100) + '%）' + (item.evidence.missing?.length ? '，缺口：' + item.evidence.missing.join('；') : '') : '未评估') +
         (item.counter ? '；反向验证 ' + item.counter.verdict + (item.counter.evidence?.length ? '（' + item.counter.evidence.map(e => e.reason).join('；') + '）' : '') : ''))].join('\n');
       const report = [title.value, new Date().toLocaleString(), modeLabel[mode] + (stance !== '中立' ? ' · ' + stance + '视角' : '') + ' · 文件类型 ' + docType, selected.join('、'),
-        management, checklist, basisList, coverageSection, evidenceSection,
+        management, checklist, basisList, coverageSection, evidenceSection, lastNegotiation ? '【谈判要点】\n' + lastNegotiation : '',
         '全文共 ' + results.length + ' 项 · 参考资料不可用 ' + skipped + ' 份 · 依据文件编号 ' + (sources.join('、') || '仅正文'),
         ...results.map(describe), '处理记录', find('[data-history]').textContent, '复核人签字 __________    日期 __________'].join('\n\n');
       const link = document.createElement('a');

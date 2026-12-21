@@ -423,6 +423,27 @@ function handle(service, context, auth, input, ErrorType) {
     }
     return { asOf, temporal, checked: docs.length, conflicts: adv.detectStandardConflicts(docs) };
   }
+  if (input.action === 'obligations') {
+    if (!actor) fail('请登录后操作');
+    const book = require('./review-obligations.cjs');
+    return { today: day, items: book.list(db, actor, admin, day) };
+  }
+  if (input.action === 'obligation-done') {
+    if (!actor) fail('请登录后操作');
+    const id = Number(input.id);
+    if (!Number.isSafeInteger(id)) fail('事项编号无效');
+    const result = require('./review-obligations.cjs').markDone(db, id, actor, admin);
+    if (!result.ok) {
+      if (result.reason === 'forbidden') throw new ErrorType('FORBIDDEN','无权操作此履约事项',403);
+      fail('履约事项不存在');
+    }
+    service.auditAction(actor,'完成履约事项',{id});
+    return { ok: true, today: day, items: require('./review-obligations.cjs').list(db, actor, admin, day) };
+  }
+  if (input.action === 'knowledge-graph') {
+    if (!actor) fail('请登录后操作');
+    return require('./knowledge-graph.cjs').build(service, { users, context, actor, admin, today: day });
+  }
   if (input.action === 'feedback-stats') {
     if (!actor) fail('请登录后操作');
     const feedbackStats = require('./review-feedback.cjs');

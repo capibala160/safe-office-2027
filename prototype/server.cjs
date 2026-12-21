@@ -2304,6 +2304,16 @@ async function startServer({
         }, 1000);
         jobsTimer.unref();
         server.once('close', () => clearInterval(jobsTimer));
+        const obligationTimer = setInterval(() => {
+          try {
+            const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+            const push = require('./src/writing-push.cjs');
+            require('./src/review-obligations.cjs').dispatch(instance.store.db, (target) => push.notify(instance.store.db, [target], true), today)
+              .catch(() => console.warn('履约预警推送暂时不可用'));
+          } catch { console.warn('履约预警调度暂时不可用'); }
+        }, 60000);
+        obligationTimer.unref();
+        server.once('close', () => clearInterval(obligationTimer));
         const timer = setInterval(() => {
           try { localChecks.tick(instance.store.db); }
           catch { console.warn('本地预检暂时不可用'); }

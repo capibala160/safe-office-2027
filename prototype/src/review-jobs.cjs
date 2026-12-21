@@ -272,11 +272,15 @@ function aggregate(body, roles, chunks, itemRows, modelKeys, local) {
 
 /** 为后台会审结果补充证据充分性、反向验证与审查覆盖率。 @param {any} result @param {string} body */
 function attachReviewQuality(result, body) {
-  const attach = (/** @type {any} */ item) => ({ ...item, evidence: item.evidence || adv.assessEvidence(item), counter: item.counter || adv.counterVerify(item, { body }) });
+  const attach = (/** @type {any} */ item) => {
+    const quantified = adv.quantifyFinding(item, { body });
+    return { ...quantified, evidence: quantified.evidence || adv.assessEvidence(quantified), counter: quantified.counter || adv.counterVerify(quantified, { body }) };
+  };
   result.findings = result.findings.map(attach);
   result.local = result.local.map(attach);
   const modelCovered = result.stats.models.includes('主模型');
   result.coverage = adv.analyzeCoverage(body, [...result.findings, ...result.local], { modelCovered });
+  result.exposure = adv.exposureSummary([...result.findings, ...result.local]);
 }
 
 /** @param {any} service @param {string} actor @param {any} opts */

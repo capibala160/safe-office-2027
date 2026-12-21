@@ -1,0 +1,116 @@
+'use strict';
+
+// 企业知识图谱（v0.81）：以当前账号可见范围汇总 人员—部门—案卷—操作—外部单位—制度/合同主体—履约事项 关系。
+
+const { extractFields } = require('../public/office-review-advanced.js');
+const obligations = require('./review-obligations.cjs');
+
+/**
+ * @param {any} service @param {{users?:any[], context?:any, actor?:string, admin?:boolean, today?:string}} [options]
+ */
+function build(service, options = {}) {
+  const { users = [], context = {}, actor = '', admin = false, today = '' } = options;
+  const db = service.store.db;
+  /** @type {Map<string,{id:string,type:string,label:string,meta:Record<string,any>}>} */
+  const nodes = new Map();
+  /** @type {{from:string,to:string,type:string,label:string}[]} */
+  const edges = [];
+  const edgeSeen = new Set();
+  const referenced = new Set([actor]);
+  const addNode = (/** @type {string} */ id, /** @type {string} */ type, /** @type {any} */ label, /** @type {Record<string,any>} */ meta = {}) => {
+    if (!nodes.has(id)) nodes.set(id, { id, type, label: String(label || id).slice(0, 80), meta: { ...meta } });
+    return id;
+  };
+  const addEdge = (/** @type {string} */ from, /** @type {string} */ to, /** @type {string} */ type, /** @type {string} */ label = '') => {
+    const key = [from, to, type, label].join('|');
+    if (edgeSeen.has(key)) return;
+    edgeSeen.add(key);
+    edges.push({ from, to, type, label: String(label || '').slice(0, 60) });
+  };
+
+  // 案卷
+  /** @type {any[]} */
+  let cases = [];
+  try { cases = (service.listCases(context).items || []); } catch { cases = []; }
+  for (const item of cases) {
+    const id = addNode('case:' + item.id, '案卷', item.title || item.id, { status: item.status || '', department: item.department || '', level: item.level || '' });
+    if (item.department) { addNode('dept:' + item.department, '部门', item.department); addEdge(id, 'dept:' + item.department, '责任部门'); }
+    if (item.owner) { referenced.add(item.owner); addEdge(id, 'person:' + item.owner, '负责人'); }
+    if (item.createdBy && item.createdBy !== item.owner) { referenced.add(item.createdBy); addEdge(id, 'person:' + item.createdBy, '创建人'); }
+  }
+
+  // 操作与收件单位
+  /** @type {any[]} */
+  let operations = [];
+  try { operations = (service.listOperations(context).items || []); } catch { operations = []; }
+  for (const op of operations) {
+    const id = addNode('op:' + op.operationId, '操作', (op.subject || op.action || '操作').slice(0, 40), { state: op.state || '', tool: op.tool || '', action: op.action || '' });
+    if (op.createdBy) { referenced.add(op.createdBy); addEdge(id, 'person:' + op.createdBy, '经办'); }
+    if (op.caseId) { const caseId = addNode('case:' + op.caseId, '案卷', op.caseTitle || op.caseId, {}); addEdge(id, caseId, '关联案卷'); }
+    const target = String(op.recipient || '').trim();
+    if (target) {
+      const unit = (/@/.test(target) ? target.split('@')[1] : target).slice(0, 60);
+      if (unit) { const unitId = addNode('unit:' + unit, '外部单位/收件方', unit, { sampleRecipient: target.slice(0, 80) }); addEdge(id, unitId, '收件/往来', target.slice(0, 60)); }
+    }
+  }
+
+  // 制度/文档：抽取合同主体与合同编号
+  /** @type {any[]} */
+  let documents = [];
+  try { documents = service.listDocuments(context).filter((/** @type {any} */ d) => !d.deleted) || []; } catch { documents = []; }
+  const standards = new Map(/** @type {any[]} */ (db.prepare('SELECT * FROM office_standards').all()).map((/** @type {any} */ row) => [row.doc, row]));
+  for (const doc of documents) {
+    let file = null;
+    try { file = service.getDocument(doc.id, context); } catch { file = null; }
+    if (!file?.body || file.tainted || file.level === '机密') continue;
+    const standard = standards.get(doc.id);
+    const type = standard ? (standard.category === '法规' ? '法规' : '制度') : (doc.type === 'document' ? '文档' : doc.type === 'image' ? '图片' : doc.type === 'audio' ? '录音' : '资料');
+    const docId = addNode('doc:' + doc.id, type, file.title || doc.title || doc.id,
+      standard ? { revision: standard.revision, authority: standard.authority || '', effective: standard.effective || '', expires: standard.expires || '' } : {});
+    for (const entry of extractFields(file.body)) {
+      if (entry.key === 'buyer' || entry.key === 'seller') {
+        const name = String(entry.parsed || entry.raw || '').slice(0, 60);
+        if (name.length < 2) continue;
+        const unitId = addNode('company:' + name, '单位', name);
+        addEdge(docId, unitId, entry.key === 'buyer' ? '甲方/买方' : '乙方/卖方');
+      } else if (entry.key === 'contractNo' && entry.parsed) {
+        const number = String(entry.parsed).slice(0, 40);
+        if (number.length < 3) continue;
+        const contractId = addNode('contract:' + number, '合同编号', number);
+        addEdge(docId, contractId, '合同编号');
+      }
+    }
+  }
+
+  // 履约事项
+  let items = [];
+  try { items = obligations.list(db, actor, admin, today || new Date().toISOString().slice(0, 10)); } catch { items = []; }
+  for (const item of items) {
+    if (item.done) continue;
+    const id = addNode('obligation:' + item.id, '履约事项', item.kind + ' · ' + (item.title || item.series || '').slice(0, 28), { due: item.due, status: item.status, daysLeft: item.daysLeft });
+    referenced.add(item.actor);
+    addEdge(id, 'person:' + item.actor, '负责');
+    if (item.check_id) {
+      const checkId = addNode('check:' + item.check_id, '审查记录', (item.title || '审查记录').slice(0, 30), { checkId: item.check_id });
+      addEdge(id, checkId, '来源审查');
+    }
+  }
+
+  // 人员与部门（管理员看全部账号；普通账号仅本人及图谱中被引用的人员）
+  const people = (Array.isArray(users) ? users : []).filter((/** @type {any} */ user) => admin || referenced.has(user.username));
+  for (const user of people) {
+    addNode('person:' + user.username, '人员', user.displayName || user.username, { role: user.role || '', department: user.department || '' });
+    if (user.department) {
+      addNode('dept:' + user.department, '部门', user.department);
+      addEdge('person:' + user.username, 'dept:' + user.department, '所属部门');
+    }
+  }
+  if (actor && !nodes.has('person:' + actor)) addNode('person:' + actor, '人员', actor, {});
+  const validEdges = edges.filter(edge => nodes.has(edge.from) && nodes.has(edge.to));
+  /** @type {Record<string, number>} */
+  const counts = {};
+  for (const node of nodes.values()) counts[node.type] = (counts[node.type] || 0) + 1;
+  return { generatedAt: new Date().toISOString(), scope: admin ? '全部账号' : '本人可见范围', nodes: [...nodes.values()], edges: validEdges, counts, edgeCount: validEdges.length };
+}
+
+module.exports = { build };

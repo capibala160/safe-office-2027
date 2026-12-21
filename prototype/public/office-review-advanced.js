@@ -233,6 +233,7 @@
         const label = match[1];
         const before = body.slice(Math.max(0, match.index - 8), match.index);
         if (ALL_FIELD_LABELS.some(other => other.length > label.length && other.endsWith(label) && (before + label).endsWith(other))) continue;
+        if (label.endsWith('方') && /[式法]/.test(body.charAt(match.index + label.length))) continue;
         // “甲方为买方，乙方为卖方”这类定义句不作为名称参与比对
         if (def.type === 'party' && /^(?:为)?(?:买方|卖方|供方|需方|委托方|受托方|采购方|供应商)[，。；,;]?$/.test(rawValue.replace(/^为/, ''))) continue;
         const start = match.index;
@@ -343,6 +344,7 @@
     if (contractTotal && budgetAmount && contractTotal.value > budgetAmount.value + 0.01) {
       push({
         ...anchorFor(['total']), issue: '合同金额超过预算金额', risk: '严重', rule: 'trace.budgetExceed',
+        impact: { type: '超预算', amount: money(contractTotal.value - budgetAmount.value) },
         basis: '《' + contract.title + '》合同金额 ' + contractTotal.value + ' 元超过《' + budget.title + '》预算/申请金额 ' + budgetAmount.value +
           ' 元，超出 ' + money(contractTotal.value - budgetAmount.value) + ' 元；请核对是否履行预算调整或追加审批。',
         citations: [cite(contractTotal.entry, contract), cite(budgetAmount.entry, budget)], crossDocs: [contract.title, budget.title],
@@ -354,6 +356,7 @@
       if (contractTotal && paidSum > contractTotal.value + 0.01) {
         push({
           ...anchorFor(['paidAmount', 'total']), issue: '累计付款超过合同金额', risk: '严重', rule: 'trace.paidExceedContract',
+          impact: { type: '超付风险', amount: money(paidSum - contractTotal.value) },
           basis: '付款凭证合计 ' + paidSum + ' 元超过《' + contract.title + '》合同金额 ' + contractTotal.value + ' 元，超出 ' +
             money(paidSum - contractTotal.value) + ' 元，请核对是否重复付款或合同变更。',
           citations: [cite(contractTotal.entry, contract), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))], crossDocs: [contract.title, ...payments.map(doc => doc.title)],
@@ -368,6 +371,7 @@
       } else if (paidSum > invoiceSum + 0.01) {
         push({
           ...anchorFor(['paidAmount', 'total']), issue: '累计付款超过发票金额', risk: '高', rule: 'trace.paidExceedInvoice',
+          impact: { type: '无票付款', amount: money(paidSum - invoiceSum) },
           basis: '付款凭证合计 ' + paidSum + ' 元超过发票合计 ' + invoiceSum + ' 元，超出 ' + money(paidSum - invoiceSum) + ' 元；请核对是否存在无票付款或发票缺失。',
           citations: [...invoiceTotals.slice(0, 2).map(item => cite(item.total.entry, item.doc)), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))],
           crossDocs: [...invoices.map(doc => doc.title), ...payments.map(doc => doc.title)],
@@ -378,6 +382,7 @@
         const status = firstEntry(failed.fields, 'paymentStatus');
         push({
           ...anchorFor(['paymentStatus', 'paidAmount']), issue: '付款状态异常（' + status.raw + '）', risk: '高', rule: 'trace.paymentFailed',
+          impact: { type: '付款异常', amount: money((paidItems.find(item => item.doc === failed) || { paid: { value: 0 } }).paid.value) },
           basis: '《' + failed.title + '》付款状态为「' + status.raw + '」，该笔付款可能未实际到账或已退回，请核对银行流水。',
           citations: [cite(status, failed)], crossDocs: [failed.title],
         });
@@ -410,6 +415,7 @@
         if (result && /不合格|未通过|不通过|未达标|整改|返工/.test(result.raw)) {
           push({
             ...anchorFor(['acceptResult', 'paymentTerms', 'paidAmount']), issue: '验收不合格但已发生付款', risk: '高', rule: 'trace.acceptFailedPaid',
+            impact: { type: '验收不合格已付款', amount: paidSum },
             basis: '《' + accept.title + '》验收结论「' + result.raw + '」，但已有付款合计 ' + paidSum + ' 元；请核对付款是否满足验收合格前提，必要时暂停后续付款并追偿。',
             citations: [cite(result, accept), ...paidItems.slice(0, 2).map(item => cite(item.paid.entry, item.doc))], crossDocs: [accept.title, ...payments.map(doc => doc.title)],
           });
@@ -459,8 +465,10 @@
         if (!mine || !theirs || sameValue(mine, theirs)) continue;
         const anchor = anchorText(body, mine.start);
         const context = ref.type ? '《' + ref.title + '》（' + ref.type + '）' : '《' + ref.title + '》';
+        const fieldDiff = typeof mine.parsed === 'number' && typeof theirs.parsed === 'number' ? Math.round(Math.abs(mine.parsed - theirs.parsed) * 100) / 100 : 0;
         push({
           ...anchor, issue: mine.label + '存在不同表述', risk: def.severity, rule: 'cross.field.' + def.key,
+          ...(fieldDiff > 0 ? { impact: { type: '金额差异', amount: fieldDiff } } : {}),
           basis: context + '第 ' + theirs.line + ' 行「' + theirs.raw + '」与本文第 ' + mine.line + ' 行「' + mine.raw + '」不一致（本文 ' +
             displayValue(mine) + '，对照材料 ' + displayValue(theirs) + '）。请确认是否为同一事项、单位与版本。',
           citations: [citeEntry(mine, current.title, current.type, current.id), citeEntry(theirs, ref.title, ref.type, ref.id)],
@@ -482,6 +490,7 @@
           const target = doc === current ? anchorText(body, total.start) : anchorText(body, (firstEntry(current.fields, 'total') || endAnchor).start);
           push({
             ...target, issue: '报价金额与单价×数量不符', risk: '严重', rule: 'cross.quoteArithmetic',
+            impact: { type: '报价差异', amount: Math.round(Math.abs(expected - total.parsed) * 100) / 100 },
             basis: '《' + doc.title + '》单价 ' + unit.parsed + ' 元 × 数量 ' + quantity.parsed.value + quantity.parsed.unit + ' = ' + expected + ' 元，与' +
               (doc === current ? '本文' : '材料') + '总价 ' + total.parsed + ' 元不一致。',
             citations: [citeEntry(unit, doc.title, doc.type, doc.id), citeEntry(quantity, doc.title, doc.type, doc.id), citeEntry(total, doc.title, doc.type, doc.id)],
@@ -499,6 +508,7 @@
           const target = doc === current ? anchorText(body, tax.start) : anchorText(body, (firstEntry(current.fields, 'tax') || endAnchor).start);
           push({
             ...target, issue: '发票税额与税率计算不符', risk: '高', rule: 'cross.invoiceTax',
+            impact: { type: '税额差异', amount: Math.round(Math.abs(expected - tax.parsed) * 100) / 100 },
             basis: '《' + doc.title + '》不含税金额 ' + untaxed.parsed + ' 元 × 税率 ' + rate.parsed + '% = ' + expected + ' 元，与税额 ' + tax.parsed + ' 元不一致。',
             citations: [citeEntry(untaxed, doc.title, doc.type, doc.id), citeEntry(rate, doc.title, doc.type, doc.id), citeEntry(tax, doc.title, doc.type, doc.id)],
             crossDocs: [doc.title],
@@ -510,6 +520,7 @@
           const target = doc === current ? anchorText(body, total.start) : anchorText(body, (firstEntry(current.fields, 'total') || endAnchor).start);
           push({
             ...target, issue: '价税合计不等于不含税金额加税额', risk: '高', rule: 'cross.invoiceTotal',
+            impact: { type: '价税合计差异', amount: Math.round(Math.abs(untaxed.parsed + tax.parsed - total.parsed) * 100) / 100 },
             basis: '《' + doc.title + '》' + untaxed.parsed + ' 元 + 税额 ' + tax.parsed + ' 元 = ' + Math.round((untaxed.parsed + tax.parsed) * 100) / 100 + ' 元，与价税合计 ' + total.parsed + ' 元不一致。',
             citations: [citeEntry(untaxed, doc.title, doc.type, doc.id), citeEntry(tax, doc.title, doc.type, doc.id), citeEntry(total, doc.title, doc.type, doc.id)],
             crossDocs: [doc.title],
@@ -537,6 +548,7 @@
       if (invTotal.parsed > contractTotal.parsed + 0.01) {
         push({
           ...invoiceAnchor(), issue: '发票金额超过合同金额', risk: '严重', rule: 'cross.invoiceOverContract',
+          impact: { type: '超合同开票', amount: Math.round((invTotal.parsed - contractTotal.parsed) * 100) / 100 },
           basis: '《' + doc.title + '》金额 ' + invTotal.parsed + ' 元超过合同金额 ' + contractTotal.parsed + ' 元，超出 ' + Math.round((invTotal.parsed - contractTotal.parsed) * 100) / 100 + ' 元。',
           citations: [citeEntry(contractTotal, contractDoc.title, contractDoc.type, contractDoc.id), citeEntry(invTotal, doc.title, doc.type, doc.id)],
           crossDocs: [contractDoc.title, doc.title],
@@ -827,6 +839,12 @@
     return '';
   }
 
+  /** @param {string} body @returns {number} */
+  function contractTotalOf(body) {
+    const entry = firstEntry(extractFields(body), 'total');
+    return entry && typeof entry.parsed === 'number' ? entry.parsed : 0;
+  }
+
   // ---------- 合同条款依赖与冲突分析 ----------
   /** 识别付款、交付、验收、生效条件、付款比例、期限之间的依赖与潜在冲突。 @param {string} body @param {{title?:string, docType?:string}} [options] */
   function clauseDependency(body, options = {}) {
@@ -931,6 +949,7 @@
           push({
             ...anchorText(body, ratios[0].index), issue: '付款比例合计为 ' + sum + '%，与合同总价' + (sum > 100 ? '不一致（超出 ' + Math.round((sum - 100) * 100) / 100 + '%）' : '存在缺口（' + Math.round((100 - sum) * 100) / 100 + '%）'),
             risk: sum > 100.5 ? '严重' : '高', rule: 'dependency.paymentSum',
+            impact: contractTotalOf(body) > 0 ? { type: sum > 100 ? '超比例付款' : '付款缺口', amount: Math.round(Math.abs(100 - sum) / 100 * contractTotalOf(body) * 100) / 100 } : undefined,
             basis: '各付款节点比例相加为 ' + ratios.map(item => item.value + '%').join(' + ') + ' = ' + sum + '%。请核对是否遗漏尾款/质保金，或存在累计表述。',
             citations: ratios.map(item => ({ kind: '原文', line: lineOf(body, item.index), offset: item.index, quote: item.quote.slice(0, 120) })),
           });
@@ -951,13 +970,14 @@
     if (termEnd) {
       const end = parseDate(termEnd[1]);
       /** @type {[string, RegExp][]} */
-      const datePatterns = [['deliveryDate', /(?:交付日期|交货日期|交付时间|交货时间)[：:\s]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/], ['acceptDate', /(?:验收日期|验收时间)[：:\s]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/]];
+      const datePatterns = [['deliveryDate', /(?:交付日期|交货日期|交付时间|交货时间)[：:\s]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/], ['acceptDate', /(?:验收日期|验收时间)[：: \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/]];
       for (const [key, pattern] of datePatterns) {
         const later = pattern.exec(body);
         const date = later ? parseDate(later[1]) : null;
         if (later && end && date && date.iso > end.iso) {
           push({
             ...span(later), issue: (key === 'deliveryDate' ? '交付日期' : '验收日期') + '晚于合同有效期截止日', risk: '高', rule: 'dependency.deadlineAfterTerm',
+            ...(contractTotalOf(body) > 0 ? { impact: { type: '逾期违约金估算', amount: Math.round(Math.round((Date.parse(date.iso) - Date.parse(end.iso)) / 86400000) * contractTotalOf(body) * 0.0005 * 100) / 100, detail: '逾期 ' + Math.round((Date.parse(date.iso) - Date.parse(end.iso)) / 86400000) + ' 日 × 合同总价日万分之五（估算）' } } : {}),
             basis: '合同有效期/服务期限至 ' + end.iso + '，但' + (key === 'deliveryDate' ? '交付日期' : '验收日期') + '为 ' + date.iso + '，履行节点超出合同期限。请调整期限或延长合同有效期。',
             citations: [{ kind: '原文', line: lineOf(body, termEnd.index), offset: termEnd.index, quote: termEnd[0] }, { kind: '原文', line: lineOf(body, later.index), offset: later.index, quote: later[0] }],
           });
@@ -1262,6 +1282,177 @@
     return conflicts.sort((a, b) => a.topic.localeCompare(b.topic));
   }
 
+  // ---------- 风险金额量化、履约要素抽取、审查沙盘与谈判辅助（v0.81） ----------
+  /** @param {any} finding @param {string} body */
+  function inferImpact(finding, body) {
+    const rule = String(finding.rule || '');
+    const total = contractTotalOf(body);
+    if (rule === 'finance.sum') {
+      const expected = /= *([\d.]+) *元/.exec(String(finding.basis || ''));
+      const actual = /([\d.]+)元/.exec(String(finding.quote || ''));
+      if (expected && actual) return { type: '金额差错', amount: Math.abs(Number(actual[1]) - Number(expected[1])), detail: '原值 ' + actual[1] + ' 元，应为 ' + expected[1] + ' 元' };
+    }
+    if (rule === 'stance.penaltyHigh' || rule === 'stance.depositHigh') {
+      const rate = /[（(](\d+(?:\.\d+)?)%[）)]/.exec(String(finding.issue || ''));
+      if (rate && total > 0) {
+        if (rule === 'stance.penaltyHigh') return { type: '违约金估算', amount: total * Number(rate[1]) / 100, detail: '按合同总价 × ' + rate[1] + '% 估算' };
+        if (Number(rate[1]) > 20) return { type: '定金超限', amount: total * (Number(rate[1]) - 20) / 100, detail: '超出 20% 上限部分：合同总价 × ' + (Number(rate[1]) - 20) + '%' };
+      }
+    }
+    if (rule === 'stance.payAfterAcceptLong' && total > 0) {
+      const days = /(?:60|90|120|180)\s*(?:个)?(?:自然)?日/.exec(body);
+      if (days) {
+        const n = Number((/(\d+)/.exec(days[0]) || [0, 0])[1]);
+        return { type: '资金占用成本估算', amount: total * 0.035 * n / 365, detail: '按年化 3.5% × ' + n + ' 日估算（乙方资金占用）' };
+      }
+    }
+    return null;
+  }
+  /** @param {any} finding @param {{body?:string}} [context] */
+  function quantifyFinding(finding, context = {}) {
+    if (!finding) return finding;
+    const body = context.body || '';
+    let impact = finding.impact || inferImpact(finding, body);
+    if (!impact) return finding;
+    if (impact.amount === undefined || impact.amount === null) return finding;
+    const amount = Math.round(Number(impact.amount) * 100) / 100;
+    if (!(amount > 0)) return finding;
+    impact = { type: impact.type || '风险金额', amount, label: (impact.type || '风险金额') + ' 约 ' + amount.toLocaleString('zh-CN') + ' 元', ...(impact.detail ? { detail: impact.detail } : {}) };
+    return { ...finding, impact };
+  }
+  /** @param {any[]} findings @param {{body?:string}} [context] */
+  function quantifyFindings(findings, context = {}) {
+    return (findings || []).map(item => quantifyFinding(item, context));
+  }
+  /** @param {any[]} findings */
+  function exposureSummary(findings) {
+    /** @type {Record<string, number>} */
+    const byType = {};
+    let total = 0;
+    const items = [];
+    for (const finding of findings || []) {
+      if (!finding || !finding.impact || !(Number(finding.impact.amount) > 0)) continue;
+      const amount = Number(finding.impact.amount);
+      total += amount;
+      const type = finding.impact.type || '风险金额';
+      byType[type] = (byType[type] || 0) + amount;
+      items.push({ rule: finding.rule || '', issue: finding.issue || finding.label || '', type, amount, risk: normalizeRisk(finding.risk) });
+    }
+    total = Math.round(total * 100) / 100;
+    for (const key of Object.keys(byType)) byType[key] = Math.round(byType[key] * 100) / 100;
+    return { total, currency: '元', byType, items, count: items.length, note: '分项估算汇总（同一事项可能对应多条相关结论，未跨项去重），仅供谈判与决策参考' };
+  }
+
+  /** 从合同正文抽取履约要素（交付、验收、付款、合同到期、续约、质保到期）。 @param {string} body */
+  function extractObligations(body) {
+    const text = String(body || '');
+    /** @type {{kind:string,title:string,due:string,line:number,quote:string}[]} */
+    const list = [];
+    const seen = new Set();
+    const DATE_ANY = /(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/;
+    const push = (/** @type {string} */ kind, /** @type {string} */ title, /** @type {string|null} */ iso, /** @type {string} */ raw) => {
+      if (!iso || seen.has(kind + '|' + iso)) return;
+      seen.add(kind + '|' + iso);
+      const idx = raw ? text.indexOf(raw) : -1;
+      list.push({ kind, title, due: iso, line: idx >= 0 ? lineOf(text, idx) : 1, quote: idx >= 0 ? raw.trim().slice(0, 120) : '' });
+    };
+    /** @type {[string, string, RegExp][]} */
+    const rules = [
+      ['交付', '交付/交货', /(?:交付日期|交货日期|交付时间|交货时间|供货日期)[：: \t]*[^\n。；]{0,8}?(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})|(?:应于|须于|须在|应在)[ \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})[ \t]*(?:前)?(?:交付|交货|供货|完成交付)/g],
+      ['验收', '验收', /(?:验收日期|验收时间)[：: \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})|(?:应于|须于|于|在)[ \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})[ \t]*(?:前)?(?:完成)?组织?验收/g],
+      ['付款', '付款', /(?:付款日期|支付日期)[：: \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})|(?:应于|须于|于|在)[ \t]*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})[ \t]*(?:前|之前)?(?:支付|付款|付清)/g],
+      ['合同到期', '合同/服务到期', /(?:合同)?(?:有效期|服务期限|合同期限|合作期限)[^。\n]{0,12}(?:至|到|截止(?:到|至)?)\s*(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/g],
+      ['续约', '续约', /(?:续约|续期|续签|租期届满)[^。\n]{0,16}?(20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/g],
+    ];
+    for (const [kind, title, pattern] of rules) {
+      for (const match of text.matchAll(pattern)) {
+        const dateMatch = DATE_ANY.exec(match[0]);
+        const parsed = dateMatch ? parseDate(dateMatch[1]) : null;
+        push(kind, title, parsed ? parsed.iso : null, match[0]);
+      }
+    }
+    // 质保期：相对交付日期/签署日期计算到期日
+    const warranty = /(?:质保期|保修期)[^。\n]{0,10}?(\d+)\s*(个月|月|年|天|日)/.exec(text);
+    if (warranty) {
+      const baseEntry = firstEntry(extractFields(text), 'deliveryDate') || firstEntry(extractFields(text), 'acceptDate') || firstEntry(extractFields(text), 'signDate');
+      const baseRaw = baseEntry && baseEntry.parsed ? baseEntry.parsed.iso : null;
+      if (baseRaw) {
+        const n = Number(warranty[1]);
+        const months = /年/.test(warranty[2]) ? n * 12 : /月/.test(warranty[2]) ? n : 0;
+        let due = baseRaw;
+        if (months) {
+          const [y, m, d] = baseRaw.split('-').map(Number);
+          due = new Date(Date.UTC(y, m - 1 + months, d)).toISOString().slice(0, 10);
+        } else {
+          const [y, m, d] = baseRaw.split('-').map(Number);
+          due = new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+        }
+        push('质保到期', '质保期届满', due, warranty[0]);
+      }
+    }
+    return list.sort((a, b) => a.due.localeCompare(b.due));
+  }
+
+  /** 审查沙盘：模拟修改预付款比例、违约金比例、付款账期后的评分与风险变化。
+   * @param {{prepay?:number, penalty?:number, termDays?:number}} params @param {any[]} baseFindings @param {{stance?:string}} [options] */
+  function sandbox(params, baseFindings, options = {}) {
+    const clause = /^(?:stance\.(?:advanceFull|payAfterAcceptLong|penaltyHigh|depositHigh)|sandbox\.)/;
+    const base = (baseFindings || []).filter(item => !clause.test(String(item.rule || '')));
+    const stance = options.stance || '中立';
+    /** @type {any[]} */
+    const simulated = [];
+    const add = (/** @type {string} */ rule, /** @type {string} */ issue, /** @type {string} */ risk, /** @type {string} */ basis, /** @type {string} */ replacement) =>
+      simulated.push({ role: '审查沙盘', kind: '沙盘', rule, issue, risk, basis, replacement, start: 0, quote: '【沙盘模拟】', line: 1 });
+    const prepay = Number(params.prepay);
+    if (Number.isFinite(prepay) && prepay >= 0 && prepay <= 100) {
+      if (stance === '乙方') {
+        if (prepay < 20) add('sandbox.prepay', '预付款比例 ' + prepay + '%，乙方垫资与回款风险偏高', prepay === 0 ? '中' : '中', '乙方视角：预付款低于 20% 且后续款项需验收后支付，前期投入由乙方垫付。', '付款方式：合同签订后 5 个工作日内甲方支付合同总价的 30% 作为预付款；验收合格后 15 个工作日内支付至 95%，剩余 5% 作为质保金。');
+      } else if (prepay >= 80) add('sandbox.prepay', '预付款比例 ' + prepay + '%，甲方资金风险高', '高', '甲方视角：预付款达到或超过 80%，缺少验收与质保制约。', '付款方式：合同签订后 5 个工作日内支付合同总价的 30% 作为预付款；验收合格后 15 个工作日内支付至 95%，剩余 5% 作为质保金。');
+      else if (prepay >= 50) add('sandbox.prepay', '预付款比例 ' + prepay + '%，甲方资金风险需关注', '中', '甲方视角：预付款比例超过 50%，建议配套履约保函。', '付款方式：预付款不超过合同总价的 30%，并要求乙方提供同等金额的履约保函。');
+    }
+    const penalty = Number(params.penalty);
+    if (Number.isFinite(penalty) && penalty >= 0 && penalty <= 100 && penalty > 20) {
+      add('sandbox.penalty', '违约金比例 ' + penalty + '%，超过 20% 参考上限', penalty > 30 ? '严重' : '高', '约定的违约金过分高于实际损失时可被请求调减，比例建议不超过 20%，并设置累计上限。', '违约责任：违约金按每日万分之五计算，累计不超过合同总价的 10%。');
+    }
+    const termDays = Number(params.termDays);
+    if (Number.isFinite(termDays) && termDays > 0) {
+      if (termDays > 90) add('sandbox.term', '付款账期 ' + termDays + ' 日，回款周期过长', '高', '账期超过 90 日，乙方资金占用与坏账风险明显上升。', '付款期限：验收合格并收到合规发票后 30 日内支付。');
+      else if (termDays > 60) add('sandbox.term', '付款账期 ' + termDays + ' 日，回款周期偏长', '中', '账期超过 60 日，建议缩短或约定逾期利息。', '付款期限：验收合格并收到合规发票后 30 日内支付。');
+      else if (termDays > 30) add('sandbox.term', '付款账期 ' + termDays + ' 日，建议明确逾期责任', '低', '账期超过 30 日，应约定逾期付款违约金。', '付款期限：验收合格并收到合规发票后 30 日内支付，逾期按日万分之五支付违约金。');
+    }
+    const before = scoreFindings(baseFindings || []);
+    const combined = base.concat(simulated);
+    const after = scoreFindings(combined);
+    return { before, after, delta: after.overall - before.overall, simulated, findings: combined };
+  }
+
+  /** 谈判辅助：根据审查结论生成谈判要点、可接受条件与备选条款。 @param {any[]} findings @param {{stance?:string}} [options] */
+  function negotiationBrief(findings, options = {}) {
+    const rank = (/** @type {any} */ item) => ({ 严重: 4, 高: 3, 中: 2, 低: 1, 提示: 0 }[normalizeRisk(item.risk)] || 0);
+    const list = (findings || []).slice().sort((a, b) => rank(b) - rank(a));
+    const points = [];
+    const must = [];
+    const trade = [];
+    const concessions = [];
+    for (const item of list) {
+      const risk = normalizeRisk(item.risk);
+      const issue = item.issue || item.label || '';
+      const entry = { rule: item.rule || '', issue, risk, role: item.role || '',
+        priority: risk === '严重' ? '底线（必须修改）' : risk === '高' ? '重点争取' : risk === '中' ? '可交换/可让步' : '可接受',
+        position: item.replacement ? '要求修改为：' + item.replacement : (item.basis || '请在谈判中核实并书面确认'),
+        fallback: risk === '严重' ? '不接受维持原条款；如对方坚持，建议暂停签署或上报审批' : risk === '高' ? '至少取得书面补充约定、增加担保或对等责任' : risk === '中' ? '可用其他条款交换（如价格、账期、服务范围）' : '可作为让步筹码换取核心条款',
+        clause: item.replacement || '' };
+      points.push(entry);
+      if (risk === '严重' || risk === '高') must.push(entry);
+      else if (risk === '中') trade.push(entry);
+      else concessions.push(entry);
+    }
+    const summary = points.length
+      ? '共 ' + points.length + ' 项：必守 ' + must.length + ' 项（严重/高）、可交换 ' + trade.length + ' 项（中）、可让步 ' + concessions.length + ' 项（低/提示）。'
+      : '未发现需要谈判的风险条款。';
+    return { stance: options.stance || '中立', summary, points, must, trade, concessions };
+  }
+
   // ---------- 风险评分 / 风险增量 / 反馈学习 ----------
   /** @param {any} finding */
   function dimensionOf(finding) {
@@ -1357,6 +1548,7 @@
     classifyDocument, extractFields, crossReview, missingClauses, stanceReview, scoreFindings, dimensionOf,
     fingerprint, riskDelta, applyLearning,
     clauseDependency, splitSections, analyzeCoverage, assessEvidence, counterVerify, detectStandardConflicts, AUTHORITY_RANK,
+    quantifyFinding, quantifyFindings, exposureSummary, extractObligations, sandbox, negotiationBrief,
   };
   if (typeof module !== 'undefined') { module.exports = api; return; }
   /** @type {any} */ (window).OfficeReviewAdv = api;

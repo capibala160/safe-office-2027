@@ -676,6 +676,67 @@ test('智能审查中心：覆盖率、漏审补充审查、证据充分性与�
   assert.notEqual(before, after);
 });
 
+test('智能审查中心：风险金额、审查沙盘与谈判要点', { timeout: 45000 }, async t => {
+  const server = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto(server.url + '/#/writing');
+  await page.fill('#w-title', '采购合同');
+  await page.fill('#w-body', '采购合同\n合同金额：100000元\n验收合格后90日内支付全部货款。\n乙方违约金30%。\n交付日期：2026年5月1日');
+  await page.click('#w-check-center');
+  const dialog = page.locator('.office-review');
+  await dialog.locator('[data-stance]').selectOption('乙方');
+  await dialog.getByText(/付款账期过长/).first().waitFor();
+  await dialog.locator('[data-score]').filter({ hasText: /风险金额敞口/ }).waitFor();
+  await dialog.getByText(/风险金额：/).first().waitFor();
+  await dialog.getByText(/审查沙盘/).click();
+  await dialog.locator('[data-sim-prepay]').fill('10');
+  await dialog.locator('[data-sim-penalty]').fill('35');
+  await dialog.locator('[data-sim-term]').fill('70');
+  await dialog.locator('[data-sim-run]').click();
+  await dialog.locator('[data-sim-out]').filter({ hasText: /沙盘模拟：基准评分 \d+/ }).waitFor();
+  await dialog.getByText(/违约金比例 35%/).first().waitFor();
+  await dialog.locator('[data-negotiate]').click();
+  await dialog.locator('[data-negotiation]').filter({ hasText: /【谈判要点/ }).waitFor();
+  await dialog.locator('[data-negotiation]').filter({ hasText: /底线（必须修改）/ }).waitFor();
+});
+
+test('审查工作台：履约风险预警与企业知识图谱', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张三', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const server = await startServer({ port: 0, auth });
+  t.after(() => server.close());
+  const token = auth.login('alice', 'password123').token;
+  const body = '采购合同\n甲方：A公司\n乙方：B公司\n合同金额：100000元\n交付日期：2026年5月1日\n合同有效期至 2026年6月30日';
+  await fetch(server.url + '/api/writing/workbench', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: 'sfc_session=' + token },
+    body: JSON.stringify({ action: 'record', title: '采购合同', body, roles: ['法务'], sources: [], sourceHashes: {}, total: 0, pending: 0 }) });
+  await fetch(server.url + '/api/cases', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: 'sfc_session=' + token },
+    body: JSON.stringify({ caseId: 'CASE-E2E-KG', title: '图谱验收案卷', department: '财务部' }) });
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto(server.url);
+  await page.fill('#username', 'admin');
+  await page.fill('#password', 'password123');
+  await page.click('#submit');
+  await page.waitForURL(url => !url.pathname.endsWith('login.html'));
+  await page.waitForLoadState('load');
+  await page.click('a[href="#/reviewdesk"]');
+  await page.locator('.nav-item[href="#/reviewdesk"].active').waitFor();
+  await page.getByText('履约风险预警', { exact: true }).click();
+  await page.getByRole('button', { name: '刷新预警' }).click();
+  await page.getByText(/交付.*2026-05-01/).first().waitFor();
+  await page.getByText('企业知识图谱', { exact: true }).click();
+  await page.getByRole('button', { name: '刷新图谱' }).click();
+  await page.getByText(/范围：全部账号 · 节点 \d+/).waitFor();
+  await page.getByText(/图谱验收案卷/).first().waitFor();
+});
+
 test('产品验收：多轮写作、偏好、质量评价与 A4 排版导出', { timeout: 45000 }, async t => {
   const server = await startServer({ port: 0 });
   t.after(() => server.close());

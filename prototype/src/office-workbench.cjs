@@ -16,6 +16,7 @@ function prepare(db) {
   const metaColumns = /** @type {any[]} */ (db.prepare('PRAGMA table_info(office_check_meta)').all()).map((/** @type {any} */ column) => column.name);
   if (!metaColumns.includes('coverage')) db.exec('ALTER TABLE office_check_meta ADD COLUMN coverage TEXT');
   require('./review-feedback.cjs').prepare(db);
+  require('./review-obligations.cjs').prepare(db);
 }
 
 /** @param {any} db @param {any} input @param {any} ErrorType */
@@ -138,6 +139,11 @@ async function record(db,actor,input,ErrorType) {
       rule: typeof item.rule === 'string' ? item.rule.slice(0,100) : '',
       quote: item.quote.slice(0,180),
       line: Number.isSafeInteger(item.line) ? item.line : body.slice(0,item.start).split('\n').length };
+    const quantified = adv.quantifyFinding(item, { body });
+    if (quantified.impact && Number(quantified.impact.amount) > 0) {
+      stored.impact = { type: String(quantified.impact.type || '风险金额').slice(0, 24), amount: Number(quantified.impact.amount),
+        ...(quantified.impact.detail ? { detail: String(quantified.impact.detail).slice(0, 120) } : {}) };
+    }
     if (typeof item.kind === 'string') stored.kind = item.kind.slice(0,20);
     if (item.missing) stored.missing = true;
     if (item.stance === '甲方' || item.stance === '乙方') stored.stance = item.stance;
@@ -156,6 +162,8 @@ async function record(db,actor,input,ErrorType) {
   const findings = [...rows.values()];
   const pending = findings.filter(f => BLOCKING.includes(f.risk) && !f.reason).length;
   const score = adv.scoreFindings(findings.map(f => ({ role: f.role, risk: f.risk, issue: f.label, missing: f.missing, rule: f.rule })));
+  const exposure = adv.exposureSummary(findings.map(f => ({ rule: f.rule, risk: f.risk, issue: f.label, impact: f.impact })));
+  const extracted = adv.extractObligations(body);
   const previous = db.prepare(`SELECT d.findings AS findings FROM office_checks c JOIN office_check_detail d ON d.id=c.id
     WHERE c.actor=? AND d.series=? ORDER BY c.rowid DESC LIMIT 1`).get(actor, series);
   let previousFindings = null;
@@ -188,6 +196,7 @@ async function record(db,actor,input,ErrorType) {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, score.overall, score.grade, score.level, JSON.stringify(score.counts),
       JSON.stringify(score.dimensions), delta ? JSON.stringify(delta) : null, mode, stance, docType, coverage ? JSON.stringify(coverage) : null, now);
     feedback.recordEvents(db, actor, events, [mode, stance, docType].join(':'));
+    require('./review-obligations.cjs').sync(db, id, actor, series, input.title || '', extracted);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -195,7 +204,7 @@ async function record(db,actor,input,ErrorType) {
   }
   return { id, series, pending, digest:hash, total:findings.length,
     score: score.overall, grade: score.grade, level: score.level, counts: score.counts, dimensions: score.dimensions,
-    docType, delta, coverage };
+    docType, delta, coverage, exposure, obligations: extracted.length };
 }
 
 /** @param {any} db @param {string} actor @param {any} input @param {any} ErrorType */
