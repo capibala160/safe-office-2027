@@ -2864,3 +2864,177 @@ test('UI 会议中心：多人视频会议（WebRTC 模拟设备）与手机扫�
   assert.deepEqual(mobileErrors, [], `手机页面异常：${mobileErrors.join('；')}`);
   assert.deepEqual(errors, [], `页面异常：${errors.join('；')}`);
 });
+
+// ---------- v0.84 智能监控中心 ----------
+test('UI 监控中心：区域/摄像头接入、实时预览（模拟摄像头）、录像回放、AI 抓拍检测与告警整改闭环', { timeout: 180000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+    { username: 'alice', role: '员工', displayName: '张伟', department: '行政部', salt, hash },
+    { username: 'guard', role: '设备助手', displayName: '值守员', department: '安保部', salt, hash },
+  ] });
+  const alarmCalls = [];
+  const fakeDevice = { describe: () => ({ alarm: { configured: true, port: 'COM9', device: 'ws63-A', pin: 12, error: '' } }), setAlarm: async (on) => { alarmCalls.push(on); return { ok: true, configured: true, on, pin: 12, level: on ? 1 : 0 }; }, close: async () => {} };
+  const fakeDetector = { describe: () => ({ kind: 'fake', engine: 'fake-yolo', threshold: 0.6 }), analyze: async () => ({ engine: 'fake-yolo', detections: [{ type: '烟火', level: '紧急', confidence: 0.93, bbox: [0.1, 0.1, 0.2, 0.2], description: '检测到明火' }] }) };
+  const started = await startServer({ port: 0, auth, monitorDevice: fakeDevice, monitorDetector: fakeDetector, monitorNotifier: { pushNotify: async () => true, emailNotify: async () => ({ ok: true, target: 'safety@example.com', message: '已发送' }) } });
+  t.after(() => started.close());
+  const browser = await launchWithFakeMedia(t);
+  const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
+  const page = await context.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'admin');
+  await page.click('a[href="#/monitor"]');
+  await page.waitForSelector('[data-monitor-page]');
+  // 1) 新建监控区域 + 接入浏览器摄像头（含隐私遮挡）
+  await page.click('[data-monitor-tab="env"]');
+  await page.click('[data-zone-create] summary');
+  await page.fill('#mon-zone-name', '机房');
+  await page.selectOption('#mon-zone-kind', '机房');
+  await page.click('#mon-zone-save');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-zone-row]')].some((el) => el.textContent.includes('机房')));
+  await page.click('[data-monitor-tab="live"]');
+  await page.click('[data-camera-create] summary');
+  await page.fill('#mon-cam-name', '机房入口');
+  await page.selectOption('#mon-cam-zone', { label: '机房' });
+  await page.fill('#mon-cam-masks', '[{"x":0.05,"y":0.6,"w":0.2,"h":0.3}]');
+  await page.click('#mon-camera-save');
+  await page.waitForSelector('[data-camera-tile]');
+  assert.match(await page.locator('[data-camera-tile]').innerText(), /机房入口/);
+  // 2) 实时预览（模拟摄像头）+ 隐私遮挡遮罩
+  await page.click('[data-cam-preview]');
+  await page.waitForFunction(() => { const v = document.querySelector('[data-cam-video]'); return !!(v && v.srcObject && v.readyState >= 2); }, null, { timeout: 15000 });
+  assert.ok(await page.locator('[data-camera-tile] [data-mask-src] .monitor-mask-block').count() >= 1);
+  // 3) 开始录像 → 加密分片上传 → 停止保存
+  await page.click('[data-cam-record]');
+  await page.waitForFunction(() => document.querySelector('[data-cam-record]')?.textContent.includes('停止录像'));
+  await page.waitForTimeout(2800);
+  await page.click('[data-cam-record]');
+  await page.waitForFunction(() => document.querySelector('[data-cam-state]')?.textContent.includes('录像已保存'), null, { timeout: 20000 });
+  // 4) 抓拍 AI 检测 → 生成烟火紧急事件 → 声光报警器开启
+  await page.click('[data-cam-detect]');
+  await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('AI 检测到'), null, { timeout: 15000 });
+  assert.deepEqual(alarmCalls, [true]);
+  // 5) 告警事件：确认风险 → 分派给 alice
+  await page.click('[data-monitor-tab="events"]');
+  await page.waitForSelector('[data-event-item]');
+  const eventCard = page.locator('[data-event-item]').filter({ hasText: '烟火' }).first();
+  assert.match(await eventCard.innerText(), /紧急/);
+  await eventCard.locator('[data-event-open]').click();
+  await page.waitForSelector('[data-event-detail]');
+  await page.click('[data-event-confirm]');
+  await page.waitForFunction(() => document.querySelector('[data-detail-status]')?.textContent.includes('已确认'));
+  await page.selectOption('#mon-assign-assignee', 'alice');
+  await page.fill('#mon-assign-note', '立即核查并拍照回复');
+  await page.click('#mon-event-assign-submit');
+  await page.waitForSelector('[data-event-rectification]');
+  assert.match(await page.locator('[data-event-rectification]').innerText(), /alice/);
+  // 6) 责任人 alice 提交整改（API），管理员刷新后复查通过 → 闭环，报警器关闭
+  const eventId = await page.locator('[data-event-detail]').getAttribute('data-event-detail-id');
+  const aliceSession = auth.login('alice', 'password123');
+  assert.ok(aliceSession);
+  const submit = await fetch(started.url + '/api/monitor', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: 'sfc_session=' + encodeURIComponent(aliceSession.token) }, body: JSON.stringify({ action: 'rectify-submit', id: eventId, note: '已现场整改' }) });
+  assert.equal(submit.status, 200);
+  await page.click('[data-events-refresh]');
+  await page.waitForFunction((id) => { const el = document.querySelector('[data-event-item][data-event-id="' + id + '"]'); return el && el.getAttribute('data-event-status') === '待复查'; }, eventId);
+  await page.click('[data-event-item][data-event-id="' + eventId + '"] [data-event-open]');
+  await page.waitForSelector('[data-recheck-pass]');
+  await page.fill('#mon-recheck-note', '复查通过');
+  await page.click('[data-recheck-pass]');
+  await page.waitForFunction(() => document.querySelector('[data-detail-status]')?.textContent.includes('已闭环'));
+  assert.deepEqual(alarmCalls, [true, false]);
+  // 7) 录像回放页：列表、播放地址（Range 206）与下载
+  await page.click('[data-monitor-tab="records"]');
+  await page.waitForSelector('[data-recording-row]');
+  assert.match(await page.locator('[data-recording-row]').first().innerText(), /机房入口/);
+  await page.click('[data-rec-play]');
+  await page.waitForFunction(() => (document.querySelector('[data-rec-player]')?.getAttribute('src') || '').includes('/api/monitor/media/recording/'));
+  assert.ok(await page.locator('[data-rec-download]').count() >= 1);
+  const mediaStatus = await page.evaluate(async () => { const src = document.querySelector('[data-rec-player]').getAttribute('src'); const r = await fetch(src, { headers: { Range: 'bytes=0-3' } }); return { status: r.status, range: r.headers.get('content-range') }; });
+  assert.equal(mediaStatus.status, 206);
+  // 8) 对话式查询
+  await page.click('[data-monitor-tab="query"]');
+  await page.fill('#monitor-query-input', '今天有哪些异常事件？');
+  await page.click('#monitor-query-send');
+  await page.waitForSelector('[data-query-result]');
+  assert.match(await page.locator('[data-query-answer]').innerText(), /烟火|机房/);
+  // 9) 巡检与分析
+  await page.click('[data-monitor-tab="patrol"]');
+  assert.ok(Number(await page.locator('[data-monitor-kpi="today"] .monitor-kpi-value').innerText()) >= 1);
+  await page.click('[data-patrol-create] summary');
+  await page.fill('#mon-patrol-name', '每日安全巡检');
+  await page.click('#mon-patrol-save');
+  await page.waitForSelector('[data-patrol-row]');
+  await page.click('[data-patrol-run]');
+  await page.waitForSelector('[data-patrol-run-row]');
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 监控中心：传感器/门禁上报、值守终端确认告警与三维办公场景联动标记', { timeout: 180000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+    { username: 'guard', role: '设备助手', displayName: '值守员', department: '安保部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, monitorNotifier: { pushNotify: async () => true, emailNotify: null } });
+  t.after(() => started.close());
+  const admin = auth.login('admin', 'password123');
+  const cookie = 'sfc_session=' + encodeURIComponent(admin.token);
+  const call = async (body) => { const response = await fetch(started.url + '/api/monitor', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body) }); const data = await response.json(); assert.equal(response.status, 200, JSON.stringify(data)); return data; };
+  const zone = await call({ action: 'zone-save', name: '会议室', kind: '会议室', sceneZone: '会议室' });
+  const cam = await call({ action: 'camera-save', name: '会议室摄像头', zoneId: zone.id, protocol: 'browser' });
+  await call({ action: 'sensor-save', name: '会议室温度', zoneId: zone.id, type: '温度' });
+  await call({ action: 'door-save', name: '会议室门', zoneId: zone.id, authorized: ['alice'] });
+  await call({ action: 'event-create', cameraId: cam.id, type: '区域入侵', title: '会议室夜间入侵' });
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'admin');
+  await page.click('a[href="#/monitor"]');
+  await page.waitForSelector('[data-monitor-page]');
+  await page.click('[data-monitor-tab="env"]');
+  await page.waitForSelector('[data-sensor-row]');
+  // 传感器演示上报 48℃ → 告警 + 环境异常事件
+  await page.fill('[data-sensor-input]', '48');
+  await page.click('[data-sensor-simulate]');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-sensor-status]')].some((el) => el.textContent.includes('告警')), null, { timeout: 15000 });
+  // 门禁异常通行（名单外人员）
+  await page.waitForSelector('[data-door-person]');
+  await page.fill('[data-door-person]', 'bob');
+  await page.click('[data-door-simulate]');
+  await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('门禁异常'), null, { timeout: 15000 });
+  // 生成值守终端令牌并在终端页确认告警
+  await page.fill('#mon-terminal-name', '安保室终端');
+  await page.click('#mon-terminal-create');
+  await page.waitForSelector('[data-terminal-url]');
+  const terminalUrl = await page.locator('[data-terminal-url]').getAttribute('href');
+  assert.ok(terminalUrl.includes('/monitor-terminal.html?key='));
+  const mobileCtx = await browser.newContext();
+  const termPage = await mobileCtx.newPage();
+  const mobileErrors = [];
+  termPage.on('pageerror', (err) => mobileErrors.push(String(err)));
+  await termPage.goto(terminalUrl);
+  await termPage.waitForSelector('[data-terminal-alert]');
+  assert.ok(await termPage.locator('[data-terminal-ack]').count() >= 1);
+  await termPage.locator('[data-terminal-ack]').first().click();
+  await termPage.waitForFunction(() => [...document.querySelectorAll('[data-terminal-alert]')].some((el) => el.getAttribute('data-terminal-alert-status') === '已确认'), null, { timeout: 15000 });
+  await mobileCtx.close();
+  assert.deepEqual(mobileErrors, [], '终端页异常：' + mobileErrors.join('；'));
+  // 三维办公场景：显示监控标记（摄像头/传感器/门禁/告警），点击摄像头标记跳转监控中心并聚焦
+  await page.goto(started.url + '/#/office');
+  await page.waitForSelector('[data-monitor-layer]:not([hidden]) [data-scene-marker]');
+  const markerKinds = await page.locator('[data-scene-marker]').evaluateAll((els) => els.map((el) => el.getAttribute('data-scene-kind')));
+  for (const kind of ['camera', 'sensor', 'door', 'event']) assert.ok(markerKinds.includes(kind), '缺少三维标记：' + kind);
+  await page.click('[data-scene-marker^="camera:"]');
+  await page.waitForFunction(() => location.hash.startsWith('#/monitor?tab=live&camera='));
+  await page.waitForSelector('[data-camera-tile].focused');
+  // 空间联动页签：区域卡片与会议室状态
+  await page.click('[data-monitor-tab="space"]');
+  await page.waitForSelector('[data-space-zone]');
+  assert.match(await page.locator('[data-space-zone]').first().innerText(), /会议室/);
+  await page.waitForSelector('[data-space-room="会议室"]');
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});

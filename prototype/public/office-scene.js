@@ -487,9 +487,10 @@
       context.fillStyle = '#f5f9fc';
       context.fillText(label, left + 18, y - 9.5);
     }
+    return project;
   }
 
-  function mount(root, { state = null, refresh = null, canReadApprovals = true, canReadGovernance = true } = {}) {
+  function mount(root, { state = null, refresh = null, canReadApprovals = true, canReadGovernance = true, monitor = null } = {}) {
     const scene = document.createElement('section');
     scene.className = 'office-scene';
     scene.innerHTML = `
@@ -504,6 +505,7 @@
     : '<span class="office-security-link disabled" aria-disabled="true">待审批 <strong data-security-approvals>—</strong></span>'}
           <a class="office-security-link" href="#/device">设备待确认 <strong data-security-challenges>—</strong></a>
         </section>
+        <div class="office-monitor-layer" data-monitor-layer hidden aria-label="监控设备与告警标记"></div>
         <p class="office-unavailable" hidden>当前浏览器无法绘制三维办公场景。</p>
         <ul class="office-legend" aria-label="办公区域">${floor.filter((area) => area[5]).map((area) => `<li>${area[5]}</li>`).join('')}</ul>
       </div>
@@ -551,6 +553,53 @@
     let drag = null;
     let securityTimer = null;
     const securityIndicator = scene.querySelector('[data-security-indicator]');
+    const monitorLayer = scene.querySelector('[data-monitor-layer]');
+    const monitorEnabled = !!(monitor && monitor.enabled);
+    let monitorMarkers = [];
+    let monitorTimer = null;
+
+    function buildMonitorMarkers(markers) {
+      if (!monitorLayer) return;
+      monitorLayer.hidden = !monitorEnabled || !markers.length;
+      monitorLayer.replaceChildren();
+      for (const marker of markers) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        const alerting = marker.status === 'alarm' || marker.status === 'offline' || marker.kind === 'event';
+        button.className = 'office-monitor-marker kind-' + marker.kind + (alerting ? ' alert' : ' ok');
+        button.setAttribute('data-scene-marker', marker.key);
+        button.setAttribute('data-scene-kind', marker.kind);
+        button.setAttribute('data-scene-status', marker.status || '');
+        button.setAttribute('data-scene-href', marker.href || '');
+        button.setAttribute('aria-label', marker.text || marker.label || '监控标记');
+        button.title = marker.text || marker.label || '';
+        button.textContent = marker.kind === 'camera' ? '◉' : marker.kind === 'sensor' ? '◈' : marker.kind === 'door' ? '▣' : '⚠';
+        monitorLayer.append(button);
+      }
+    }
+
+    function positionMonitorMarkers(project) {
+      if (!monitorEnabled || !monitorLayer || monitorLayer.hidden) return;
+      for (const marker of monitorMarkers) {
+        const node = monitorLayer.querySelector('[data-scene-marker="' + marker.key + '"]');
+        if (!node) continue;
+        const point = project([marker.x, marker.elevation || 0.3, marker.z]);
+        node.style.left = Math.round(point[0]) + 'px';
+        node.style.top = Math.round(point[1]) + 'px';
+      }
+    }
+
+    async function refreshMonitor() {
+      if (!monitorEnabled || !scene.isConnected) return;
+      if (!window.API || typeof window.API.post !== 'function') return;
+      try {
+        const result = await window.API.post('/api/monitor', { action: 'scene' });
+        if (!scene.isConnected) return;
+        monitorMarkers = Array.isArray(result.markers) ? result.markers : [];
+        buildMonitorMarkers(monitorMarkers);
+        render();
+      } catch { /* 无监控权限或加载失败时不显示标记，不影响三维场景 */ }
+    }
 
     function updateSecurity(nextState) {
       const risk = nextState && nextState.risk;
@@ -617,7 +666,8 @@
       if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      draw(context, width, height, angle, zoom, people, elapsed);
+      const project = draw(context, width, height, angle, zoom, people, elapsed);
+      if (typeof project === 'function') positionMonitorMarkers(project);
       for (const particle of particles) {
         const opacity = 1 - particle.age / particle.lifetime;
         const screenX = particle.originX + particle.velocityX * particle.age;
@@ -764,6 +814,7 @@
       resize.disconnect();
       detach.disconnect();
       if (securityTimer !== null) window.clearInterval(securityTimer);
+      if (monitorTimer !== null) window.clearInterval(monitorTimer);
       cancelAnimationFrame(frame);
     });
     detach.observe(root, { childList: true });
@@ -774,6 +825,16 @@
     updateSecurity(state);
     refreshSecurity();
     securityTimer = window.setInterval(refreshSecurity, 30_000);
+    if (monitorEnabled) {
+      refreshMonitor();
+      monitorTimer = window.setInterval(refreshMonitor, 20_000);
+    }
+    if (monitorLayer) monitorLayer.addEventListener('click', (event) => {
+      const target = event.target instanceof Element ? event.target.closest('[data-scene-marker]') : null;
+      if (!target) return;
+      const href = target.getAttribute('data-scene-href');
+      if (href) location.hash = href;
+    });
     render();
     syncFrame();
   }

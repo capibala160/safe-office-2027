@@ -125,6 +125,41 @@ function build(service, options = {}) {
     }
   } catch { /* 会议数据不可用时不影响图谱 */ }
 
+  // 监控区域、摄像头、传感器、门禁与未闭环事件（v0.84）
+  try {
+    const monitorCenter = require('./monitor-center.cjs');
+    monitorCenter.prepare(db);
+    const actorRole = (Array.isArray(users) ? users : []).find((/** @type {any} */ u) => u && u.username === actor)?.role || '';
+    const monitorZones = new Set(monitorCenter.visibleZoneIds(db, actor, actorRole));
+    const monitorZoneRows = /** @type {any[]} */ (db.prepare('SELECT * FROM monitor_zones').all()).filter((zone) => admin || monitorZones.has(zone.id));
+    for (const zone of monitorZoneRows) {
+      const zoneNode = addNode('monitor-zone:' + zone.id, '监控区域', zone.name, { kind: zone.kind, level: zone.level });
+      for (const cam of /** @type {any[]} */ (db.prepare('SELECT * FROM monitor_cameras WHERE zone_id=?').all(zone.id))) {
+        const camNode = addNode('monitor-camera:' + cam.id, '摄像头', cam.name, { status: cam.status, protocol: cam.protocol });
+        addEdge(camNode, zoneNode, '位于');
+      }
+      for (const sensor of /** @type {any[]} */ (db.prepare('SELECT * FROM monitor_sensors WHERE zone_id=?').all(zone.id))) {
+        const sensorNode = addNode('monitor-sensor:' + sensor.id, '环境传感器', sensor.name, { type: sensor.type, status: sensor.status, value: sensor.value });
+        addEdge(sensorNode, zoneNode, '位于');
+      }
+      for (const door of /** @type {any[]} */ (db.prepare('SELECT * FROM monitor_doors WHERE zone_id=?').all(zone.id))) {
+        const doorNode = addNode('monitor-door:' + door.id, '门禁', door.name, { status: door.status });
+        addEdge(doorNode, zoneNode, '位于');
+      }
+    }
+    const openEventSql = "SELECT * FROM monitor_events WHERE status IN ('待确认','已确认','已派发','待复查')";
+    const monitorEvents = admin ? /** @type {any[]} */ (db.prepare(openEventSql).all())
+      : (monitorZones.size ? /** @type {any[]} */ (db.prepare(openEventSql + ' AND zone_id IN (' + [...monitorZones].map(() => '?').join(',') + ')').all(...monitorZones)) : []);
+    for (const ev of monitorEvents) {
+      if (!admin && !monitorZones.has(ev.zone_id)) continue;
+      const eventNode = addNode('monitor-event:' + ev.id, '监控事件', ev.title, { type: ev.type, level: ev.level, status: ev.status, occurredAt: ev.occurred_at });
+      if (ev.zone_id && nodes.has('monitor-zone:' + ev.zone_id)) addEdge(eventNode, 'monitor-zone:' + ev.zone_id, '发生区域');
+      if (ev.camera_id && nodes.has('monitor-camera:' + ev.camera_id)) addEdge(eventNode, 'monitor-camera:' + ev.camera_id, '来源摄像头');
+      const rect = /** @type {any} */ (db.prepare("SELECT * FROM monitor_rectifications WHERE event_id=? AND status<>'已完成' ORDER BY created DESC LIMIT 1").get(ev.id));
+      if (rect && rect.assignee) { referenced.add(rect.assignee); addEdge(eventNode, 'person:' + rect.assignee, '整改责任人'); }
+    }
+  } catch { /* 监控数据不可用时不影响图谱 */ }
+
   // 人员与部门（管理员看全部账号；普通账号仅本人及图谱中被引用的人员）
   const people = (Array.isArray(users) ? users : []).filter((/** @type {any} */ user) => admin || referenced.has(user.username));
   for (const user of people) {

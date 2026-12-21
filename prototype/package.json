@@ -1,6 +1,6 @@
 {
   "name": "safe-office-prototype",
-  "version": "0.83.0",
+  "version": "0.84.0",
   "private": true,
   "description": "安全智慧办公 · Agent 安全运行机制核心原型 + 办公套件控制台（平台无关；上板时平移 ArkTS）",
   "scripts": {
@@ -60,7 +60,9 @@
     "bench:soak": "node bench/writing-soak.cjs",
     "bench:bge-long": "node bench/bge-long-concurrent.cjs",
     "bench:bge-http": "node bench/bge-long-http.cjs",
-    "bench:access": "node bench/access-acceptance.cjs"
+    "bench:access": "node bench/access-acceptance.cjs",
+    "monitor:device-probe": "node scripts/monitor-device-probe.cjs",
+    "monitor:detect-probe": "node scripts/monitor-detect-probe.cjs"
   },
   "dependencies": {
     "@huggingface/tokenizers": "0.2.0",

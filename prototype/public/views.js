@@ -3153,6 +3153,7 @@
       refresh: () => c.refreshState(),
       canReadApprovals: !role || ['员工', '管理员', '审计员', '设备助手'].includes(role),
       canReadGovernance: !role || ['员工', '管理员', '审计员'].includes(role),
+      monitor: { enabled: !role || ['员工', '实习生', '审计员', '设备助手', '管理员'].includes(role) },
     });
   }
 

@@ -19,6 +19,9 @@ const { DocumentStore, importBuffer } = require('./src/ingest.cjs');
 const { BlobStore, parseKey } = require('./src/blob-store.cjs');
 const { createLazyMeetingMedia } = require('./src/meeting-media.cjs');
 const { createMeetingDeviceFromEnv } = require('./src/meeting-device.cjs');
+const { createMonitorDeviceFromEnv } = require('./src/monitor-device.cjs');
+const { createDetectorFromEnv } = require('./src/monitor-detector.cjs');
+const { createLazyMonitorMedia } = require('./src/monitor-center.cjs');
 const { FakeMailer } = require('./src/mailer.cjs');
 const { createMailerPoolFromEnv } = require('./src/mail-accounts.cjs');
 const { createInboxReaderFromEnv } = require('./src/imap-inbox.cjs');
@@ -41,6 +44,7 @@ const PHONE_ALLOWLIST = new Set([
   '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
   '/api/phone/pair', '/api/phone/state', '/api/phone/decision', '/api/health',
   '/meeting-join.html', '/meeting-join.js', '/meeting-mobile.css', '/meeting-terminal.html', '/meeting-terminal.js', '/api/meeting/join',
+  '/monitor-terminal.html', '/monitor-terminal.js', '/monitor-mobile.css', '/api/monitor/terminal', '/api/monitor/ingest',
 ]);
 
 /**
@@ -122,6 +126,61 @@ function sendBinary(res, buffer, { filename = 'attachment', mime = 'application/
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.statusCode = 200;
   res.end(buffer);
+}
+
+/**
+ * 按 Range 返回媒体内容（监控录像回放/下载）。
+ * @param {any} req @param {any} res @param {string} method @param {{ content: Buffer, mime?: string, filename?: string }} mediaInfo @param {boolean} download @param {any} ConsoleError
+ */
+function serveMediaRange(req, res, method, mediaInfo, download, ConsoleError) {
+  const total = mediaInfo.content.length;
+  let start = 0;
+  let end = total - 1;
+  let status = 200;
+  const rangeHeader = req.headers && typeof req.headers.range === 'string' ? req.headers.range : '';
+  const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (rangeMatch && (rangeMatch[1] !== '' || rangeMatch[2] !== '') && total > 0) {
+    if (rangeMatch[1] === '') {
+      const suffix = Math.min(total, Number(rangeMatch[2]) || 0);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(rangeMatch[1]);
+      end = rangeMatch[2] === '' ? total - 1 : Math.min(total - 1, Number(rangeMatch[2]));
+      if (!Number.isFinite(start) || start < 0 || start >= total || end < start) {
+        throw new ConsoleError('RANGE_NOT_SATISFIABLE', '请求范围超出媒体长度', 416);
+      }
+    }
+    status = 206;
+  }
+  const body = total > 0 && end >= start ? mediaInfo.content.subarray(start, end + 1) : Buffer.alloc(0);
+  res.setHeader('Content-Type', mediaInfo.mime || 'application/octet-stream');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', (download ? 'attachment' : 'inline') + "; filename*=UTF-8''" + encodeURIComponent(mediaInfo.filename || 'media'));
+  if (status === 206) res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + total);
+  res.setHeader('Content-Length', String(body.length));
+  res.statusCode = status;
+  res.end(method === 'HEAD' ? undefined : body);
+}
+
+/**
+ * 监控告警邮件通知器（配置 SAFE_OFFICE_MONITOR_ALERT_EMAILS + SMTP 时启用；受收件人白名单约束）。
+ * @param {any} mailer @param {Record<string, string | undefined>} [env]
+ */
+function createMonitorEmailNotifier(mailer, env = process.env) {
+  const recipients = String(env.SAFE_OFFICE_MONITOR_ALERT_EMAILS || '').split(',').map((item) => item.trim()).filter(Boolean).slice(0, 10);
+  if (!mailer || !recipients.length) return null;
+  return async ({ event } = /** @type {any} */ ({})) => {
+    const subject = '[监控告警][' + (event && event.level) + '] ' + (event && event.title);
+    const body = ['监控告警：' + (event && event.title), '类型：' + (event && event.type), '等级：' + (event && event.level), '时间：' + (event && event.occurredAt), event && event.description ? '说明：' + event.description : '', '', '请登录安全智慧办公监控中心确认与处置。'].filter(Boolean).join('\n');
+    let sent = 0;
+    for (const recipient of recipients) {
+      try { await mailer.send({ operation: { action: 'sendAlertEmail', recipient, subject, body } }); sent += 1; } catch { /* 单个收件人失败继续尝试其余 */ }
+    }
+    return { ok: sent > 0, target: recipients.join(','), message: sent > 0 ? '已发送监控告警邮件（' + sent + '/' + recipients.length + '）' : '邮件发送失败（检查收件人白名单与 SMTP）' };
+  };
 }
 
 /**
@@ -346,14 +405,21 @@ function createConsoleServer({
   inboxReader = null,
   productMode = false,
   meetingMedia = null,
+  monitorMedia = null,
+  monitorDevice = null,
+  monitorDetector = null,
+  monitorNotifier = null,
 } = {}) {
   const AUTH_PUBLIC = new Set([
     '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
     '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
     '/api/phone/pair', '/api/phone/state', '/api/phone/decision',
     '/meeting-join.html', '/meeting-join.js', '/meeting-mobile.css', '/meeting-terminal.html', '/meeting-terminal.js', '/api/meeting/join',
+    '/monitor-terminal.html', '/monitor-terminal.js', '/monitor-mobile.css', '/api/monitor/terminal', '/api/monitor/ingest',
   ]);
   const meetingJoinAttempts = new Map();
+  const monitorIngestAttempts = new Map();
+  const monitorTerminalAttempts = new Map();
   const loginAttempts = new Map();
   const loginRateLimited = (/** @type {any} */ key) => rateLimited(loginAttempts, key, 5, 60 * 1000);
   const passwordAttempts = new Map();
@@ -378,6 +444,7 @@ function createConsoleServer({
   const ROLE_DOC_READ = new Set(['员工', '管理员', '审计员']);
   const ROLE_DOC_WRITE = new Set(['员工', '管理员']);
   const ROLE_STAFF = ROLE_DOC_READ;
+  const ROLE_MONITOR = new Set(['员工', '管理员', '审计员', '设备助手']);
   // 文档共享的目标角色：管理员/审计员本来就可见全部文档，设备助手/访客没有文档读取面
   const SHAREABLE_ROLES = new Set(['员工', '实习生']);
   // 设备助手需要看到待审批队列与操作详情（但不读文档正文/审计）
@@ -1071,6 +1138,36 @@ function createConsoleServer({
         const attInfo = require('./src/meeting-center.cjs').attachmentAccess(service, userContext(req), meetingMedia, decodeURIComponent(meetingAttachmentMatch[1]), ConsoleError);
         return sendBinary(res, attInfo.content, { filename: attInfo.filename, mime: attInfo.mime || 'application/octet-stream' });
       }
+      if (pathname === '/api/monitor' && method === 'POST') {
+        requireRole(req, ROLE_MONITOR, '监控中心');
+        const input = await readJson(req, 6 * 1024 * 1024);
+        const baseCtx = userContext(req);
+        const host = req.headers && typeof req.headers.host === 'string' ? req.headers.host : '';
+        const lanBase = Array.isArray(service.meetingLanUrls) && service.meetingLanUrls.length ? String(service.meetingLanUrls[0]) : '';
+        const monitorCtx = { ...baseCtx, origin: lanBase || (host ? 'http://' + host : 'http://127.0.0.1:7812') };
+        const result = await require('./src/monitor-center.cjs').handle(service, monitorCtx, auth, input, ConsoleError, monitorMedia, monitorDevice, monitorDetector, monitorNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      const monitorMediaMatch = pathname.match(/^\/api\/monitor\/media\/(recording|snapshot)\/([^/]+)$/);
+      if (monitorMediaMatch && ['GET', 'HEAD'].includes(method)) {
+        requireRole(req, ROLE_MONITOR, '访问监控媒体');
+        if (!monitorMedia) throw new ConsoleError('CONFLICT', '监控媒体库不可用', 409);
+        const download = query.get('download') === '1';
+        const mediaInfo = require('./src/monitor-center.cjs').mediaAccess(service, userContext(req), monitorMedia, monitorMediaMatch[1], decodeURIComponent(monitorMediaMatch[2]), download, ConsoleError);
+        return serveMediaRange(req, res, method, mediaInfo, download, ConsoleError);
+      }
+      if (pathname === '/api/monitor/ingest' && method === 'POST') {
+        if (rateLimited(monitorIngestAttempts, clientIp(req), 600, 60 * 1000)) throw new ConsoleError('RATE_LIMITED', '请求过于频繁，请稍后再试', 429);
+        const input = await readJson(req, 8 * 1024 * 1024);
+        const result = await require('./src/monitor-center.cjs').ingestHandle(service, input, ConsoleError, monitorMedia, monitorDevice, { ...(monitorNotifier || {}), auth });
+        return sendJson(res, 200, { ...result, ok: true });
+      }
+      if (pathname === '/api/monitor/terminal' && ['GET', 'POST'].includes(method)) {
+        if (rateLimited(monitorTerminalAttempts, clientIp(req), 120, 60 * 1000)) throw new ConsoleError('RATE_LIMITED', '请求过于频繁，请稍后再试', 429);
+        const input = method === 'GET' ? { key: query.get('key') || '' } : await readJson(req, 64 * 1024);
+        const result = require('./src/monitor-center.cjs').terminalHandle(service, input, ConsoleError);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
         const context = userContext(req);
@@ -1164,7 +1261,14 @@ function createConsoleServer({
         const approvals = service.listOperations(userContext(req)).items.filter((/** @type {any} */ op) =>
           op.state === 'frozen' && op.mailApproval?.required?.includes(actor) && !op.mailApproval.approvedBy?.includes(actor));
         const expired = approvals.filter((/** @type {any} */ op) => op.expired).length;
-        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total });
+        let monitorAlerts = 0;
+        try {
+          const monitorCenter = require('./src/monitor-center.cjs');
+          monitorCenter.prepare(db);
+          const monitorActor = req.user?.username || '';
+          if (monitorActor && req.user?.role !== '访客') monitorAlerts = monitorCenter.listEvents(db, monitorActor, req.user?.role || '', { status: '待确认', limit: 200 }).length;
+        } catch { monitorAlerts = 0; }
+        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total, monitorAlerts });
       }
       if (pathname === '/api/writing/seen' && ['GET','POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '消息中心');
@@ -2174,6 +2278,10 @@ async function startServer({
   operationTtlMs = 5 * 60 * 1000,
   meetingMedia = null,
   meetingDevice = null,
+  monitorMedia = null,
+  monitorDevice = null,
+  monitorDetector = undefined,
+  monitorNotifier = null,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!loopback && !allowLan) {
@@ -2366,10 +2474,23 @@ async function startServer({
     ownedMeetingMedia = true;
   }
   const meetingDeviceAdapter = meetingDevice || createMeetingDeviceFromEnv(process.env);
+  let monitorMediaStore = monitorMedia;
+  if (!monitorMediaStore) {
+    const monitorMediaFile = storeFile === ':memory:' ? ':memory:' : path.join(path.dirname(storeFile), process.env.SAFE_OFFICE_MONITOR_MEDIA_FILE || 'monitor-media.db');
+    monitorMediaStore = createLazyMonitorMedia(monitorMediaFile);
+  }
+  const ownedMonitorMedia = !monitorMedia;
+  const monitorDeviceAdapter = monitorDevice || createMonitorDeviceFromEnv(process.env);
+  const monitorDetectorAdapter = monitorDetector !== undefined ? monitorDetector : createDetectorFromEnv(process.env);
+  const monitorNotifierConfig = monitorNotifier || {
+    pushNotify: (/** @type {string[]} */ actors) => require('./src/writing-push.cjs').notify(instance.store.db, actors, true),
+    emailNotify: mailer && !(mailer instanceof FakeMailer) ? createMonitorEmailNotifier(mailer) : null,
+  };
   const server = createConsoleServer({
     service: instance, publicDir, commandBodyLimit, commandLimitPerHour, auth, allowVirtualConfirm,
     nearfieldSerial: Boolean(nearfieldPort), inboxReader,
     devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore, meetingDevice: meetingDeviceAdapter,
+    monitorMedia: monitorMediaStore, monitorDevice: monitorDeviceAdapter, monitorDetector: monitorDetectorAdapter, monitorNotifier: monitorNotifierConfig,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -2389,6 +2510,19 @@ async function startServer({
         }, 60000);
         meetingTimer.unref();
         server.once('close', () => clearInterval(meetingTimer));
+        const monitorCenter = require('./src/monitor-center.cjs');
+        monitorCenter.prepare(instance.store.db);
+        const monitorTimer = setInterval(() => {
+          try {
+            monitorCenter.dispatch(instance.store.db, {
+              service: instance, media: monitorMediaStore, device: monitorDeviceAdapter, auth,
+              pushNotify: monitorNotifierConfig.pushNotify, emailNotify: monitorNotifierConfig.emailNotify,
+              audit: (/** @type {string} */ kind, /** @type {any} */ detail) => { try { instance.auditAction('system', kind, detail); } catch { /* ignore */ } },
+            }).catch(() => console.warn('监控调度暂时不可用'));
+          } catch { console.warn('监控调度暂时不可用'); }
+        }, 60000);
+        monitorTimer.unref();
+        server.once('close', () => clearInterval(monitorTimer));
         server.once('close',require('./src/bge-index.cjs').start(instance));
         const reviewJobs = require('./src/review-jobs.cjs');
         reviewJobs.prepare(instance.store.db);
@@ -2431,6 +2565,7 @@ async function startServer({
         resolve({
           server,
           service: instance,
+          monitorMedia: monitorMediaStore,
           url: `http://${host}:${actualPort}`,
           phoneUrls: pairingCode ? lanUrls(actualPort) : [],
           pairingCode: instance.pairingCode || null,
@@ -2441,6 +2576,8 @@ async function startServer({
               try { if (blobStore) blobStore.close(); } catch { /* ignore */ }
               if (ownedMeetingMedia) { try { meetingMediaStore.close(); } catch { /* ignore */ } }
               if (meetingDeviceAdapter && typeof meetingDeviceAdapter.close === 'function') { try { Promise.resolve(meetingDeviceAdapter.close()).catch(() => {}); } catch { /* ignore */ } }
+              if (ownedMonitorMedia) { try { monitorMediaStore.close(); } catch { /* ignore */ } }
+              if (monitorDeviceAdapter && typeof monitorDeviceAdapter.close === 'function') { try { Promise.resolve(monitorDeviceAdapter.close()).catch(() => {}); } catch { /* ignore */ } }
               done();
             });
             // 浏览器轮询会保持 keep-alive 连接；shutdown 时主动断开，避免 close 长时间不回调

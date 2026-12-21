@@ -167,3 +167,42 @@
   .office-roster { padding: 14px 12px; }
   .office-employee-list { grid-template-columns: 1fr; }
 }
+
+/* 智能监控中心（v0.84）：三维场景中的监控设备/告警标记 */
+.office-monitor-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+}
+.office-monitor-layer[hidden] { display: none; }
+.office-monitor-marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid #ffffffcc;
+  background: #0f766e;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 8px #00000066;
+}
+.office-monitor-marker.kind-sensor { background: #2563eb; }
+.office-monitor-marker.kind-door { background: #64748b; }
+.office-monitor-marker.alert { background: #dc2626; animation: office-monitor-pulse 1.4s ease-in-out infinite; }
+.office-monitor-marker:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+@keyframes office-monitor-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, .55), 0 2px 8px #00000066; }
+  50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0), 0 2px 8px #00000066; }
+}
+@media (prefers-reduced-motion: reduce) { .office-monitor-marker.alert { animation: none; } }
