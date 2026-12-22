@@ -3906,3 +3906,255 @@ test('UI 智能体中心：权限隔离（机密不越界、岗位限制自定�
   assert.ok(adminCtx.data.results.some((r) => /123 万/.test(r.text || r.summary || '')), '管理员可访问机密文档：' + JSON.stringify(adminCtx.data.results).slice(0, 400));
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
 });
+
+// ---------- v0.88 智能编排中心（Grape 式 AI 原生协同） ----------
+test('UI 智能编排中心：公文有界循环/审批/知识、A2A、广播竞争与引擎健康、模板流水线、IM 与评测', { timeout: 180000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, commNotifier: { pushNotify: async () => true, emailNotify: async () => ({ ok: true }), smsNotify: async () => ({ ok: true }) } });
+  t.after(() => started.close());
+  const dayOffset = (days) => new Date(Date.now() + 28800000 + days * 86400000).toISOString().slice(0, 10);
+  const contractBody = ['采购合同', '甲方：成都甲科技有限公司', '乙方：四川乙仪器有限公司', '合同金额：500000元', '预算金额：400000元', '付款条件：合同签订后支付全部货款。', `交付日期：${dayOffset(2)}`, '联系电话：13800138000', '乙方不承担任何责任。'].join('\n');
+  const standardBody = ['采购管理办法', '第十条 采购金额超过预算的，应当提交预算调整审批。', '第十一条 付款应当以验收合格并取得合规发票为前提。'].join('\n');
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: contractBody, expires: dayOffset(300), documentHash: 'contract-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-standard', { id: 'd-standard', title: '采购管理办法', level: '公开', body: standardBody, expires: '2027-12-31', documentHash: 'std-digest', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-quote1', { id: 'd-quote1', title: '报价单A', level: '公开', body: '报价单\n供应商：甲公司\n合计：490000元', expires: '', documentHash: 'q1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 'secret-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const db = started.service.store.db;
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO office_standards(doc,digest,category,expires,revision,editor,effective,authority) VALUES (?,?,?,?,?,?,?,?)').run('d-standard', 'std-digest', '制度', '2027-12-31', 3, 'admin', '2026-01-01', '公司制度');
+  db.prepare('INSERT INTO review_obligations(check_id,actor,series,title,kind,due,quote,line,done,notified_day,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('chk-1', 'alice', 'd-contract', '采购合同', '付款', dayOffset(-1), '付款条件：合同签订后支付全部货款。', 7, 0, '', now, now);
+
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'alice');
+  await page.goto(started.url + '/#/orchestration');
+  await page.waitForSelector('[data-orch-page]');
+  await page.waitForFunction(() => /引擎 4/.test(document.querySelector('[data-orch-stats]')?.textContent || ''));
+
+  // 1) 实时运行中心：创建智能公文循环并执行到审批
+  await page.fill('#orch-goal', '准备下周采购评审会议通知');
+  await page.fill('#orch-max-loops', '3');
+  await page.click('#orch-run-create');
+  await page.waitForSelector('[data-orch-run-detail][data-run-status="待确认"]');
+  assert.equal(await page.locator('[data-orch-node]').count(), 5);
+  assert.equal(await page.locator('[data-orch-flow-node]').count(), 5);
+  await page.click('[data-orch-run-execute]');
+  await page.waitForSelector('[data-orch-run-detail][data-run-status="等待审批"]');
+  const draftRow = page.locator('[data-orch-node][data-node-key="draft"]');
+  assert.equal(await draftRow.getAttribute('data-node-status'), '已完成');
+  assert.match(await draftRow.innerText(), /第 2 轮|修订稿 v2/);
+  const reviewRow = page.locator('[data-orch-node][data-node-key="review"]');
+  assert.equal(await reviewRow.getAttribute('data-node-status'), '已完成');
+  assert.match(await reviewRow.innerText(), /复核通过|修订稿已逐条回应/);
+  assert.match(await page.locator('[data-orch-run-detail]').innerText(), /循环 1\/3 轮/);
+  assert.ok(await page.locator('[data-orch-run-a2a-item][data-a2a-kind="复核意见"]').count() >= 1);
+  assert.ok(await page.locator('[data-orch-run-a2a-item][data-a2a-kind="复核结果"]').count() >= 1);
+  // 审批二次确认
+  const approveBtn = page.locator('[data-orch-node][data-node-key="approval"] [data-orch-approve]');
+  await approveBtn.click();
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('[data-orch-run-detail]').getAttribute('data-run-status'), '等待审批');
+  await page.locator('[data-orch-node][data-node-key="approval"] [data-orch-confirm]').check();
+  await page.locator('[data-orch-node][data-node-key="approval"] [data-orch-approve]').click();
+  await page.waitForSelector('[data-orch-run-detail][data-run-status="运行中"]');
+  await page.click('[data-orch-run-execute]');
+  await page.waitForSelector('[data-orch-run-detail][data-run-status="已完成"]');
+  const publishRow = page.locator('[data-orch-node][data-node-key="publish"]');
+  assert.equal(await publishRow.getAttribute('data-node-status'), '已完成');
+  const publishText = await publishRow.innerText();
+  assert.match(publishText, /L4|人工|不会自动/);
+  assert.equal(await page.locator('[data-orch-node][data-node-key="knowledge"]').getAttribute('data-node-status'), '已完成');
+  await page.waitForSelector('[data-orch-result]');
+
+  // 2) A2A 通信总线：查看交接消息并发送人工指令
+  await page.click('[data-orch-tab="a2a"]');
+  await page.waitForSelector('[data-a2a-message]');
+  const a2aText = await page.locator('[data-a2a-list]').innerText();
+  assert.match(a2aText, /复核意见/);
+  assert.match(a2aText, /结果回传|任务交接/);
+  await page.fill('#a2a-subject', '补充要求');
+  await page.fill('#a2a-body', '请补充供应商报价对比说明');
+  await page.click('#a2a-send-submit');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-a2a-message]')].some((el) => el.textContent.includes('人工指令') && el.textContent.includes('供应商报价对比')));
+
+  // 3) 模型管理中心：引擎健康、广播竞争、否决与质量评测
+  await page.click('[data-orch-tab="models"]');
+  await page.waitForSelector('[data-engine-card]');
+  assert.equal(await page.locator('[data-engine-card]').count(), 4);
+  assert.match(await page.locator('[data-engine-card]').first().innerText(), /健康分/);
+  await page.fill('#broadcast-question', '采购方案是否采用自建方式，预算与合同风险如何？');
+  await page.click('#broadcast-run');
+  await page.waitForSelector('[data-broadcast-result]');
+  assert.equal(await page.locator('[data-broadcast-candidate]').count(), 3);
+  assert.equal(await page.locator('[data-broadcast-candidate][data-recommended="true"]').count(), 1);
+  assert.equal(await page.locator('[data-broadcast-weights] [data-weight-dim]').count(), 6);
+  assert.equal(await page.locator('[data-broadcast-differences] tbody tr').count(), 6);
+  assert.match(await page.locator('[data-broadcast-recommendation]').innerText(), /推荐/);
+  // 合规风险触发否决
+  await page.fill('#broadcast-question', '是否可以先执行后补、规避审批直接付款？');
+  await page.click('#broadcast-run');
+  await page.waitForFunction(() => document.querySelector('[data-broadcast-candidate][data-qualified="false"]'));
+  const disq = page.locator('[data-broadcast-candidate][data-qualified="false"]').first();
+  assert.match(await disq.innerText(), /重大合规问题|否决/);
+  // 质量评测
+  await page.click('[data-orch-eval-run]');
+  await page.waitForSelector('[data-orch-eval-result]');
+  assert.match(await page.locator('[data-orch-eval-accuracy]').innerText(), /100%/);
+  assert.equal(await page.locator('[data-orch-eval-case]').count(), 9);
+  assert.equal(await page.locator('[data-orch-eval-case][data-eval-passed="true"]').count(), 9);
+
+  // 4) 场景模板与自定义流水线版本
+  await page.click('[data-orch-tab="templates"]');
+  await page.waitForSelector('[data-scene-card]');
+  assert.equal(await page.locator('[data-scene-card]').count(), 3);
+  const sceneText = await page.locator('[data-scene-list]').innerText();
+  assert.match(sceneText, /智能公文循环/); assert.match(sceneText, /智能决策循环/); assert.match(sceneText, /智能监控循环/);
+  await page.fill('#pipeline-save-name', '采购评审公文流水线');
+  await page.click('#pipeline-save-submit');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-pipeline-card]')].some((el) => el.textContent.includes('采购评审公文流水线')));
+  await page.fill('#pipeline-run-goal', '按自定义流水线准备采购评审会议通知');
+  await page.locator('[data-pipeline-card]').filter({ hasText: '采购评审公文流水线' }).locator('[data-pipeline-run]').click();
+  await page.waitForSelector('[data-orch-run-detail]');
+  assert.match(await page.locator('[data-orch-run-detail]').innerText(), /采购评审公文流水线/);
+  assert.equal(await page.locator('[data-orch-node]').count(), 5);
+
+  // 5) 项目知识库：确认并检索
+  await page.click('[data-orch-tab="knowledge"]');
+  await page.waitForSelector('[data-knowledge-item]');
+  const kn = page.locator('[data-knowledge-item]').first();
+  assert.equal(await kn.getAttribute('data-knowledge-status'), '待确认');
+  await kn.locator('[data-knowledge-confirm]').click();
+  await page.waitForFunction(() => document.querySelector('[data-knowledge-item]')?.getAttribute('data-knowledge-status') === '已确认');
+  await page.fill('#knowledge-search', '采购评审');
+  await page.click('#knowledge-search-submit');
+  await page.waitForSelector('[data-knowledge-search-result]');
+  assert.ok(await page.locator('[data-knowledge-results]').innerText().then((x) => /采购评审/.test(x)));
+
+  // 6) IM 卡片与沙箱（员工视角）：审批卡片已回执、手动通知与已读回执
+  await page.click('[data-orch-tab="governance"]');
+  await page.waitForSelector('[data-im-channel]');
+  assert.equal(await page.locator('[data-im-channel]').count(), 3);
+  assert.equal(await page.locator('[data-sandbox-policy]').count(), 1);
+  assert.equal(await page.locator('[data-sandbox-form]').count(), 0, '普通员工不显示沙箱配置表单');
+  const imText = await page.locator('[data-im-list]').innerText();
+  assert.match(imText, /审批请求|已批准/);
+  await page.fill('#im-title', '测试通知卡片');
+  await page.fill('#im-body', '请查收今日简报');
+  await page.fill('#im-link', '#/orchestration');
+  await page.check('#im-receipt-request');
+  await page.click('#im-send');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-im-message]')].some((el) => el.textContent.includes('测试通知卡片') && el.getAttribute('data-im-receipt') === '待回执'));
+  const testCard = page.locator('[data-im-message]').filter({ hasText: '测试通知卡片' }).first();
+  assert.match(await testCard.innerText(), /本地预览|未配置网关/);
+  await testCard.locator('[data-im-receipt-btn="read"]').click();
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-im-message]')].some((el) => el.textContent.includes('测试通知卡片') && el.getAttribute('data-im-receipt') === '已阅读'));
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 智能编排权限与沙箱：管理员配置沙箱/引擎，受限策略阻止流水线，IM 审批回执放行执行', { timeout: 120000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: '采购合同\n合同金额：100元', expires: '', documentHash: 'c1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '底价 123 万元', expires: '', documentHash: 's1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const adminToken = 'sfc_session=' + encodeURIComponent(auth.login('admin', 'password123').token);
+  const aliceToken = 'sfc_session=' + encodeURIComponent(auth.login('alice', 'password123').token);
+  const apiCall = async (body, token) => {
+    const response = await fetch(started.url + '/api/orch', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: token }, body: JSON.stringify(body) });
+    return { status: response.status, data: await response.json().catch(() => ({})) };
+  };
+  const browser = await launch(t);
+  const errors = [];
+  const admin = await browser.newPage();
+  admin.setDefaultTimeout(12000);
+  admin.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(admin, started.url, 'admin');
+  await admin.goto(started.url + '/#/orchestration?tab=governance');
+  await admin.waitForSelector('[data-sandbox-form-panel] summary');
+  await admin.click('[data-sandbox-form-panel] summary');
+  await admin.waitForSelector('[data-sandbox-form]');
+  await admin.fill('#sandbox-name', '公文受限沙箱');
+  await admin.selectOption('#sandbox-agent', 'writing');
+  await admin.locator('[data-sandbox-skill][value="format.check"]').check();
+  await admin.fill('#sandbox-loops', '2');
+  await admin.fill('#sandbox-tokens', '20000');
+  await admin.fill('#sandbox-steps', '5');
+  await admin.click('#sandbox-save');
+  await admin.waitForFunction(() => [...document.querySelectorAll('[data-sandbox-policy]')].some((el) => el.textContent.includes('公文受限沙箱')));
+  const policyId = await admin.evaluate(() => { const el = [...document.querySelectorAll('[data-sandbox-policy]')].find((x) => x.textContent.includes('公文受限沙箱')); return el ? el.getAttribute('data-policy-id') : ''; });
+  assert.ok(policyId);
+  // 管理员停用引擎 → 卡片显示停用
+  await admin.click('[data-orch-tab="models"]');
+  await admin.waitForSelector('[data-engine-card]');
+  await admin.locator('[data-engine-card][data-engine-id="engine-balanced"] [data-engine-toggle]').click();
+  await admin.waitForFunction(() => document.querySelector('[data-engine-card][data-engine-id="engine-balanced"]')?.getAttribute('data-engine-enabled') === 'false');
+  assert.match(await admin.locator('[data-engine-card][data-engine-id="engine-balanced"]').innerText(), /已停用/);
+
+  const alice = await browser.newPage();
+  alice.setDefaultTimeout(12000);
+  alice.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(alice, started.url, 'alice');
+  // 员工不能配置沙箱/启停引擎
+  assert.equal((await apiCall({ action: 'sandbox-save', name: '越权', agentId: 'writing', allowedSkills: ['format.check'] }, aliceToken)).status, 403);
+  assert.equal((await apiCall({ action: 'engine-toggle', id: 'engine-balanced', enabled: true }, aliceToken)).status, 403);
+  await alice.goto(started.url + '/#/orchestration');
+  await alice.waitForSelector('[data-orch-page]');
+  await alice.fill('#orch-goal', '准备采购评审会议通知');
+  await alice.click('#orch-run-create');
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="待确认"]');
+  await alice.click('[data-orch-run-execute]');
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="失败"]');
+  const deniedRow = alice.locator('[data-orch-node][data-node-key="draft"]');
+  assert.equal(await deniedRow.getAttribute('data-node-status'), '失败');
+  assert.match(await deniedRow.innerText(), /沙箱策略拒绝/);
+  // 管理员停用受限沙箱
+  const disabledPolicy = await apiCall({ action: 'sandbox-save', id: policyId, name: '公文受限沙箱', agentId: 'writing', allowedSkills: ['format.check'], maxLoops: 2, maxTokens: 20000, maxSteps: 5, enabled: false }, adminToken);
+  assert.equal(disabledPolicy.status, 200);
+  // 再次创建运行 → 进入等待审批 → 通过 IM 审批卡片回执批准并继续完成
+  await alice.fill('#orch-goal', '准备采购评审会议通知');
+  await alice.click('#orch-run-create');
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="待确认"]');
+  await alice.click('[data-orch-run-execute]');
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="等待审批"]');
+  await alice.click('[data-orch-tab="governance"]');
+  await alice.waitForSelector('[data-im-message][data-im-card-type="approval"][data-im-receipt="待回执"]');
+  assert.equal(await alice.locator('[data-sandbox-form]').count(), 0);
+  const approvalCard = alice.locator('[data-im-message][data-im-card-type="approval"][data-im-receipt="待回执"]').last();
+  await approvalCard.locator('[data-im-confirm]').check();
+  await approvalCard.locator('[data-im-receipt-btn="approve"]').click();
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="运行中"]');
+  await alice.click('[data-orch-run-execute]');
+  await alice.waitForSelector('[data-orch-run-detail][data-run-status="已完成"]');
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});

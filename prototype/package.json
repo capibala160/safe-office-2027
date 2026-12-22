@@ -1,6 +1,6 @@
 {
   "name": "safe-office-prototype",
-  "version": "0.87.0",
+  "version": "0.88.0",
   "private": true,
   "description": "安全智慧办公 · Agent 安全运行机制核心原型 + 办公套件控制台（平台无关；上板时平移 ArkTS）",
   "scripts": {
@@ -15,7 +15,7 @@
     "demo:preflight": "node scripts/demo-preflight.cjs",
     "backup": "node scripts/backup.cjs",
     "restore": "node scripts/restore-backup.cjs",
-    "test": "node --test --test-concurrency=6",
+    "test": "node --test --test-concurrency=4",
     "lint": "eslint . && node scripts/lint.cjs",
     "typecheck": "tsc -p tsconfig.json",
     "typecheck:strict": "tsc -p tsconfig.strict.json",
@@ -29,6 +29,7 @@
     "eval:regression": "node eval/model-regression.cjs",
     "eval:intel": "node eval/intel-quality.cjs",
     "eval:agent": "node eval/agent-quality.cjs",
+    "eval:orch": "node eval/orchestration-quality.cjs",
     "meeting:ai-probe": "node scripts/meeting-ai-probe.cjs",
     "meeting:device-probe": "node scripts/meeting-device-probe.cjs",
     "import": "node import-doc.cjs",

@@ -27,6 +27,7 @@
     { route: 'meetings', label: '会议中心', icon: '◉' },
     { route: 'monitor', label: '监控中心', icon: '⦿' },
     { route: 'agents', label: '智能体中心', icon: '🤖' },
+    { route: 'orchestration', label: '智能编排', icon: '🔀' },
     { route: 'intel', label: '智能中枢', icon: '✦' },
     { route: 'decisions', label: '决策支持', icon: '⚖' },
     { route: 'communications', label: '协同通信', icon: '✉' },
@@ -44,7 +45,7 @@
   ];
   const TITLES = {
     reviewdesk: '审查工作台', meetings: '智能会议中心', monitor: '智能监控中心',
-    agents: '智能体中心', intel: '智能中枢', decisions: '决策支持中心', communications: '协同通信中心',
+    agents: '智能体中心', orchestration: '智能编排中心', intel: '智能中枢', decisions: '决策支持中心', communications: '协同通信中心',
     writing: '智能写作',
     dashboard: '工作台', command: '命令台', cases: '案卷', minutes: '纪要中心', mail: '邮件',
     calendar: '日历', contacts: '通讯录', files: '文件', approvals: '审批与确认',
@@ -432,7 +433,10 @@
   }
 
   // 按需加载较大页面脚本（避免低带宽首屏加载全部功能模块）
-  const LAZY_ROUTE_SCRIPTS = { agents: ['/office-agent.js', '/agent-center.js'] };
+  const LAZY_ROUTE_SCRIPTS = {
+    agents: ['/office-agent.js', '/agent-center.js'],
+    orchestration: ['/office-orchestration.js', '/orchestration-center.js'],
+  };
   function loadScriptOnce(src) {
     return new Promise((resolve, reject) => {
       if (Array.from(document.scripts).some((sc) => sc.getAttribute('src') === src)) { resolve(); return; }

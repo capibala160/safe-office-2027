@@ -435,6 +435,7 @@ function createConsoleServer({
   monitorDetector = null,
   monitorNotifier = null,
   commNotifier = null,
+  imGateway = null,
 } = {}) {
   const AUTH_PUBLIC = new Set([
     '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
@@ -1216,6 +1217,12 @@ function createConsoleServer({
         requireRole(req, ROLE_STAFF, '智能体中心');
         const input = await readJson(req, 2 * 1024 * 1024);
         const result = await require('./src/agent-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (pathname === '/api/orch' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '智能编排中心');
+        const input = await readJson(req, 2 * 1024 * 1024);
+        const result = await require('./src/orchestration-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {}, { imGateway });
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
@@ -2346,6 +2353,7 @@ async function startServer({
   monitorDetector = undefined,
   monitorNotifier = null,
   commNotifier = null,
+  imGateway = null,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!loopback && !allowLan) {
@@ -2561,6 +2569,7 @@ async function startServer({
     devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore, meetingDevice: meetingDeviceAdapter,
     monitorMedia: monitorMediaStore, monitorDevice: monitorDeviceAdapter, monitorDetector: monitorDetectorAdapter, monitorNotifier: monitorNotifierConfig,
     commNotifier: commNotifierConfig,
+    imGateway,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -2572,6 +2581,7 @@ async function startServer({
         require('./src/decision-center.cjs').prepare(instance.store.db);
         require('./src/intel-center.cjs').prepare(instance.store.db);
         require('./src/agent-center.cjs').prepare(instance.store.db);
+        require('./src/orchestration-center.cjs').prepare(instance.store.db);
         const agentCenterModule = require('./src/agent-center.cjs');
         const agentTimer = setInterval(() => {
           try {
