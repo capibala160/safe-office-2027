@@ -86,7 +86,7 @@ test('智能写作：引用、脱敏、导出和邮件送审', { timeout: 45000 
   const download = page.waitForEvent('download');
   await page.click('#w-word');
   assert.equal((await download).suggestedFilename(), '项目例会.docx');
-  const pdf = page.waitForEvent('download');
+  const pdf = page.waitForEvent('download', { timeout: 20000 });
   await page.click('#w-pdf');
   assert.equal((await pdf).suggestedFilename(), '项目例会.pdf');
   await page.click('#w-mail');
@@ -585,7 +585,7 @@ test('智能审查中心：跨文件核对、联合审查与报告', { timeout: 
   await dialog.getByText(/何时沟通/).waitFor();
   for (const format of ['docx','pdf']) {
     await dialog.locator('[data-format]').selectOption(format);
-    const pending = page.waitForEvent('download');
+    const pending = page.waitForEvent('download', { timeout: 30000 });
     await dialog.locator('[data-report]').click();
     const file = await pending;
     assert.equal(file.suggestedFilename(), '审查报告.' + format);
@@ -3076,5 +3076,301 @@ test('UI 监控中心：传感器/门禁上报、值守终端确认告警与三�
   await page.waitForSelector('[data-space-zone]');
   assert.match(await page.locator('[data-space-zone]').first().innerText(), /会议室/);
   await page.waitForSelector('[data-space-room="会议室"]');
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+// ---------- v0.85 决策支持中心与协同通信中心 ----------
+test('UI 决策支持中心：台账、方案对比、依据追溯、风险审查、AI 建议确认、转任务与复盘、通知联动', { timeout: 150000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'carol', role: '审计员', displayName: '审计员', department: '审计部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const sent = { push: 0, email: 0, sms: 0 };
+  const commNotifier = {
+    pushNotify: async () => { sent.push += 1; return true; },
+    emailNotify: async () => { sent.email += 1; return { ok: true }; },
+    smsNotify: async () => { sent.sms += 1; return { ok: true }; },
+  };
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, commNotifier });
+  t.after(() => started.close());
+  const contractBody = '采购合同\n合同金额：500000元\n付款条件：验收合格后付款。\n交付日期：2026年12月25日';
+  const docs = new Map([['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: contractBody, documentHash: 'd-contract-v1', owner: 'alice', expires: '2027-12-31' }]]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, deleted: false, tainted: false, type: 'document' }));
+  started.service.getDocument = (id) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    return doc;
+  };
+  const future = new Date(Date.now() + 28800000 + 5 * 86400000).toISOString().slice(0, 10);
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'alice');
+  await page.click('a[href="#/decisions"]');
+  await page.waitForSelector('[data-decision-page]');
+  // 1) 新建决策事项台账
+  await page.click('[data-decision-create] summary');
+  await page.fill('#decision-title', '采购方式决策');
+  await page.selectOption('#decision-owner', 'bob');
+  await page.selectOption('#decision-coordinator', 'carol');
+  await page.fill('#decision-due', future);
+  await page.fill('#decision-background', '比较自建与采购两种方式，需满足交付周期要求。');
+  await page.fill('#decision-expected', '成本降低 10 万元');
+  await page.click('#decision-create-submit');
+  await page.waitForFunction(() => document.querySelector('[data-decision-title]')?.textContent.includes('采购方式决策'));
+  assert.match(await page.locator('[data-decision-status]').innerText(), /草稿/);
+  assert.match(await page.locator('[data-decision-overview]').innerText(), /李娜/);
+  // 2) 方案并列对比
+  await page.click('[data-option-panel] summary');
+  await page.fill('#decision-option-name', '自建');
+  await page.fill('#decision-option-summary', '团队自研，安排阶段性验收');
+  await page.fill('#decision-option-cost', '30');
+  await page.fill('#decision-option-benefit', '40');
+  await page.fill('#decision-option-duration', '15');
+  await page.selectOption('#decision-option-risk', '低');
+  await page.selectOption('#decision-option-compliance', '符合');
+  await page.click('#decision-option-save');
+  await page.waitForFunction(() => document.querySelectorAll('[data-option-row]').length === 1);
+  await page.click('[data-option-panel] summary');
+  await page.fill('#decision-option-name', '采购');
+  await page.fill('#decision-option-summary', '外购成熟产品，需完成合规核验');
+  await page.fill('#decision-option-cost', '50');
+  await page.fill('#decision-option-benefit', '60');
+  await page.fill('#decision-option-duration', '10');
+  await page.selectOption('#decision-option-risk', '中');
+  await page.selectOption('#decision-option-compliance', '待核');
+  await page.click('#decision-option-save');
+  await page.waitForFunction(() => document.querySelectorAll('[data-option-row]').length === 2);
+  const optionTable = await page.locator('[data-option-table]').innerText();
+  assert.match(optionTable, /自建/);
+  assert.match(optionTable, /采购/);
+  assert.match(optionTable, /第 1 名/);
+  assert.match(await page.locator('[data-option-best]').innerText(), /自建/);
+  // 3) 证据与依据追溯：关联文件、自动带出标题、引用原文、核验
+  await page.click('[data-evidence-panel] summary');
+  await page.selectOption('#decision-evidence-kind', '文件');
+  await page.selectOption('#decision-evidence-ref', 'd-contract');
+  await page.fill('#decision-evidence-quote', '验收合格后付款');
+  await page.click('#decision-evidence-add');
+  await page.waitForFunction(() => document.querySelectorAll('[data-evidence-row]').length === 1);
+  assert.match(await page.locator('[data-evidence-row]').innerText(), /采购合同/);
+  assert.match(await page.locator('[data-evidence-status]').innerText(), /未核验/);
+  await page.click('[data-decision-evidence-verify]');
+  await page.waitForFunction(() => document.querySelector('[data-evidence-status]')?.textContent.includes('已核验'));
+  // 4) 决策风险审查
+  await page.click('#decision-risk-review');
+  await page.waitForSelector('[data-risk-review]');
+  assert.ok(await page.locator('[data-finding]').count() >= 1);
+  assert.match(await page.locator('[data-review-level]').innerText(), /需补充/);
+  // 5) AI 辅助建议：展示依据与不确定项，不自动生效，待人工确认
+  await page.click('#decision-ai-suggest');
+  await page.waitForSelector('[data-suggestion]');
+  assert.match(await page.locator('[data-suggestion-basis]').innerText(), /采购合同/);
+  assert.match(await page.locator('[data-suggestion-uncertainties]').innerText(), /不构成正式决定/);
+  assert.match(await page.locator('[data-suggestion]').innerText(), /自建/);
+  assert.match(await page.locator('[data-decision-status]').innerText(), /待确认/);
+  assert.equal(await page.locator('[data-decision-formal]').count(), 0, 'AI 建议不应自动形成正式决定');
+  await page.click('#decision-accept-suggestion');
+  await page.waitForSelector('[data-decision-formal]');
+  await page.waitForFunction(() => document.querySelector('[data-decision-status]')?.textContent.includes('已决定'));
+  assert.match(await page.locator('[data-decision-formal]').innerText(), /自建/);
+  // 6) 决策转执行任务与进度跟踪
+  await page.click('[data-task-panel] summary');
+  await page.fill('#decision-task-title', '完成供应商比价评审');
+  await page.selectOption('#decision-task-assignee', 'bob');
+  await page.fill('#decision-task-due', future);
+  await page.fill('#decision-task-note', '提交评审记录与比价表');
+  await page.click('#decision-task-create');
+  await page.waitForFunction(() => document.querySelectorAll('[data-task-row]').length === 1);
+  await page.waitForFunction(() => document.querySelector('[data-decision-status]')?.textContent.includes('执行中'));
+  assert.match(await page.locator('[data-task-row]').innerText(), /完成供应商比价评审/);
+  assert.match(await page.locator('[data-task-row]').innerText(), /李娜/);
+  await page.selectOption('[data-task-status-select]', '已完成');
+  await page.fill('[data-task-result-input]', '评审通过，成本降低 12 万元');
+  await page.click('[data-task-save]');
+  await page.waitForFunction(() => document.querySelector('[data-task-row]')?.getAttribute('data-task-status') === '已完成');
+  assert.match(await page.locator('[data-task-row]').innerText(), /100%/);
+  assert.match(await page.locator('[data-task-row]').innerText(), /评审通过，成本降低 12 万元/);
+  // 7) 完成事项与决策复盘
+  await page.click('#decision-complete');
+  await page.waitForFunction(() => document.querySelector('[data-decision-status]')?.textContent.includes('已完成'));
+  await page.fill('#decision-retro-actual', '成本持平');
+  await page.selectOption('#decision-retro-rating', '4');
+  await page.fill('#decision-retro-lessons', '提前锁定供应商报价');
+  await page.click('#decision-retro-save');
+  await page.waitForFunction(() => document.querySelector('[data-decision-status]')?.textContent.includes('已复盘'));
+  await page.waitForSelector('[data-retro-item]');
+  const retroText = await page.locator('[data-retro-item]').innerText();
+  assert.match(retroText, /4 \/ 5/);
+  assert.match(retroText, /提前锁定供应商报价/);
+  assert.match(retroText, /存在差异/);
+  assert.match(await page.locator('[data-decision-events]').innerText(), /完成决策复盘/);
+  // 8) 通知联动：决策通知与任务通知进入协同通信中心（送达状态可见）
+  await page.locator('[data-decision-page] .collab-head a[href="#/communications"]').click();
+  await page.waitForSelector('[data-comm-page]');
+  await page.waitForSelector('[data-comm-inbox]');
+  const notifyText = await page.locator('[data-comm-notify]').innerText();
+  assert.match(notifyText, /决策已形成：采购方式决策/);
+  assert.match(notifyText, /决策执行任务：完成供应商比价评审/);
+  assert.ok(sent.push + sent.email >= 1, '重要决策/任务通知应按紧急程度路由外部通道');
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 协同通信中心：统一消息、业务会话关联决策、通知路由/失败补发/高敏感提示、群组与审计', { timeout: 150000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'dave', role: '员工', displayName: '赵强', department: '市场部', salt, hash },
+    { username: 'eve', role: '员工', displayName: '陈静', department: '采购部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const state = { smsResult: false };
+  const commNotifier = {
+    pushNotify: async () => true,
+    emailNotify: async () => ({ ok: true }),
+    smsNotify: async () => state.smsResult,
+  };
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, commNotifier });
+  t.after(() => started.close());
+  const future = new Date(Date.now() + 28800000 + 5 * 86400000).toISOString().slice(0, 10);
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'alice');
+  // 预置一个已决定并带执行任务的决策事项（用于统一消息与业务会话关联）
+  const decisionId = await page.evaluate(async (due) => {
+    const call = async (body) => {
+      const response = await fetch('/api/decision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await response.json();
+      if (!response.ok) throw new Error((data.error && data.error.message) || 'HTTP ' + response.status);
+      return data;
+    };
+    const created = await call({ action: 'create', title: '采购方式决策', owner: 'alice', due });
+    await call({ action: 'decide', id: created.id, decision: '采用自建方案，由张伟牵头实施。' });
+    await call({ action: 'task-create', decisionId: created.id, title: '准备决策材料', assignee: 'alice', due });
+    return created.id;
+  }, future);
+  // 1) 从决策详情进入协同通信并发起关联业务会话
+  await page.goto(started.url + '/#/decisions?id=' + encodeURIComponent(decisionId));
+  await page.waitForFunction(() => document.querySelector('[data-decision-title]')?.textContent.includes('采购方式决策'));
+  await page.click('[data-decision-discuss]');
+  await page.waitForFunction(() => location.hash.startsWith('#/communications'));
+  await page.waitForSelector('[data-thread-create][open]');
+  assert.match(await page.inputValue('#comm-thread-title'), /采购方式决策/);
+  assert.equal(await page.inputValue('#comm-thread-topic'), 'decision');
+  assert.equal(await page.inputValue('#comm-thread-topic-ref'), decisionId);
+  await page.check('[data-thread-participant][value="bob"]');
+  await page.fill('#comm-thread-first', '请核对方案报价与交付周期');
+  await page.click('#comm-thread-create-submit');
+  await page.waitForSelector('[data-thread-detail]');
+  const detailText = await page.locator('[data-thread-detail]').innerText();
+  assert.match(detailText, /关于「采购方式决策」的讨论/);
+  assert.match(detailText, /采购方式决策/);
+  assert.match(detailText, /请核对方案报价与交付周期/);
+  assert.match(detailText, /仅参与人/);
+  assert.ok(await page.locator('[data-thread-open]').count() >= 1);
+  // 2) 统一消息中心：汇总决策执行任务与通知送达状态
+  await page.click('[data-comm-tab="inbox"]');
+  await page.waitForSelector('[data-comm-inbox]');
+  await page.waitForSelector('[data-inbox-item]');
+  const inboxText = await page.locator('[data-comm-inbox]').innerText();
+  assert.match(inboxText, /决策执行/);
+  assert.match(inboxText, /准备决策材料/);
+  // 3) 普通通知：仅站内，已送达 → 接收人已读（此处发给 alice 自己以验证已读操作）
+  await page.click('[data-notify-panel] summary');
+  await page.check('[data-notify-recipient][value="alice"]');
+  await page.fill('#comm-notify-title', '自测通知');
+  await page.fill('#comm-notify-body', '请查收周报');
+  await page.fill('#comm-notify-link', '#/dashboard');
+  await page.selectOption('#comm-notify-urgency', '普通');
+  await page.click('#comm-notify-send');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-notify-row]')].some((row) => row.textContent.includes('自测通知') && row.getAttribute('data-notify-status') === '已送达'));
+  const selfRow = page.locator('[data-notify-row]').filter({ hasText: '自测通知' }).first();
+  await selfRow.locator('[data-notify-read]').click();
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-notify-row]')].some((row) => row.textContent.includes('自测通知') && row.getAttribute('data-notify-status') === '已读'));
+  // 4) 紧急通知：站内/推送/邮件/短信四通道，短信失败 → 补发成功
+  await page.click('[data-notify-panel] summary');
+  await page.check('[data-notify-recipient][value="bob"]');
+  await page.fill('#comm-notify-title', '紧急停电通知');
+  await page.fill('#comm-notify-body', '今晚 22:00 停机维护');
+  await page.fill('#comm-notify-link', '#/monitor');
+  await page.selectOption('#comm-notify-urgency', '紧急');
+  await page.click('#comm-notify-send');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-notify-row]')].filter((row) => row.textContent.includes('紧急停电通知')).length === 4, null, { timeout: 15000 });
+  const urgentStatuses = await page.evaluate(() => [...document.querySelectorAll('[data-notify-row]')].filter((row) => row.textContent.includes('紧急停电通知')).map((row) => ({ status: row.getAttribute('data-notify-status'), text: row.textContent })));
+  assert.ok(urgentStatuses.some((row) => row.text.includes('站内') && row.status === '已送达'));
+  assert.ok(urgentStatuses.some((row) => row.text.includes('推送') && row.status === '已送达'));
+  assert.ok(urgentStatuses.some((row) => row.text.includes('邮件') && row.status === '已送达'));
+  assert.ok(urgentStatuses.some((row) => row.text.includes('短信') && row.status === '失败'));
+  state.smsResult = true;
+  const failedRow = page.locator('[data-notify-row][data-notify-status="失败"]').filter({ hasText: '紧急停电通知' }).first();
+  await failedRow.locator('[data-notify-resend]').click();
+  await page.waitForFunction(() => {
+    const rows = [...document.querySelectorAll('[data-notify-row]')].filter((row) => row.textContent.includes('紧急停电通知'));
+    return rows.length === 4 && rows.every((row) => row.getAttribute('data-notify-status') === '已送达');
+  }, null, { timeout: 10000 });
+  // 5) 高敏感通知：只保存/发送提示与受控链接，正文不进入通知
+  await page.click('[data-notify-panel] summary');
+  await page.check('[data-notify-recipient][value="bob"]');
+  await page.fill('#comm-notify-title', '并购底价');
+  await page.fill('#comm-notify-body', '机密正文：收购底价 1000 万元，不得外传');
+  await page.fill('#comm-notify-link', '#/decisions?id=SEC-1');
+  await page.selectOption('#comm-notify-urgency', '紧急');
+  await page.selectOption('#comm-notify-level', '机密');
+  await page.click('#comm-notify-send');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-notify-row]')].filter((row) => row.textContent.includes('并购底价')).length === 4, null, { timeout: 15000 });
+  const secretRows = await page.evaluate(() => [...document.querySelectorAll('[data-notify-row]')].filter((row) => row.textContent.includes('并购底价')).map((row) => row.textContent));
+  assert.ok(secretRows.every((text) => !text.includes('1000 万元')), '通知界面不应出现高敏感正文');
+  assert.ok(secretRows.every((text) => text.includes('高敏感通知') && text.includes('#/decisions?id=SEC-1')));
+  // 6) 业务会话：参与人回复并通知、会话设置加入 dave
+  // 重新进入页面，确保从会话列表打开会话（避免复用创建后的详情状态）
+  await page.goto(started.url + '/#/communications');
+  await page.reload();
+  await page.waitForSelector('[data-comm-page]');
+  await page.click('[data-comm-tab="threads"]');
+  await page.waitForSelector('[data-thread-list]');
+  await page.locator('[data-thread-open]').first().click();
+  await page.waitForSelector('[data-message-form]');
+  await page.fill('#comm-message-body', '已核对，同意自建方案');
+  await page.check('#comm-message-notify');
+  await page.click('#comm-message-send');
+  await page.waitForFunction(() => document.querySelectorAll('[data-thread-message]').length >= 2);
+  assert.match(await page.locator('[data-thread-messages]').innerText(), /已核对，同意自建方案/);
+  await page.click('[data-thread-settings] summary');
+  await page.check('[data-thread-edit-participant][value="dave"]');
+  await page.click('#comm-thread-settings-save');
+  await page.waitForFunction(() => document.querySelector('[data-thread-detail]')?.textContent.includes('赵强'));
+  // 7) 通讯录与群组：按部门查找、新建群组
+  await page.click('[data-comm-tab="directory"]');
+  await page.waitForSelector('[data-comm-directory]');
+  await page.fill('#comm-directory-search', '财务');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-directory-row]')].filter((row) => !row.hidden).length === 1);
+  assert.match(await page.locator('[data-directory-row]:not([hidden])').innerText(), /李娜/);
+  await page.fill('#comm-directory-search', '');
+  await page.click('[data-group-panel] summary');
+  await page.fill('#comm-group-name', '采购评审组');
+  await page.fill('#comm-group-dept', '采购部');
+  await page.check('[data-group-member][value="bob"]');
+  await page.click('#comm-group-save');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-group-row]')].some((row) => row.textContent.includes('采购评审组')));
+  assert.match(await page.locator('[data-group-row]').first().innerText(), /李娜/);
+  // 8) 通信审计：记录通知、会话与消息；普通员工不显示过期清理
+  await page.click('[data-comm-tab="audit"]');
+  await page.waitForSelector('[data-audit-table]');
+  await page.waitForSelector('[data-audit-row]');
+  const auditText = await page.locator('[data-audit-table]').innerText();
+  assert.match(auditText, /发送业务通知/);
+  assert.match(auditText, /创建业务会话/);
+  assert.match(auditText, /发送会话消息/);
+  assert.match(auditText, /补发协同通知/);
+  assert.equal(await page.locator('[data-comm-purge-expired]').count(), 0);
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
 });

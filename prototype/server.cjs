@@ -184,6 +184,31 @@ function createMonitorEmailNotifier(mailer, env = process.env) {
 }
 
 /**
+ * 协同通信邮件通知器：配置 SAFE_OFFICE_COMM_EMAIL_MAP（形如 alice=a@corp.example,bob=b@corp.example）
+ * 且存在真实 SMTP 发件器时启用；未映射用户返回失败原因。
+ * @param {any} mailer @param {Record<string, string | undefined>} [env]
+ */
+function createCommEmailNotifier(mailer, env = process.env) {
+  if (!mailer || mailer instanceof FakeMailer) return null;
+  /** @type {Record<string, string>} */
+  const map = {};
+  for (const entry of String(env.SAFE_OFFICE_COMM_EMAIL_MAP || '').split(',')) {
+    const pair = entry.split('=');
+    if (pair.length === 2 && pair[0].trim() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(pair[1].trim())) map[pair[0].trim()] = pair[1].trim();
+  }
+  return async (/** @type {any} */ payload = {}) => {
+    const recipient = map[String(payload.recipient || '')];
+    if (!recipient) return { ok: false, error: '未配置该用户的邮箱映射（SAFE_OFFICE_COMM_EMAIL_MAP）' };
+    try {
+      await mailer.send({ operation: { action: 'sendNotifyEmail', recipient, subject: String(payload.subject || '协同通知'), body: String(payload.body || '') } });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: (error && /** @type {any} */ (error).message) || '邮件发送失败' };
+    }
+  };
+}
+
+/**
  * @param {any} res
  * @param {any} status
  * @param {any} text
@@ -409,6 +434,7 @@ function createConsoleServer({
   monitorDevice = null,
   monitorDetector = null,
   monitorNotifier = null,
+  commNotifier = null,
 } = {}) {
   const AUTH_PUBLIC = new Set([
     '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
@@ -1168,6 +1194,18 @@ function createConsoleServer({
         const result = require('./src/monitor-center.cjs').terminalHandle(service, input, ConsoleError);
         return sendJson(res, 200, { ok: true, ...result });
       }
+      if (pathname === '/api/decision' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '决策支持中心');
+        const input = await readJson(req, 1024 * 1024);
+        const result = await require('./src/decision-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      if (pathname === '/api/comm' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '协同通信中心');
+        const input = await readJson(req, 1024 * 1024);
+        const result = await require('./src/comm-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
         const context = userContext(req);
@@ -1268,7 +1306,15 @@ function createConsoleServer({
           const monitorActor = req.user?.username || '';
           if (monitorActor && req.user?.role !== '访客') monitorAlerts = monitorCenter.listEvents(db, monitorActor, req.user?.role || '', { status: '待确认', limit: 200 }).length;
         } catch { monitorAlerts = 0; }
-        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total, monitorAlerts });
+        let commPending = 0;
+        try {
+          const commCenter = require('./src/comm-center.cjs');
+          commCenter.prepare(db);
+          const today = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+          const directory = new Map((auth?.listUsers?.() || []).filter((/** @type {any} */ u) => u && !u.disabled).map((/** @type {any} */ u) => [u.username, { ...u, displayName: u.displayName || u.username }]));
+          commPending = commCenter.buildInbox(service, { actor: actor, role: req.user?.role || '' }, db, directory, today).counts.total;
+        } catch { commPending = 0; }
+        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total, monitorAlerts, commPending });
       }
       if (pathname === '/api/writing/seen' && ['GET','POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '消息中心');
@@ -2282,6 +2328,7 @@ async function startServer({
   monitorDevice = null,
   monitorDetector = undefined,
   monitorNotifier = null,
+  commNotifier = null,
 } = {}) {
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
   if (!loopback && !allowLan) {
@@ -2486,11 +2533,17 @@ async function startServer({
     pushNotify: (/** @type {string[]} */ actors) => require('./src/writing-push.cjs').notify(instance.store.db, actors, true),
     emailNotify: mailer && !(mailer instanceof FakeMailer) ? createMonitorEmailNotifier(mailer) : null,
   };
+  const commNotifierConfig = commNotifier || {
+    pushNotify: (/** @type {string[]} */ actors) => require('./src/writing-push.cjs').notify(instance.store.db, actors, true),
+    emailNotify: createCommEmailNotifier(mailer),
+    smsNotify: null,
+  };
   const server = createConsoleServer({
     service: instance, publicDir, commandBodyLimit, commandLimitPerHour, auth, allowVirtualConfirm,
     nearfieldSerial: Boolean(nearfieldPort), inboxReader,
     devices: deviceTable, deviceState, productMode, meetingMedia: meetingMediaStore, meetingDevice: meetingDeviceAdapter,
     monitorMedia: monitorMediaStore, monitorDevice: monitorDeviceAdapter, monitorDetector: monitorDetectorAdapter, monitorNotifier: monitorNotifierConfig,
+    commNotifier: commNotifierConfig,
   });
   return new Promise((resolve, reject) => {
     const listen = () => {
@@ -2498,6 +2551,8 @@ async function startServer({
       server.listen(port, host, () => {
         const localChecks = require('./src/local-checks.cjs');
         localChecks.prepare(instance.store.db);
+        require('./src/comm-center.cjs').prepare(instance.store.db);
+        require('./src/decision-center.cjs').prepare(instance.store.db);
         const meetingCenter = require('./src/meeting-center.cjs');
         meetingCenter.prepare(instance.store.db);
         const meetingTimer = setInterval(() => {
@@ -2512,6 +2567,15 @@ async function startServer({
         server.once('close', () => clearInterval(meetingTimer));
         const monitorCenter = require('./src/monitor-center.cjs');
         monitorCenter.prepare(instance.store.db);
+        const decisionCenter = require('./src/decision-center.cjs');
+        decisionCenter.prepare(instance.store.db);
+        const decisionTimer = setInterval(() => {
+          try {
+            decisionCenter.dispatch(instance, commNotifierConfig).catch(() => console.warn('决策督办提醒暂时不可用'));
+          } catch { console.warn('决策督办调度暂时不可用'); }
+        }, 60000);
+        decisionTimer.unref();
+        server.once('close', () => clearInterval(decisionTimer));
         const monitorTimer = setInterval(() => {
           try {
             monitorCenter.dispatch(instance.store.db, {

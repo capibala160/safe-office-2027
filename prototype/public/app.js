@@ -26,6 +26,8 @@
     { route: 'writing', label: '智能写作', icon: '✎' },
     { route: 'meetings', label: '会议中心', icon: '◉' },
     { route: 'monitor', label: '监控中心', icon: '⦿' },
+    { route: 'decisions', label: '决策支持', icon: '⚖' },
+    { route: 'communications', label: '协同通信', icon: '✉' },
     { route: 'minutes', label: '纪要中心', icon: '▤' },
     { route: 'mail', label: '邮件', icon: '✉' },
     { route: 'calendar', label: '日历', icon: '▦' },
@@ -40,6 +42,7 @@
   ];
   const TITLES = {
     reviewdesk: '审查工作台', meetings: '智能会议中心', monitor: '智能监控中心',
+    decisions: '决策支持中心', communications: '协同通信中心',
     writing: '智能写作',
     dashboard: '工作台', command: '命令台', cases: '案卷', minutes: '纪要中心', mail: '邮件',
     calendar: '日历', contacts: '通讯录', files: '文件', approvals: '审批与确认',
@@ -735,13 +738,14 @@
           }
           const refreshCounts = async () => {
             try {
-              const { pending, expired, unread, monitorAlerts } = await API.get('/api/writing/counts');
+              const { pending, expired, unread, monitorAlerts, commPending } = await API.get('/api/writing/counts');
               const alerts = Number(monitorAlerts) || 0;
-              link.textContent = '待办 ' + pending + ' · 未读 ' + unread + (expired ? ' · 已过期 ' + expired : '') + (alerts ? ' · 监控告警 ' + alerts : '');
-              if (enabled && pending + unread + alerts > last && document.hidden) {
+              const collab = Number(commPending) || 0;
+              link.textContent = '待办 ' + pending + ' · 未读 ' + unread + (expired ? ' · 已过期 ' + expired : '') + (alerts ? ' · 监控告警 ' + alerts : '') + (collab ? ' · 协同待办 ' + collab : '');
+              if (enabled && pending + unread + alerts + collab > last && document.hidden) {
                 new Notification('办公消息', { body: link.textContent });
               }
-              last = pending + unread + alerts;
+              last = pending + unread + alerts + collab;
             } catch { link.textContent = '消息中心'; }
           };
           refreshCounts();
