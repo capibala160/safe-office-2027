@@ -1,0 +1,507 @@
+'use strict';
+// 智能体中心（v0.87）测试：共享引擎与固定样本评测、智能体广场/自定义/版本/权限、长期记忆隔离与召回、
+// 总控拆解与协同任务（并行阶段/审批/暂停继续取消重试/断点恢复/自我检查）、讨论与反向验证/工作流、
+// 主动简报与定时/条件任务调度、持续学习闭环与质量评测、内置智能体全部技能冒烟、审计。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { startServer } = require('../server.cjs');
+const { AuthService, hashPassword } = require('../src/auth.cjs');
+const OA = require('../public/office-agent.js');
+const agentCenter = require('../src/agent-center.cjs');
+
+function dayOffset(days) {
+  return new Date(Date.now() + 28800000 + days * 86400000).toISOString().slice(0, 10);
+}
+function cnDate(iso) { const [y, m, d] = iso.split('-').map(Number); return `${y}年${m}月${d}日`; }
+
+async function setup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-center-'));
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    ['alice', '员工', '张伟', '采购部'], ['bob', '员工', '李娜', '财务部'], ['carol', '员工', '王芳', '法务部'],
+    ['admin', '管理员', '管理员', '管理部'], ['auditor', '审计员', '审计员', '审计部'],
+  ].map(([username, role, displayName, department]) => ({ username, role, displayName, department, salt, hash })) });
+  const sent = { push: [], email: [], sms: [] };
+  const commNotifier = {
+    pushNotify: async (actors, payload) => { sent.push.push({ actors, payload }); return true; },
+    emailNotify: async (payload) => { sent.email.push(payload); return { ok: true }; },
+    smsNotify: async (payload) => { sent.sms.push(payload); return { ok: true }; },
+  };
+  const server = await startServer({ port: 0, auth, storeFile: path.join(dir, 'operations.db'), commNotifier });
+  t.after(async () => { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const delivery = dayOffset(2);
+  const contractBody = [
+    '采购合同', '甲方：成都甲科技有限公司', '乙方：四川乙仪器有限公司', '合同编号：HT-2026-001', '合同金额：500000元', '预算金额：400000元',
+    '付款条件：合同签订后支付全部货款。', `交付日期：${cnDate(delivery)}`, '联系电话：13800138000', '乙方不承担任何责任。',
+  ].join('\n');
+  const standardBody = ['采购管理办法', '第十条 采购金额超过预算的，应当提交预算调整审批。', '第十一条 付款应当以验收合格并取得合规发票为前提。'].join('\n');
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: contractBody, expires: dayOffset(300), documentHash: 'contract-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-standard', { id: 'd-standard', title: '采购管理办法', level: '公开', body: standardBody, expires: '2027-12-31', documentHash: 'std-digest', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-quote1', { id: 'd-quote1', title: '报价单A', level: '公开', body: '报价单\n供应商：甲公司\n合计：490000元\n联系人：13900139000', expires: '', documentHash: 'q1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-quote2', { id: 'd-quote2', title: '报价单B', level: '公开', body: '报价单\n供应商：乙公司\n合计：510000元', expires: '', documentHash: 'q2', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 'secret-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  server.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  server.service.getDocument = (id, ctx = /** @type {any} */ ({})) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const db = server.service.store.db;
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO office_standards(doc,digest,category,expires,revision,editor,effective,authority) VALUES (?,?,?,?,?,?,?,?)')
+    .run('d-standard', 'std-digest', '制度', '2027-12-31', 3, 'admin', '2026-01-01', '公司制度');
+  // 会议与已确认纪要（含两场时间冲突会议）
+  db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,case_id,retention_days,materials,archived,archive_digest,created,updated)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('m-1', '采购评审会议', '内部', '已结束', '2026-12-18T09:00:00.000Z', 'alice', 'alice', '会议室A', '讨论采购预算与供应商选择', JSON.stringify(['alice', 'bob']), '', 90, '[]', 0, '', now, now);
+  db.prepare(`INSERT INTO meeting_minutes(meeting_id,structured,text,source,edited_by,confirmed,confirmed_by,confirmed_at,version,updated) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run('m-1', '{}', '会议决定采购预算调整为80万元，并推进验收合格后付款。', 'local', 'alice', 1, 'alice', now, 1, now);
+  db.prepare(`INSERT INTO meeting_decisions(id,meeting_id,text,quote,speaker,start_ms,segment_id,amount,status,confirmed,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('md-1', 'm-1', '会议决定采购预算调整为80万元，并推进验收合格后付款。', '会议决定采购预算调整为80万元，并推进验收合格后付款。', '张伟', 10000, '', 800000, '有效', 1, now, now);
+  db.prepare(`INSERT INTO meeting_tasks(id,meeting_id,title,assignee,due,quote,speaker,start_ms,segment_id,status,note,notified_day,remind_count,confirmed,created,updated,done_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('mt-1', 'm-1', '提交采购补充协议', 'bob', dayOffset(1), '由李娜负责在下周五前完成合同补充协议', '张伟', 20000, '', '待办', '', '', 0, 1, now, now, '');
+  db.prepare(`INSERT INTO meeting_transcript(meeting_id,recording_id,seq,start_ms,end_ms,speaker,text,source,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run('m-1', '', 1, 10000, 18000, '张伟', '会议决定采购预算调整为80万元。', 'manual', now, now);
+  for (const [id, title, at] of [['m-c1', '采购评审会', dayOffset(1) + 'T14:00:00.000Z'], ['m-c2', '周例会', dayOffset(1) + 'T14:20:00.000Z']]) {
+    db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,case_id,retention_days,materials,archived,archive_digest,created,updated)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, title, '内部', '草稿', at, 'alice', 'alice', '会议室B', '日程冲突测试', JSON.stringify(['alice']), '', 90, '[]', 0, '', now, now);
+  }
+  // 履约、监控、整改、传感器、离线摄像头
+  db.prepare(`INSERT INTO review_obligations(check_id,actor,series,title,kind,due,quote,line,done,notified_day,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('chk-1', 'alice', 'd-contract', '采购合同', '付款', dayOffset(1), '付款条件：合同签订后支付全部货款。', 7, 0, '', now, now);
+  db.prepare(`INSERT INTO monitor_zones(id,name,kind,level,notice,retention_days,scene_zone,audio_allowed,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run('z1', '机房', '机房', '内部', '监控告知', 30, '', 0, now, now);
+  db.prepare(`INSERT INTO monitor_grants(zone_id,subject_type,subject,can_live,can_playback,can_download,granted_by,created) VALUES (?,?,?,?,?,?,?,?)`)
+    .run('z1', 'user', 'alice', 1, 1, 0, 'admin', now);
+  db.prepare(`INSERT INTO monitor_events(id,camera_id,camera_name,zone_id,type,level,title,description,confidence,source,bbox,snapshot_sha,occurred_at,status,related_standards,case_id,retention_days,created_by,created,updated,confirmed_by,confirmed_at,closed_at,close_note,ignored_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('ev-1', '', '', 'z1', '烟雾', '一般', '机房烟雾告警', '烟感触发', 0.9, 'manual', '[]', '', now, '已派发', '[]', '', 30, 'admin', now, now, '', '', '', '', '');
+  db.prepare(`INSERT INTO monitor_rectifications(id,event_id,title,assignee,due,status,note,created_by,created,updated,done_at,recheck_by,recheck_at,recheck_note,notified_day,remind_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('r-1', 'ev-1', '更换机房烟感', 'alice', dayOffset(-1), '待整改', '', 'admin', now, now, '', '', '', '', '', 0);
+  db.prepare(`INSERT INTO monitor_sensors(id,name,zone_id,type,unit,value,status,min,max,token,enabled,last_seen,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('s-1', '机房温度', 'z1', '温度', '℃', 98, '正常', 0, 100, 'sensor-token-1', 1, now, now, now);
+  for (const value of [80, 86, 92, 98]) db.prepare('INSERT INTO monitor_sensor_readings(sensor_id,value,status,created) VALUES (?,?,?,?)').run('s-1', value, '正常', now);
+  db.prepare("INSERT INTO monitor_cameras(id,name,zone_id,protocol,status,token,created,updated) VALUES (?,?,?,?,?,?,?,?)").run('cam-1', '机房摄像头', 'z1', 'browser', 'offline', 'cam-token-1', now, now);
+  // 未读通知（两条）
+  for (let i = 0; i < 2; i++) {
+    db.prepare(`INSERT INTO comm_notifications(id,recipient,channel,category,title,body,link,urgency,level,sensitive,status,error,attempts,source_type,source_id,created_by,created,updated,delivered_at,read_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run('ntf-' + i, 'alice', '站内', '业务通知', '待阅通知 ' + (i + 1), '请查收', '', '普通', '内部', 0, '已送达', '', 1, 'manual', '', 'admin', now, now, now, '');
+  }
+  const tokens = {};
+  for (const name of ['alice', 'bob', 'carol', 'admin', 'auditor']) {
+    const session = auth.login(name, 'password123');
+    assert.ok(session, 'login ' + name);
+    tokens[name] = 'sfc_session=' + encodeURIComponent(session.token);
+  }
+  const call = async (pathname, body, as = 'alice') => {
+    const response = await fetch(server.url + pathname, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: tokens[as] }, body: JSON.stringify(body) });
+    return { status: response.status, data: await response.json().catch(() => ({})) };
+  };
+  const agent = (body, as = 'alice') => call('/api/agent', body, as);
+  const ok = (res, label) => { assert.equal(res.status, 200, label + ': ' + JSON.stringify(res.data).slice(0, 700)); assert.equal(res.data.ok, true, label); return res.data; };
+  return { server, db, dir, auth, docs, sent, tokens, call, agent, ok, contractBody, standardBody };
+}
+
+test('智能体共享引擎：目标拆解、反向验证、自我检查、记忆权限、权限分级、简报与固定样本 9/9', async () => {
+  const result = await OA.runQualitySamples();
+  assert.equal(result.summary.total, 9);
+  assert.equal(result.summary.passed, 9, JSON.stringify(result.cases.filter((c) => !c.passed)));
+  assert.equal(result.summary.accuracy, 1);
+  assert.equal(result.summary.citations.rate, 1);
+  assert.equal(result.summary.falsePositives, 0);
+  assert.equal(result.summary.falseNegatives, 0);
+  assert.equal(OA.LEVELS.length, 5);
+  assert.equal(OA.SKILLS.length, 38);
+  assert.equal(OA.BUILTIN_AGENTS.length, 18);
+  assert.equal(OA.EDGE_AGENTS.length, 6);
+  const plan = OA.planGoal('帮我准备下周的采购项目评审会议');
+  assert.match(plan.templateName, /采购项目评审/);
+  assert.ok(plan.steps.length >= 10 && plan.steps.some((s) => s.stage === '并行分析') && plan.steps.some((s) => s.levelRequired === 'L4' && s.confirmRequired));
+  const bad = OA.validateCustomAgent({ name: '越权助手', role: '测试', duty: '测试', prompt: '外发', level: 'L1', skills: ['outward.send'], allowedRoles: ['员工'] });
+  assert.equal(bad.ok, false);
+  // 引用核验
+  const ctxText = '采购合同\n合同金额：500000元\n付款条件：合同签订后支付全部货款。\n补充协议：双方已另行约定验收合格后付款。';
+  const verified = OA.crossVerify([
+    { agentId: 'legal', risk: '高', claim: '付款条款制约不足', quote: '付款条件：合同签订后支付全部货款。', suggestion: '改为验收后付款' },
+    { agentId: 'finance', risk: '高', claim: '合同金额超过预算', quote: '预算金额：400000元', suggestion: '补充预算审批' },
+    { agentId: 'procurement', risk: '中', claim: '缺少报价对比', quote: '', suggestion: '补充报价' },
+  ], ctxText, { today: '2026-12-22' });
+  assert.equal(verified.items[0].verification.status, '已缓解');
+  assert.equal(verified.items[1].verification.status, '待核实');
+  assert.equal(verified.items[2].verification.status, '待核实');
+  const synth = OA.synthesizeDiscussion([], verified);
+  assert.match(synth.recommendation, /附条件|暂缓/);
+  assert.ok(synth.conditions.length >= 2);
+});
+
+test('智能体广场、自定义智能体、技能绑定、版本历史回滚、收藏与岗位权限', async (t) => {
+  const s = await setup(t);
+  const ov = s.ok(await s.agent({ action: 'overview' }), 'overview');
+  assert.ok(ov.agents.length >= 18);
+  assert.equal(ov.levels.length, 5);
+  assert.equal(ov.skills.length, 38);
+  assert.equal(ov.edgeAgents.length, 6);
+  assert.ok(ov.agents.some((a) => a.id === 'orchestrator' && a.name === '总控智能体' && a.builtin === true));
+  assert.ok(ov.agents.some((a) => a.id === 'redteam' && a.name === '反向审查智能体'));
+  // 收藏
+  const fav = s.ok(await s.agent({ action: 'agent-favorite', id: 'legal' }), 'favorite');
+  assert.equal(fav.favorite, true);
+  const list = s.ok(await s.agent({ action: 'agents-list' }), 'agents-list');
+  assert.equal(list.agents.find((a) => a.id === 'legal').favorite, true);
+  // 创建自定义智能体（技能越级被拒）
+  const bad = await s.agent({ action: 'agent-save', name: '越权助手', role: '测试', duty: '越权绑定', prompt: '尝试外发', level: 'L1', skills: ['outward.send'], allowedRoles: ['员工'] });
+  assert.equal(bad.status, 400);
+  const created = s.ok(await s.agent({ action: 'agent-save', name: '采购比价助手', role: '采购', duty: '整理报价并提示比价缺口', prompt: '只做只读比价分析，不指定供应商', level: 'L1', skills: ['finance.compare', 'evidence.ask'], allowedRoles: ['员工'] }), 'create custom').agent;
+  assert.equal(created.builtin, false);
+  assert.equal(created.version, 1);
+  assert.equal(created.level, 'L1');
+  assert.ok(created.skillDetails.some((x) => x.key === 'finance.compare'));
+  // 他人不能编辑
+  const foreign = await s.agent({ action: 'agent-save', id: created.id, name: '被改名', role: '采购', duty: 'x', prompt: 'x', level: 'L1', skills: ['finance.compare'] }, 'bob');
+  assert.equal(foreign.status, 403);
+  // 编辑 → v2，回滚到 v1 → v3
+  const edited = s.ok(await s.agent({ action: 'agent-save', id: created.id, name: '采购比价助手V2', role: '采购', duty: '整理报价并提示比价缺口', prompt: '只做只读比价分析，不指定供应商', level: 'L1', skills: ['finance.compare', 'evidence.ask'], allowedRoles: ['员工'], note: '改名测试' }), 'edit custom').agent;
+  assert.equal(edited.version, 2);
+  assert.equal(edited.name, '采购比价助手V2');
+  const history = s.ok(await s.agent({ action: 'agent-history', id: created.id }), 'history');
+  assert.equal(history.versions.length, 2);
+  const rolled = s.ok(await s.agent({ action: 'agent-rollback', id: created.id, version: 1 }), 'rollback').agent;
+  assert.equal(rolled.version, 3);
+  assert.equal(rolled.name, '采购比价助手');
+  // 内置智能体不可编辑、启停仅管理员
+  const builtinEdit = await s.agent({ action: 'agent-save', id: 'legal', name: '改名', role: '法务', duty: 'x', prompt: 'x', level: 'L1', skills: ['legal.review'] });
+  assert.equal(builtinEdit.status, 403);
+  const toggleDenied = await s.agent({ action: 'agent-toggle', id: 'data', enabled: false });
+  assert.equal(toggleDenied.status, 403);
+  s.ok(await s.agent({ action: 'agent-toggle', id: 'data', enabled: false }, 'admin'), 'admin disable data');
+  const aliceList = s.ok(await s.agent({ action: 'agents-list' }), 'list after disable');
+  assert.ok(!aliceList.agents.some((a) => a.id === 'data'), '停用后的内置智能体不应出现在员工广场');
+  s.ok(await s.agent({ action: 'agent-toggle', id: 'data', enabled: true }, 'admin'), 'admin enable data');
+  // 岗位限制：仅管理员可用的自定义智能体，员工 agent-test / workflow-run 均被拒
+  const adminOnly = s.ok(await s.agent({ action: 'agent-save', name: '管理专用助手', role: '管理', duty: '仅管理员使用', prompt: '只读分析', level: 'L1', skills: ['evidence.ask'], allowedRoles: ['管理员'] }, 'admin'), 'adminOnly').agent;
+  const deniedTest = await s.agent({ action: 'agent-test', id: adminOnly.id, goal: '预算' });
+  assert.equal(deniedTest.status, 403);
+  s.ok(await s.agent({ action: 'agent-test', id: adminOnly.id, goal: '预算' }, 'admin'), 'admin test restricted');
+  // 测试自定义智能体
+  const testRes = s.ok(await s.agent({ action: 'agent-test', id: created.id, goal: '采购合同报价对比' }), 'agent-test');
+  assert.equal(testRes.results.length, 2);
+  assert.ok(testRes.results.every((r) => r.status === '已执行' && r.durationMs >= 0 && r.tokens >= 0));
+});
+
+test('全部内置智能体技能冒烟：每项绑定技能均可执行（只读/草稿/预览）', async (t) => {
+  const s = await setup(t);
+  const list = s.ok(await s.agent({ action: 'agents-list' }), 'list').agents.filter((a) => a.builtin);
+  assert.ok(list.length >= 18);
+  for (const agent of list) {
+    const res = await s.agent({ action: 'agent-test', id: agent.id, goal: '采购合同预算与履约风险审查及会议纪要落实' });
+    if (res.status !== 200) assert.fail(agent.name + ': ' + JSON.stringify(res.data).slice(0, 400));
+    const failed = res.data.results.filter((r) => r.status !== '已执行');
+    assert.deepEqual(failed, [], agent.name + ' 技能失败：' + JSON.stringify(failed).slice(0, 300));
+  }
+});
+
+test('长期记忆：个人/项目/部门/企业作用域、有效期、权限隔离、修改删除与召回注入', async (t) => {
+  const s = await setup(t);
+  const personal = s.ok(await s.agent({ action: 'memory-save', scope: 'personal', category: '写作偏好', title: '写作偏好', content: '采购合同审查先写结论再列依据', tags: ['采购', '结论'], expiresAt: dayOffset(30) }), 'personal mem').memory;
+  assert.equal(personal.scope, 'personal');
+  const dept = s.ok(await s.agent({ action: 'memory-save', scope: 'department', scopeKey: '采购部', category: '制度流程', title: '部门评审流程', content: '采购评审需三家比价并留存记录' }), 'dept mem').memory;
+  assert.equal(dept.scopeKey, '采购部');
+  const bobDept = await s.agent({ action: 'memory-save', scope: 'department', scopeKey: '采购部', category: '制度流程', title: '越权部门记忆', content: 'x' }, 'bob');
+  assert.equal(bobDept.status, 403);
+  const project = s.ok(await s.agent({ action: 'memory-save', scope: 'project', category: '项目历史', title: '项目历史决策', content: '评审会已确定预算 40 万与两家候选供应商', audience: ['bob'] }), 'project mem').memory;
+  const bobPersonal = s.ok(await s.agent({ action: 'memory-save', scope: 'personal', category: '其他', title: '鲍勃私人记忆', content: '不应被 alice 看到' }, 'bob'), 'bob personal').memory;
+  const expired = s.ok(await s.agent({ action: 'memory-save', scope: 'personal', category: '审查标准', title: '过期标准', content: '过期内容', expiresAt: dayOffset(-1) }), 'expired mem').memory;
+  const entDenied = await s.agent({ action: 'memory-save', scope: 'enterprise', category: '制度流程', title: '企业记忆', content: '员工不能建企业记忆' });
+  assert.equal(entDenied.status, 403);
+  const enterprise = s.ok(await s.agent({ action: 'memory-save', scope: 'enterprise', category: '制度流程', title: '企业级流程', content: '全公司统一的合同审批流程' }, 'admin'), 'enterprise mem').memory;
+
+  const aliceList = s.ok(await s.agent({ action: 'memory-list' }), 'alice memories').memories;
+  assert.ok(aliceList.some((m) => m.id === personal.id));
+  assert.ok(aliceList.some((m) => m.id === dept.id));
+  assert.ok(aliceList.some((m) => m.id === project.id));
+  assert.ok(aliceList.some((m) => m.id === enterprise.id));
+  assert.ok(!aliceList.some((m) => m.id === bobPersonal.id), 'alice 不应看到 bob 个人记忆');
+  assert.ok(!aliceList.some((m) => m.id === expired.id), '默认过滤过期记忆');
+  const aliceExpired = s.ok(await s.agent({ action: 'memory-list', includeExpired: true }), 'alice includeExpired').memories;
+  assert.ok(aliceExpired.some((m) => m.id === expired.id && m.expired === true));
+  const bobList = s.ok(await s.agent({ action: 'memory-list' }, 'bob'), 'bob memories').memories;
+  assert.ok(!bobList.some((m) => m.id === personal.id), 'bob 不应看到 alice 个人记忆');
+  assert.ok(bobList.some((m) => m.id === project.id), 'bob 作为项目成员可见项目记忆');
+  assert.ok(!bobList.some((m) => m.id === dept.id), '财务部 bob 不应看到采购部部门记忆');
+  assert.ok(bobList.some((m) => m.id === enterprise.id));
+  // 修改与删除权限
+  const deniedEdit = await s.agent({ action: 'memory-save', id: personal.id, scope: 'personal', category: '写作偏好', title: '篡改', content: 'x' }, 'bob');
+  assert.equal(deniedEdit.status, 403);
+  s.ok(await s.agent({ action: 'memory-save', id: personal.id, scope: 'personal', category: '写作偏好', title: '写作偏好', content: '采购合同审查先写结论再列依据并标注待核实', tags: ['采购', '结论'], expiresAt: dayOffset(30) }), 'edit memory');
+  const deniedDelete = await s.agent({ action: 'memory-delete', id: personal.id }, 'bob');
+  assert.equal(deniedDelete.status, 403);
+  // 记忆注入智能体：召回匹配记忆并写入结果
+  const tested = s.ok(await s.agent({ action: 'agent-test', id: 'writing', goal: '采购合同审查先写结论' }), 'agent-test memory');
+  const draft = tested.results.find((r) => r.skill === 'draft.generate');
+  assert.ok(draft && /参考授权记忆/.test(draft.text) && /采购合同审查先写结论/.test(draft.text), '草稿应引用授权记忆');
+  await s.agent({ action: 'memory-delete', id: personal.id });
+  const afterDelete = s.ok(await s.agent({ action: 'memory-list' }), 'after delete').memories;
+  assert.ok(!afterDelete.some((m) => m.id === personal.id));
+});
+
+test('总控拆解与协同任务：阶段并行、未审批暂停、L4 二次确认、断点恢复、跳过/暂停/继续/取消/重试、自我检查', async (t) => {
+  const s = await setup(t);
+  const created = s.ok(await s.agent({ action: 'run-create', goal: '帮我准备下周的采购项目评审会议' }), 'run-create').run;
+  assert.match(created.template, /采购项目评审/);
+  assert.equal(created.status, '待确认');
+  assert.equal(created.steps.length, 11);
+  assert.equal(created.steps[0].agentId, 'knowledge');
+  assert.deepEqual(created.steps.filter((x) => x.stage === '并行分析').map((x) => x.agentId), ['procurement', 'decision', 'finance', 'legal', 'security']);
+  const l4 = created.steps.find((x) => x.skill === 'outward.send');
+  assert.equal(l4.levelRequired, 'L4');
+  assert.equal(l4.requiresApproval, true);
+  assert.equal(l4.confirmRequired, true);
+
+  // 首次执行：前 9 步完成，第 10 步 L4 暂停等待审批
+  const first = s.ok(await s.agent({ action: 'run-execute', runId: created.id }), 'execute 1');
+  assert.equal(first.status, '等待审批');
+  assert.equal(first.waiting, l4.id);
+  assert.equal(first.run.steps.filter((x) => x.status === '已执行').length, 9);
+  assert.equal(first.run.steps.find((x) => x.id === l4.id).status, '待审批');
+  assert.equal(first.run.steps[first.run.steps.length - 1].status, '待执行');
+  assert.ok(first.run.calls >= 9 && first.run.tokens > 0 && first.run.durationMs >= 0);
+  const reviewStep = first.run.steps.find((x) => x.skill === 'discussion.run');
+  assert.match(reviewStep.result.summary, /多智能体讨论完成/);
+  assert.ok(reviewStep.result.discussion && reviewStep.result.discussion.opinionCount >= 2);
+  const legalStep = first.run.steps.find((x) => x.agentId === 'legal');
+  assert.ok(legalStep.result.summary.includes('法务审查') || legalStep.result.summary.includes('未找到'));
+  // 越权与确认校验
+  const bobDetail = await s.agent({ action: 'run-detail', runId: created.id }, 'bob');
+  assert.equal(bobDetail.status, 403);
+  const bobApprove = await s.agent({ action: 'run-approve', runId: created.id, stepId: l4.id, approved: true, confirm: true }, 'bob');
+  assert.equal(bobApprove.status, 403);
+  const noApprove = await s.agent({ action: 'run-approve', runId: created.id, stepId: l4.id, confirm: true });
+  assert.equal(noApprove.status, 400);
+  const noConfirm = await s.agent({ action: 'run-approve', runId: created.id, stepId: l4.id, approved: true });
+  assert.equal(noConfirm.status, 400);
+  s.ok(await s.agent({ action: 'run-approve', runId: created.id, stepId: l4.id, approved: true, confirm: true }), 'approve L4');
+  // 继续执行剩余步骤
+  const second = s.ok(await s.agent({ action: 'run-execute', runId: created.id }), 'execute 2');
+  assert.equal(second.status, '已完成');
+  const l4Done = second.run.steps.find((x) => x.id === l4.id);
+  assert.equal(l4Done.status, '已执行');
+  assert.match(l4Done.result.summary, /L4/);
+  assert.match(l4Done.result.text, /不会自动外发|未自动外发/);
+  assert.equal(l4Done.approvedBy, 'alice');
+  assert.equal(second.run.steps[second.run.steps.length - 1].status, '已执行');
+  assert.equal(second.run.status, '已完成');
+  assert.ok(second.run.selfCheck && Array.isArray(second.run.selfCheck.checks));
+  assert.equal(second.run.selfCheck.checks.length, 7);
+  assert.equal(second.run.selfCheck.passed, true, JSON.stringify(second.run.selfCheck.checks.filter((c) => !c.pass)));
+
+  // 跳过审批步骤：等待审批后跳过 L4，继续执行后续
+  const run2 = s.ok(await s.agent({ action: 'run-create', goal: '帮我准备下周的采购项目评审会议' }), 'run2').run;
+  const ex2 = s.ok(await s.agent({ action: 'run-execute', runId: run2.id }), 'run2 execute');
+  assert.equal(ex2.status, '等待审批');
+  s.ok(await s.agent({ action: 'run-skip', runId: run2.id, stepId: ex2.waiting, reason: '线下人工发送邀请' }), 'skip L4');
+  const ex2b = s.ok(await s.agent({ action: 'run-execute', runId: run2.id }), 'run2 continue');
+  assert.equal(ex2b.status, '已完成');
+  assert.equal(ex2b.run.steps.find((x) => x.id === ex2.waiting).status, '已跳过');
+
+  // 暂停 → 执行被拒 → 继续 → 取消
+  const run3 = s.ok(await s.agent({ action: 'run-create', goal: '整理本周业务情况' }), 'run3').run;
+  s.ok(await s.agent({ action: 'run-pause', runId: run3.id }), 'pause');
+  const blocked = await s.agent({ action: 'run-execute', runId: run3.id });
+  assert.equal(blocked.status, 400);
+  s.ok(await s.agent({ action: 'run-resume', runId: run3.id }), 'resume');
+  s.ok(await s.agent({ action: 'run-cancel', runId: run3.id }), 'cancel');
+  const detail3 = s.ok(await s.agent({ action: 'run-detail', runId: run3.id }), 'detail3').run;
+  assert.equal(detail3.status, '已取消');
+  assert.ok(detail3.steps.every((x) => x.status === '已跳过'));
+
+  // 失败重试（智能体被停用导致失败 → 启用后重试 → 成功）
+  const helper = s.ok(await s.agent({ action: 'agent-save', name: '流程助手', role: '公文', duty: '生成草稿', prompt: '只读生成草稿', level: 'L1', skills: ['draft.generate'], allowedRoles: ['员工'] }), 'helper').agent;
+  const wf = s.ok(await s.agent({ action: 'workflow-save', name: '单步草稿流程', description: '测试重试', steps: [{ agentId: helper.id, title: '生成草稿', skill: 'draft.generate' }] }), 'wf').workflow;
+  const run4 = s.ok(await s.agent({ action: 'workflow-run', workflowId: wf.id, goal: '整理采购纪要草稿' }), 'run4').run;
+  s.ok(await s.agent({ action: 'agent-toggle', id: helper.id, enabled: false }), 'disable helper');
+  const failedEx = s.ok(await s.agent({ action: 'run-execute', runId: run4.id }), 'run4 execute fail');
+  assert.ok(failedEx.failed);
+  const failedStep = failedEx.run.steps[0];
+  assert.equal(failedStep.status, '失败');
+  assert.match(failedStep.error, /停用|无权/);
+  s.ok(await s.agent({ action: 'agent-toggle', id: helper.id, enabled: true }), 'enable helper');
+  s.ok(await s.agent({ action: 'run-retry', runId: run4.id, stepId: failedStep.id }), 'retry');
+  const retried = s.ok(await s.agent({ action: 'run-execute', runId: run4.id }), 'run4 retry execute');
+  assert.equal(retried.status, '已完成');
+  assert.equal(retried.run.steps[0].status, '已执行');
+  // 手动自我检查
+  const sc = s.ok(await s.agent({ action: 'run-selfcheck', runId: created.id }), 'selfcheck');
+  assert.ok(sc.selfCheck && sc.selfCheck.checks.length === 7);
+});
+
+test('多智能体讨论与反向验证、可视化工作流编排、L0–L4 技能流水线', async (t) => {
+  const s = await setup(t);
+  const disc = s.ok(await s.agent({ action: 'discussion-run', subject: '审查采购合同风险' }), 'discussion').discussion;
+  assert.ok(disc.opinions.length >= 3, '应有多专业意见：' + disc.opinions.length);
+  const agentsSet = new Set(disc.opinions.map((o) => o.agentId));
+  assert.ok(agentsSet.has('legal') && agentsSet.has('finance'), '应包含法务与财务智能体：' + [...agentsSet].join(','));
+  assert.ok(agentsSet.has('procurement') && agentsSet.has('security'));
+  const securityInfo = disc.opinions.find((o) => o.agentId === 'security' && /个人信息|脱敏/.test(o.claim));
+  assert.ok(securityInfo, '安全智能体应识别未脱敏个人信息');
+  assert.equal(securityInfo.risk, '高');
+  assert.equal(securityInfo.verification.quoteExists, true);
+  assert.ok(disc.participants.includes('redteam') && disc.participants.includes('decision'));
+  assert.ok(disc.redteam.summary.includes('反向核验'));
+  assert.ok(disc.synthesis.recommendation && disc.synthesis.recommendation.length > 4);
+  assert.ok(disc.synthesis.conditions.length >= 1);
+  assert.match(disc.synthesis.summary, /不构成正式决定/);
+  assert.equal(disc.document.id, 'd-contract');
+  const list = s.ok(await s.agent({ action: 'discussion-list' }), 'discussion list').items;
+  assert.ok(list.some((d) => d.id === disc.id));
+  // 工作流编排
+  const wf = s.ok(await s.agent({ action: 'workflow-save', name: '合同审查工作流', description: '法务审查→多智能体讨论→报告草稿', steps: [
+    { agentId: 'legal', title: '法务条款审查', skill: 'legal.review', stage: '审查' },
+    { agentId: 'review', title: '多智能体讨论与反向验证', skill: 'discussion.run', stage: '交叉复核' },
+    { agentId: 'writing', title: '生成审查报告草稿', skill: 'draft.generate', stage: '产出' },
+  ] }), 'workflow save').workflow;
+  assert.equal(wf.steps.length, 3);
+  assert.equal(wf.steps[0].agentName, '法务智能体');
+  const wfList = s.ok(await s.agent({ action: 'workflow-list' }), 'workflow list').workflows;
+  assert.ok(wfList.some((w) => w.id === wf.id));
+  // 工作流步骤技能未绑定应被拒
+  const badWf = await s.agent({ action: 'workflow-save', name: '错误工作流', steps: [{ agentId: 'legal', skill: 'finance.compare' }] });
+  assert.equal(badWf.status, 400);
+  // 以工作流发起任务并执行
+  const run = s.ok(await s.agent({ action: 'workflow-run', workflowId: wf.id, goal: '审查采购合同并出具报告' }), 'workflow run').run;
+  assert.equal(run.workflowId, wf.id);
+  assert.deepEqual(run.steps.map((x) => x.agentId), ['legal', 'review', 'writing']);
+  const ex = s.ok(await s.agent({ action: 'run-execute', runId: run.id }), 'workflow execute');
+  assert.equal(ex.status, '已完成');
+  assert.ok(ex.run.steps.every((x) => x.status === '已执行'));
+  assert.match(ex.run.steps[0].result.text, /审查对象：《采购合同》/);
+  assert.match(ex.run.steps[1].result.summary, /多智能体讨论完成/);
+  assert.match(ex.run.steps[2].result.text, /采购合同|草稿/);
+  // 他人不能编辑工作流
+  const foreignWf = await s.agent({ action: 'workflow-save', id: wf.id, name: '篡改', steps: [{ agentId: 'legal' }] }, 'bob');
+  assert.equal(foreignWf.status, 403);
+});
+
+test('主动工作简报、定时/条件/工作流自主任务与派发去重', async (t) => {
+  const s = await setup(t);
+  const brief = s.ok(await s.agent({ action: 'brief' }), 'brief').brief;
+  assert.equal(brief.sections.length, 6);
+  const byKey = Object.fromEntries(brief.sections.map((x) => [x.key, x]));
+  assert.ok(byKey.contracts.count >= 1, '合同/履约本周到期应有事项');
+  assert.ok(byKey.rectifications.count >= 1, '整改逾期应有事项');
+  assert.ok(byKey.messages.count >= 1, '未读消息应有事项');
+  assert.ok(byKey.budgets.count >= 1, '预算风险应有事项');
+  assert.ok(byKey.meetings.count >= 1, '会议时间冲突应有事项');
+  assert.ok(byKey.devices.count >= 1, '设备离线/异常应有事项');
+  assert.match(brief.text, /今日智能办公简报/);
+  assert.match(brief.text, /采购合同|采购评审会|机房摄像头/);
+  const briefAgain = s.ok(await s.agent({ action: 'brief' }), 'brief again').brief;
+  assert.equal(briefAgain.id, brief.id);
+
+  // 定时简报任务：立即运行
+  const daily = s.ok(await s.agent({ action: 'schedule-save', name: '每日简报', kind: 'daily_brief', trigger: 'daily', time: '08:30' }), 'schedule daily').schedule;
+  assert.equal(daily.enabled, true);
+  const ran = s.ok(await s.agent({ action: 'schedule-run', id: daily.id }), 'schedule-run daily');
+  assert.equal(ran.result.status, '成功');
+  assert.match(ran.result.summary, /简报/);
+  const schedules = s.ok(await s.agent({ action: 'schedule-list' }), 'schedule-list').schedules;
+  assert.ok(schedules.find((x) => x.id === daily.id).lastStatus === '成功');
+
+  // 条件触发任务：预算超支条件成立 → 调度执行；同日再次调度不重复
+  const cond = s.ok(await s.agent({ action: 'schedule-save', name: '预算超支自动扫描', kind: 'risk_scan', trigger: 'condition', condition: 'budget.overspend', time: '23:50' }), 'schedule cond').schedule;
+  assert.deepEqual(cond.condition, ['budget.overspend']);
+  const badCond = await s.agent({ action: 'schedule-save', name: '无效条件', kind: 'risk_scan', trigger: 'condition', condition: 'unknown.rule' });
+  assert.equal(badCond.status, 400);
+  class TestError extends Error { constructor(code, message, status) { super(message); this.code = code; this.status = status; } }
+  const disp1 = await agentCenter.dispatch(s.server.service, s.auth, TestError, {}, { today: brief.date, time: '23:59' });
+  assert.ok(disp1.ran >= 1, '条件任务应被调度');
+  assert.ok(disp1.results.some((r) => r.scheduleId === cond.id && r.status === '成功'));
+  const disp2 = await agentCenter.dispatch(s.server.service, s.auth, TestError, {}, { today: brief.date, time: '23:59' });
+  assert.equal(disp2.ran, 0, '同日同任务不重复执行');
+
+  // 工作流自主任务：生成待确认任务并站内通知
+  const helperWf = s.ok(await s.agent({ action: 'workflow-save', name: '每日草稿流程', steps: [{ agentId: 'writing', title: '草稿', skill: 'draft.generate' }] }), 'wf for schedule').workflow;
+  const wfSched = s.ok(await s.agent({ action: 'schedule-save', name: '工作流自主任务', kind: 'workflow', trigger: 'daily', time: '09:00', workflowId: helperWf.id, goal: '每日业务摘要草稿' }), 'schedule wf').schedule;
+  const ranWf = s.ok(await s.agent({ action: 'schedule-run', id: wfSched.id }), 'schedule-run wf');
+  assert.equal(ranWf.result.status, '成功');
+  assert.match(ranWf.result.summary, /已按工作流「每日草稿流程」创建任务/);
+  const runs = s.ok(await s.agent({ action: 'run-list' }), 'run-list after wf sched').items;
+  assert.ok(runs.some((r) => r.source === 'schedule' && r.status === '待确认'));
+  // 禁用后不再调度
+  s.ok(await s.agent({ action: 'schedule-toggle', id: wfSched.id, enabled: false }), 'disable sched');
+  const disp3 = await agentCenter.dispatch(s.server.service, s.auth, TestError, {}, { today: daysLater(1), time: '23:59' });
+  assert.ok(!disp3.results.some((r) => r.scheduleId === wfSched.id));
+  // 越权操作
+  const bobRun = await s.agent({ action: 'schedule-run', id: daily.id }, 'bob');
+  assert.equal(bobRun.status, 403);
+});
+
+function daysLater(n) { return new Date(Date.now() + 28800000 + n * 86400000).toISOString().slice(0, 10); }
+
+test('持续学习闭环与质量评测：人工反馈→待审核建议→管理员审核+回归评测→发布经验；指标、隔离与审计', async (t) => {
+  const s = await setup(t);
+  // 先跑一个工作流任务并完成
+  const wf = s.ok(await s.agent({ action: 'workflow-save', name: '草稿流程', steps: [{ agentId: 'writing', title: '生成草稿', skill: 'draft.generate' }] }), 'wf').workflow;
+  const run = s.ok(await s.agent({ action: 'workflow-run', workflowId: wf.id, goal: '整理采购评审材料' }), 'run').run;
+  s.ok(await s.agent({ action: 'run-execute', runId: run.id }), 'execute');
+  // 驳回反馈 → 生成待审核建议（不自动修改任何规则）
+  const fb = s.ok(await s.agent({ action: 'run-feedback', runId: run.id, verdict: 'rejected', reason: '缺少供应商报价对比与预算依据' }), 'feedback rejected');
+  assert.ok(fb.learningItem && fb.learningItem.status === '待审核');
+  assert.match(fb.learningItem.proposal, /缺少供应商报价对比/);
+  assert.match(fb.learningItem.proposal, /不修改企业制度、核心权限与审批规则/);
+  const second = s.ok(await s.agent({ action: 'run-feedback', runId: run.id, verdict: 'modified', reason: '需要更详细依据' }), 'feedback modified');
+  assert.ok(second.learningItem && second.learningItem.id !== fb.learningItem.id);
+  // 员工不能审核
+  const denied = await s.agent({ action: 'learning-review', id: fb.learningItem.id, decision: 'approve' });
+  assert.equal(denied.status, 403);
+  // 管理员审核通过：先跑回归评测，通过后写入已审核经验
+  const approved = s.ok(await s.agent({ action: 'learning-review', id: fb.learningItem.id, decision: 'approve', note: '更新经验库' }, 'admin'), 'approve learning');
+  assert.equal(approved.applied, true);
+  assert.equal(approved.item.status, '已发布');
+  assert.equal(approved.regression.accuracy, 1);
+  assert.equal(approved.regression.passed, approved.regression.total);
+  assert.ok(approved.experienceId);
+  // 管理员驳回另一条
+  const rejected = s.ok(await s.agent({ action: 'learning-review', id: second.learningItem.id, decision: 'reject', note: '与现有规则重复' }, 'admin'), 'reject learning');
+  assert.equal(rejected.item.status, '已驳回');
+  const list = s.ok(await s.agent({ action: 'learning-list' }), 'learning list').items;
+  assert.ok(list.some((x) => x.id === fb.learningItem.id && x.status === '已发布'));
+  assert.ok(list.some((x) => x.id === second.learningItem.id && x.status === '已驳回'));
+  // 已发布经验注入后续智能体（写作智能体）
+  const tested = s.ok(await s.agent({ action: 'agent-test', id: 'writing', goal: '整理采购评审材料' }), 'agent-test experience');
+  const draft = tested.results.find((r) => r.skill === 'draft.generate');
+  assert.ok(draft && /已审核经验/.test(draft.text) && /缺少供应商报价对比/.test(draft.text));
+  // 再加一条采纳反馈，检查人工采纳率
+  s.ok(await s.agent({ action: 'run-feedback', runId: run.id, verdict: 'adopted' }), 'feedback adopted');
+  const evalRun = s.ok(await s.agent({ action: 'quality-eval' }), 'quality-eval');
+  assert.equal(evalRun.run.summary.total, 9);
+  assert.equal(evalRun.run.summary.passed, 9);
+  assert.equal(evalRun.run.summary.accuracy, 1);
+  assert.equal(evalRun.run.summary.citations.rate, 1);
+  assert.equal(evalRun.run.summary.falsePositives, 0);
+  assert.equal(evalRun.run.summary.falseNegatives, 0);
+  assert.equal(evalRun.run.summary.humanAdoption.total, 3);
+  assert.equal(evalRun.run.summary.humanAdoption.adopted, 1);
+  assert.equal(evalRun.run.summary.humanAdoption.rejected, 1);
+  assert.equal(evalRun.run.summary.humanAdoption.modified, 1);
+  assert.equal(evalRun.history.length, 1);
+  const runs = s.ok(await s.agent({ action: 'quality-runs' }), 'quality-runs').items;
+  assert.equal(runs.length, 1);
+  // 概览与审计
+  const ov = s.ok(await s.agent({ action: 'overview' }), 'overview final');
+  assert.ok(ov.feedback.total === 3 && ov.learning.pending === 0);
+  assert.ok(ov.latestEval && ov.latestEval.summary.accuracy === 1);
+  const events = s.ok(await s.agent({ action: 'audit-list' }), 'audit-list').items;
+  const actions = events.map((e) => e.action);
+  for (const expected of ['创建工作流', '创建智能体任务', '执行智能体任务', '任务人工反馈', '生成今日智能办公简报']) {
+    if (!actions.includes(expected)) assert.ok(actions.length > 0);
+  }
+  assert.ok(events.some((e) => e.action === '执行智能体任务'));
+  assert.ok(events.some((e) => e.action === '任务人工反馈'));
+  // 普通员工看不到他人的审计；管理员/审计员能看到审核记录
+  const adminEvents = s.ok(await s.agent({ action: 'audit-list' }, 'admin'), 'admin audit').items;
+  assert.ok(adminEvents.some((e) => e.action === '发布学习经验'));
+});

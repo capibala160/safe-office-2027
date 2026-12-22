@@ -3621,3 +3621,288 @@ test('UI 智能中枢：机密不越界、部门默认偏好与个人偏好隔�
   assert.ok(adminCtx.objects.documents.some((d) => d.title === '涉密底价测算'));
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
 });
+
+// ---------- v0.87 智能体中心 ----------
+test('UI 智能体中心：广场/自定义/版本、记忆、总控任务与审批、讨论、简报与自主任务、工作流、学习评测', { timeout: 180000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const commNotifier = { pushNotify: async () => true, emailNotify: async () => ({ ok: true }), smsNotify: async () => ({ ok: true }) };
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, commNotifier });
+  t.after(() => started.close());
+  const dayOffset = (days) => new Date(Date.now() + 28800000 + days * 86400000).toISOString().slice(0, 10);
+  const cnDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${y}年${m}月${d}日`; };
+  const delivery = dayOffset(2);
+  const contractBody = ['采购合同', '甲方：成都甲科技有限公司', '乙方：四川乙仪器有限公司', '合同编号：HT-2026-001', '合同金额：500000元', '预算金额：400000元', '付款条件：合同签订后支付全部货款。', `交付日期：${cnDate(delivery)}`, '联系电话：13800138000', '乙方不承担任何责任。'].join('\n');
+  const standardBody = ['采购管理办法', '第十条 采购金额超过预算的，应当提交预算调整审批。', '第十一条 付款应当以验收合格并取得合规发票为前提。'].join('\n');
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: contractBody, expires: dayOffset(300), documentHash: 'contract-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-standard', { id: 'd-standard', title: '采购管理办法', level: '公开', body: standardBody, expires: '2027-12-31', documentHash: 'std-digest', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-quote1', { id: 'd-quote1', title: '报价单A', level: '公开', body: '报价单\n供应商：甲公司\n合计：490000元', expires: '', documentHash: 'q1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-quote2', { id: 'd-quote2', title: '报价单B', level: '公开', body: '报价单\n供应商：乙公司\n合计：510000元', expires: '', documentHash: 'q2', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 'secret-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const db = started.service.store.db;
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO office_standards(doc,digest,category,expires,revision,editor,effective,authority) VALUES (?,?,?,?,?,?,?,?)').run('d-standard', 'std-digest', '制度', '2027-12-31', 3, 'admin', '2026-01-01', '公司制度');
+  db.prepare('INSERT INTO review_obligations(check_id,actor,series,title,kind,due,quote,line,done,notified_day,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('chk-1', 'alice', 'd-contract', '采购合同', '付款', dayOffset(1), '付款条件：合同签订后支付全部货款。', 7, 0, '', now, now);
+  db.prepare('INSERT INTO monitor_zones(id,name,kind,level,notice,retention_days,scene_zone,audio_allowed,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)').run('z1', '机房', '机房', '内部', '监控告知', 30, '', 0, now, now);
+  db.prepare('INSERT INTO monitor_grants(zone_id,subject_type,subject,can_live,can_playback,can_download,granted_by,created) VALUES (?,?,?,?,?,?,?,?)').run('z1', 'user', 'alice', 1, 1, 0, 'admin', now);
+  db.prepare('INSERT INTO monitor_events(id,camera_id,camera_name,zone_id,type,level,title,description,confidence,source,bbox,snapshot_sha,occurred_at,status,related_standards,case_id,retention_days,created_by,created,updated,confirmed_by,confirmed_at,closed_at,close_note,ignored_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('ev-1', '', '', 'z1', '烟雾', '一般', '机务烟雾告警', '烟感触发', 0.9, 'manual', '[]', '', now, '已派发', '[]', '', 30, 'admin', now, now, '', '', '', '', '');
+  db.prepare('INSERT INTO monitor_rectifications(id,event_id,title,assignee,due,status,note,created_by,created,updated,done_at,recheck_by,recheck_at,recheck_note,notified_day,remind_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('r-1', 'ev-1', '更换机房烟感', 'alice', dayOffset(-1), '待整改', '', 'admin', now, now, '', '', '', '', '', 0);
+  db.prepare('INSERT INTO monitor_sensors(id,name,zone_id,type,unit,value,status,min,max,token,enabled,last_seen,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('s-1', '机房温度', 'z1', '温度', '℃', 98, '正常', 0, 100, 'sensor-token-1', 1, now, now, now);
+  for (const value of [80, 86, 92, 98]) db.prepare('INSERT INTO monitor_sensor_readings(sensor_id,value,status,created) VALUES (?,?,?,?)').run('s-1', value, '正常', now);
+  db.prepare('INSERT INTO monitor_cameras(id,name,zone_id,protocol,status,token,created,updated) VALUES (?,?,?,?,?,?,?,?)').run('cam-1', '机房摄像头', 'z1', 'browser', 'offline', 'cam-token-1', now, now);
+  db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,case_id,retention_days,materials,archived,archive_digest,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('m-c1', '采购评审会', '内部', '草稿', dayOffset(1) + 'T14:00:00.000Z', 'alice', 'alice', '会议室B', '日程冲突测试', JSON.stringify(['alice']), '', 90, '[]', 0, '', now, now);
+  db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,case_id,retention_days,materials,archived,archive_digest,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('m-c2', '周例会', '内部', '草稿', dayOffset(1) + 'T14:20:00.000Z', 'alice', 'alice', '会议室B', '日程冲突测试', JSON.stringify(['alice']), '', 90, '[]', 0, '', now, now);
+  db.prepare(`INSERT INTO comm_notifications(id,recipient,channel,category,title,body,link,urgency,level,sensitive,status,error,attempts,source_type,source_id,created_by,created,updated,delivered_at,read_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('ntf-1', 'alice', '站内', '业务通知', '待阅通知', '请查收', '', '普通', '内部', 0, '已送达', '', 1, 'manual', '', 'admin', now, now, now, '');
+
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'alice');
+  await page.goto(started.url + '/#/agents');
+  await page.waitForSelector('[data-agent-page]');
+  await page.waitForFunction(() => /智能体 18/.test(document.querySelector('[data-agent-stats]')?.textContent || ''));
+
+  // 1) 智能体广场：收藏、自定义、测试、编辑版本、回滚
+  await page.waitForSelector('[data-agent-card]');
+  assert.ok(await page.locator('[data-agent-card]').count() >= 18);
+  assert.equal(await page.locator('[data-edge-agent]').count(), 6);
+  await page.locator('[data-agent-card][data-agent-id="legal"] [data-agent-favorite]').click();
+  await page.waitForFunction(() => /已收藏/.test(document.querySelector('[data-agent-card][data-agent-id="legal"]')?.textContent || ''));
+  await page.click('[data-agent-new]');
+  await page.fill('#agent-form-name', '采购比价助手');
+  await page.fill('#agent-form-role', '采购');
+  await page.fill('#agent-form-duty', '整理报价并提示比价缺口');
+  await page.fill('#agent-form-prompt', '只做只读比价分析，不指定供应商，不自动外发');
+  await page.check('[data-agent-skill][value="finance.compare"]');
+  await page.check('[data-agent-skill][value="evidence.ask"]');
+  await page.click('#agent-save-submit');
+  await page.waitForSelector('[data-agent-detail-panel]');
+  const customId = await page.locator('[data-agent-detail-panel]').getAttribute('data-agent-detail-id');
+  assert.ok(customId && customId.startsWith('AG-'), '应生成自定义智能体 ID');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-agent-card]')].some((el) => el.textContent.includes('采购比价助手')));
+  // 测试夹具
+  await page.fill('#agent-test-goal', '采购合同报价对比');
+  await page.locator(`[data-agent-card][data-agent-id="${customId}"] [data-agent-test-open]`).click();
+  await page.waitForSelector('[data-agent-test-result]');
+  assert.equal(await page.locator('[data-agent-test-skill]').count(), 2);
+  assert.equal(await page.locator('[data-agent-test-skill][data-test-status="已执行"]').count(), 2);
+  // 编辑 → v2
+  await page.locator(`[data-agent-card][data-agent-id="${customId}"] [data-agent-edit]`).click();
+  await page.waitForSelector('#agent-form-name');
+  await page.fill('#agent-form-name', '采购比价助手V2');
+  await page.click('#agent-save-submit');
+  await page.waitForFunction((id) => { const el = document.querySelector(`[data-agent-card][data-agent-id="${id}"]`); return el && el.textContent.includes('采购比价助手V2') && el.textContent.includes('v2'); }, customId);
+  // 版本历史与回滚 → v3（名称回到 v1）
+  await page.locator(`[data-agent-card][data-agent-id="${customId}"] [data-agent-detail]`).click();
+  await page.waitForSelector('[data-agent-detail-panel]');
+  assert.ok(await page.locator('[data-agent-version]').count() >= 2);
+  await page.locator(`[data-agent-rollback="${customId}:1"]`).click();
+  await page.waitForFunction(() => /当前 v3/.test(document.querySelector('[data-agent-detail-panel]')?.textContent || ''));
+  assert.match(await page.locator('[data-agent-detail-panel]').innerText(), /采购比价助手/);
+
+  // 2) 长期记忆
+  await page.click('[data-agent-tab="memory"]');
+  await page.waitForSelector('[data-memory-form]');
+  await page.selectOption('#memory-category', '写作偏好');
+  await page.fill('#memory-title', '写作偏好');
+  await page.fill('#memory-content', '采购合同审查先写结论再列依据');
+  await page.click('#memory-save');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-memory-card]')].some((el) => el.textContent.includes('采购合同审查先写结论')));
+  assert.equal(await page.locator('[data-memory-card][data-memory-scope="personal"]').count(), 1);
+
+  // 3) 协同任务：总控拆解 → 执行到 L4 暂停 → 二次确认 → 完成 → 自我检查 → 反馈
+  await page.click('[data-agent-tab="runs"]');
+  await page.waitForSelector('#agent-run-goal');
+  await page.fill('#agent-run-goal', '帮我准备下周的采购项目评审会议');
+  await page.click('#agent-run-create');
+  await page.waitForSelector('[data-run-detail][data-run-status="待确认"]');
+  assert.equal(await page.locator('[data-run-step]').count(), 11);
+  await page.click('[data-run-execute]');
+  await page.waitForSelector('[data-run-detail][data-run-status="等待审批"]');
+  assert.equal(await page.locator('[data-run-step][data-step-status="已执行"]').count(), 9);
+  const l4Step = page.locator('[data-run-step][data-step-skill="outward.send"]');
+  assert.equal(await l4Step.getAttribute('data-step-status'), '待审批');
+  await l4Step.locator('[data-step-confirm]').check();
+  await l4Step.locator('[data-run-approve]').click();
+  await page.waitForSelector('[data-run-step][data-step-skill="outward.send"][data-step-status="待执行"]');
+  await page.click('[data-run-execute]');
+  await page.waitForSelector('[data-run-detail][data-run-status="已完成"]');
+  await page.waitForSelector('[data-selfcheck]');
+  assert.equal(await page.locator('[data-selfcheck]').getAttribute('data-selfcheck-passed'), 'true');
+  assert.equal(await page.locator('[data-selfcheck-check]').count(), 7);
+  const l4Text = await page.locator('[data-run-step][data-step-skill="outward.send"]').innerText();
+  assert.match(l4Text, /L4|不会自动外发|审批/);
+  await page.fill('[data-run-feedback-reason]', '缺少供应商报价对比');
+  await page.click('[data-run-feedback="rejected"]');
+  await page.waitForSelector('[data-learning-created]');
+  assert.match(await page.locator('[data-learning-created]').innerText(), /待审核/);
+  // 讨论与反向验证
+  await page.fill('#agent-discussion-subject', '审查采购合同风险');
+  await page.click('#agent-discussion-submit');
+  await page.waitForSelector('[data-discussion-result]');
+  assert.ok(await page.locator('[data-discussion-opinion]').count() >= 3);
+  assert.match(await page.locator('[data-redteam]').innerText(), /反向核验/);
+  const synth = await page.locator('[data-discussion-synthesis]').innerText();
+  assert.match(synth, /综合建议/);
+  assert.match(synth, /不构成正式决定/);
+
+  // 4) 主动工作：简报与定时任务
+  await page.click('[data-agent-tab="proactive"]');
+  await page.waitForSelector('[data-brief-load]');
+  await page.click('[data-brief-load]');
+  await page.waitForSelector('[data-brief]');
+  assert.match(await page.locator('[data-brief-text]').innerText(), /今日智能办公简报/);
+  assert.equal(await page.locator('[data-brief-section]').count(), 6);
+  const briefSections = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('[data-brief-section]')].map((el) => [el.getAttribute('data-brief-section'), Number(el.getAttribute('data-section-count'))])));
+  for (const key of ['contracts', 'rectifications', 'messages', 'budgets', 'meetings', 'devices']) assert.ok(briefSections[key] >= 1, '简报缺少 ' + key);
+  await page.click('[data-schedule-form-panel] summary');
+  await page.fill('#schedule-name', '每日简报任务');
+  await page.click('#schedule-save');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-schedule-card]')].some((el) => el.textContent.includes('每日简报任务')));
+  await page.locator('[data-schedule-card]').filter({ hasText: '每日简报任务' }).locator('[data-schedule-run]').click();
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-schedule-card]')].some((el) => el.textContent.includes('每日简报任务') && el.textContent.includes('最近：成功')));
+
+  // 5) 工作流编排：点击添加智能体 → 保存 → 运行
+  await page.click('[data-agent-tab="workflows"]');
+  await page.waitForSelector('[data-workflow-editor]');
+  await page.fill('#workflow-name', '合同审查流程');
+  await page.click('[data-wf-add="legal"]');
+  await page.click('[data-wf-add="writing"]');
+  await page.waitForFunction(() => document.querySelectorAll('[data-wf-step]').length === 2);
+  await page.click('#workflow-save');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-workflow-card]')].some((el) => el.textContent.includes('合同审查流程')));
+  await page.locator('[data-workflow-card]').filter({ hasText: '合同审查流程' }).locator('[data-workflow-run]').click();
+  await page.waitForSelector('[data-run-detail]');
+  const wfAgents = await page.evaluate(() => [...document.querySelectorAll('[data-run-step]')].map((el) => el.getAttribute('data-step-agent')));
+  assert.deepEqual(wfAgents, ['legal', 'writing']);
+  await page.click('[data-run-execute]');
+  await page.waitForSelector('[data-run-detail][data-run-status="已完成"]');
+
+  // 6) 学习与评测（员工）：员工无审核按钮；运行评测
+  await page.click('[data-agent-tab="learning"]');
+  await page.waitForSelector('[data-learning-item]');
+  assert.equal(await page.locator('[data-learning-approve]').count(), 0);
+  await page.click('[data-agent-eval-run]');
+  await page.waitForSelector('[data-agent-eval-result]');
+  assert.match(await page.locator('[data-agent-eval-accuracy]').innerText(), /100%/);
+  assert.match(await page.locator('[data-agent-eval-citations]').innerText(), /100%/);
+  assert.equal(await page.locator('[data-agent-eval-case]').count(), 9);
+  assert.equal(await page.locator('[data-edge-agent]').count(), 6);
+
+  // 7) 管理员审核发布学习建议（回归评测通过）
+  const admin = await browser.newPage();
+  admin.setDefaultTimeout(12000);
+  admin.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(admin, started.url, 'admin');
+  await admin.goto(started.url + '/#/agents?tab=learning');
+  await admin.waitForSelector('[data-learning-item]');
+  assert.ok(await admin.locator('[data-learning-item][data-learning-status="待审核"]').count() >= 1);
+  await admin.locator('[data-learning-item][data-learning-status="待审核"] [data-learning-approve]').first().click();
+  await admin.waitForFunction(() => [...document.querySelectorAll('[data-learning-item]')].some((el) => el.getAttribute('data-learning-status') === '已发布'));
+  const published = await admin.locator('[data-learning-item][data-learning-status="已发布"]').first().innerText();
+  assert.match(published, /回归评测：9\/9/);
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 智能体中心：权限隔离（机密不越界、岗位限制自定义智能体、员工不可审核学习项、企业记忆仅管理员）', { timeout: 90000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: '采购合同\n合同金额：100元', expires: '', documentHash: 'c1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 's1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const adminToken = 'sfc_session=' + encodeURIComponent(auth.login('admin', 'password123').token);
+  const aliceToken = 'sfc_session=' + encodeURIComponent(auth.login('alice', 'password123').token);
+  const apiCall = async (body, token) => {
+    const response = await fetch(started.url + '/api/agent', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: token }, body: JSON.stringify(body) });
+    return { status: response.status, data: await response.json().catch(() => ({})) };
+  };
+  const restricted = await apiCall({ action: 'agent-save', name: '管理专用助手', role: '管理', duty: '仅管理员可用', prompt: '只读分析', level: 'L1', skills: ['evidence.ask'], allowedRoles: ['管理员'] }, adminToken);
+  assert.equal(restricted.status, 200, JSON.stringify(restricted.data));
+  const restrictedId = restricted.data.agent.id;
+  // 为员工侧学习列表准备一条待审核建议（仅管理员可显示审核按钮）
+  const runCreated = await apiCall({ action: 'run-create', goal: '整理本周业务情况' }, aliceToken);
+  assert.equal(runCreated.status, 200);
+  const runId = runCreated.data.run.id;
+  const exec = await apiCall({ action: 'run-execute', runId }, aliceToken);
+  assert.equal(exec.status, 200);
+  assert.equal(exec.data.run.status, '已完成');
+  const fb = await apiCall({ action: 'run-feedback', runId, verdict: 'rejected', reason: '缺少依据' }, aliceToken);
+  assert.equal(fb.status, 200);
+
+  const browser = await launch(t);
+  const alice = await browser.newPage();
+  alice.setDefaultTimeout(10000);
+  const errors = [];
+  alice.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(alice, started.url, 'alice');
+  await alice.goto(started.url + '/#/agents');
+  await alice.waitForSelector('[data-agent-card]');
+  // 岗位限制：卡片提示不可用；调用测试被 403
+  const restrictedCard = alice.locator(`[data-agent-card][data-agent-id="${restrictedId}"]`);
+  await restrictedCard.waitFor();
+  assert.match(await restrictedCard.innerText(), /当前岗位不可用/);
+  const deniedTest = await apiCall({ action: 'agent-test', id: restrictedId, goal: '测试' }, aliceToken);
+  assert.equal(deniedTest.status, 403);
+  assert.match(JSON.stringify(deniedTest.data), /无权使用/);
+  // 机密不越界：测试知识智能体不泄露机密正文
+  await alice.fill('#agent-test-goal', '涉密底价测算');
+  await alice.locator('[data-agent-card][data-agent-id="knowledge"] [data-agent-test-open]').click();
+  await alice.waitForSelector('[data-agent-test-result]');
+  assert.ok(!(await alice.locator('[data-agent-test-result]').innerText()).includes('123 万'), '智能体测试不应泄露机密');
+  // 员工不能保存企业记忆
+  const entMemory = await apiCall({ action: 'memory-save', scope: 'enterprise', category: '制度流程', title: '企业记忆', content: 'x' }, aliceToken);
+  assert.equal(entMemory.status, 403);
+  // 学习列表：员工看不到审核按钮
+  await alice.click('[data-agent-tab="learning"]');
+  await alice.waitForSelector('[data-learning-item][data-learning-status="待审核"]');
+  assert.equal(await alice.locator('[data-learning-approve]').count(), 0);
+  assert.equal(await alice.locator('[data-learning-reject]').count(), 0);
+
+  const admin = await browser.newPage();
+  admin.setDefaultTimeout(10000);
+  admin.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(admin, started.url, 'admin');
+  await admin.goto(started.url + '/#/agents?tab=learning');
+  await admin.waitForSelector('[data-learning-item][data-learning-status="待审核"]');
+  assert.ok(await admin.locator('[data-learning-item][data-learning-status="待审核"] [data-learning-approve]').count() >= 1);
+  // 管理员可测试受限智能体（管理员不受岗位限制）
+  const adminTest = await apiCall({ action: 'agent-test', id: restrictedId, goal: '测试' }, adminToken);
+  assert.equal(adminTest.status, 200);
+  // 管理员可见机密上下文（用于验证智能体上下文过滤仅管理员放开）
+  const adminCtx = await apiCall({ action: 'agent-test', id: 'orchestrator', goal: '涉密底价测算' }, adminToken);
+  assert.equal(adminCtx.status, 200);
+  assert.ok(adminCtx.data.results.some((r) => /123 万/.test(r.text || r.summary || '')), '管理员可访问机密文档：' + JSON.stringify(adminCtx.data.results).slice(0, 400));
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});

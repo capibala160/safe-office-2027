@@ -1212,6 +1212,12 @@ function createConsoleServer({
         const result = await require('./src/intel-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
         return sendJson(res, 200, { ok: true, ...result });
       }
+      if (pathname === '/api/agent' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '智能体中心');
+        const input = await readJson(req, 2 * 1024 * 1024);
+        const result = await require('./src/agent-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
         const context = userContext(req);
@@ -2565,6 +2571,15 @@ async function startServer({
         require('./src/comm-center.cjs').prepare(instance.store.db);
         require('./src/decision-center.cjs').prepare(instance.store.db);
         require('./src/intel-center.cjs').prepare(instance.store.db);
+        require('./src/agent-center.cjs').prepare(instance.store.db);
+        const agentCenterModule = require('./src/agent-center.cjs');
+        const agentTimer = setInterval(() => {
+          try {
+            agentCenterModule.dispatch(instance, auth, ConsoleError, commNotifierConfig).catch(() => console.warn('智能体自主任务调度暂时不可用'));
+          } catch { console.warn('智能体自主任务调度暂时不可用'); }
+        }, 60000);
+        agentTimer.unref();
+        server.once('close', () => clearInterval(agentTimer));
         const meetingCenter = require('./src/meeting-center.cjs');
         meetingCenter.prepare(instance.store.db);
         const meetingTimer = setInterval(() => {
