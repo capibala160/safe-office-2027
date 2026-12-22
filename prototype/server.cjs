@@ -1206,6 +1206,12 @@ function createConsoleServer({
         const result = await require('./src/comm-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
         return sendJson(res, 200, { ok: true, ...result });
       }
+      if (pathname === '/api/intel' && method === 'POST') {
+        requireRole(req, ROLE_STAFF, '智能中枢');
+        const input = await readJson(req, 1024 * 1024);
+        const result = await require('./src/intel-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
+        return sendJson(res, 200, { ok: true, ...result });
+      }
       if (pathname === '/api/writing/workbench' && ['GET', 'POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '审查工作台');
         const context = userContext(req);
@@ -1314,7 +1320,12 @@ function createConsoleServer({
           const directory = new Map((auth?.listUsers?.() || []).filter((/** @type {any} */ u) => u && !u.disabled).map((/** @type {any} */ u) => [u.username, { ...u, displayName: u.displayName || u.username }]));
           commPending = commCenter.buildInbox(service, { actor: actor, role: req.user?.role || '' }, db, directory, today).counts.total;
         } catch { commPending = 0; }
-        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total, monitorAlerts, commPending });
+        let intelAlerts = 0;
+        try {
+          require('./src/intel-center.cjs').prepare(db);
+          intelAlerts = Number(/** @type {any} */ (db.prepare("SELECT COUNT(*) AS n FROM intel_alerts WHERE actor=? AND status='待确认'").get(actor)).n || 0);
+        } catch { intelAlerts = 0; }
+        return sendJson(res, 200, { ok: true, pending: pending.total + approvals.length - expired, expired, unread: messages.total, monitorAlerts, commPending, intelAlerts });
       }
       if (pathname === '/api/writing/seen' && ['GET','POST'].includes(method)) {
         requireRole(req, ROLE_STAFF, '消息中心');
@@ -2553,6 +2564,7 @@ async function startServer({
         localChecks.prepare(instance.store.db);
         require('./src/comm-center.cjs').prepare(instance.store.db);
         require('./src/decision-center.cjs').prepare(instance.store.db);
+        require('./src/intel-center.cjs').prepare(instance.store.db);
         const meetingCenter = require('./src/meeting-center.cjs');
         meetingCenter.prepare(instance.store.db);
         const meetingTimer = setInterval(() => {

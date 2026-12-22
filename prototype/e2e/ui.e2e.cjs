@@ -3374,3 +3374,250 @@ test('UI 协同通信中心：统一消息、业务会话关联决策、通知�
   assert.equal(await page.locator('[data-comm-purge-expired]').count(), 0);
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
 });
+
+// ---------- v0.86 智能中枢 ----------
+test('UI 智能中枢：上下文、证据链问答、多智能体、反馈、主动助手确认、任务规划授权执行、偏好与质量评测', { timeout: 180000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'bob', role: '员工', displayName: '李娜', department: '财务部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const commNotifier = { pushNotify: async () => true, emailNotify: async () => ({ ok: true }), smsNotify: async () => ({ ok: true }) };
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, commNotifier });
+  t.after(() => started.close());
+  const dayOffset = (days) => new Date(Date.now() + 28800000 + days * 86400000).toISOString().slice(0, 10);
+  const cnDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${y}年${m}月${d}日`; };
+  const delivery = dayOffset(2);
+  const contractBody = ['采购合同', '甲方：成都甲科技有限公司', '乙方：四川乙仪器有限公司', '合同金额：500000元', '预算金额：400000元', '付款条件：合同签订后支付全部货款。', `交付日期：${cnDate(delivery)}`, '联系电话：13800138000', '乙方不承担任何责任。'].join('\n');
+  const standardBody = ['采购管理办法', '第十条 采购金额超过预算的，应当提交预算调整审批。', '第十一条 付款应当以验收合格并取得合规发票为前提。'].join('\n');
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: contractBody, expires: dayOffset(300), documentHash: 'contract-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-standard', { id: 'd-standard', title: '采购管理办法', level: '公开', body: standardBody, expires: '2027-12-31', documentHash: 'std-digest', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 'secret-v1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const db = started.service.store.db;
+  const now = new Date().toISOString();
+  db.prepare('INSERT INTO office_standards(doc,digest,category,expires,revision,editor,effective,authority) VALUES (?,?,?,?,?,?,?,?)')
+    .run('d-standard', 'std-digest', '制度', '2027-12-31', 3, 'admin', '2026-01-01', '公司制度');
+  db.prepare('INSERT INTO review_obligations(check_id,actor,series,title,kind,due,quote,line,done,notified_day,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('chk-1', 'alice', 'd-contract', '采购合同', '付款', dayOffset(-1), '付款条件：合同签订后支付全部货款。', 6, 0, '', now, now);
+  db.prepare('INSERT INTO monitor_zones(id,name,kind,level,notice,retention_days,scene_zone,audio_allowed,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run('z1', '机房', '机房', '内部', '监控告知', 30, '', 0, now, now);
+  db.prepare('INSERT INTO monitor_grants(zone_id,subject_type,subject,can_live,can_playback,can_download,granted_by,created) VALUES (?,?,?,?,?,?,?,?)')
+    .run('z1', 'user', 'alice', 1, 1, 0, 'admin', now);
+  db.prepare('INSERT INTO monitor_events(id,camera_id,camera_name,zone_id,type,level,title,description,confidence,source,bbox,snapshot_sha,occurred_at,status,related_standards,case_id,retention_days,created_by,created,updated,confirmed_by,confirmed_at,closed_at,close_note,ignored_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('ev-1', '', '', 'z1', '烟雾', '一般', '机房烟雾告警', '烟感触发', 0.9, 'manual', '[]', '', now, '已派发', '[]', '', 30, 'admin', now, now, '', '', '', '', '');
+  db.prepare('INSERT INTO monitor_rectifications(id,event_id,title,assignee,due,status,note,created_by,created,updated,done_at,recheck_by,recheck_at,recheck_note,notified_day,remind_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('r-1', 'ev-1', '更换机房烟感', 'alice', dayOffset(-1), '待整改', '', 'admin', now, now, '', '', '', '', '', 0);
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(page, started.url, 'alice');
+  await page.goto(started.url + '/#/intel');
+  await page.waitForSelector('[data-intel-page]');
+  await page.waitForFunction(() => /待确认提醒/.test(document.querySelector('[data-intel-stats]')?.textContent || ''));
+
+  // 1) 业务上下文（按权限）
+  await page.click('[data-intel-context]');
+  await page.waitForSelector('[data-intel-context-panel]');
+  const contextText = await page.locator('[data-intel-context-panel]').innerText();
+  assert.match(contextText, /采购合同/);
+  assert.match(contextText, /采购管理办法/);
+  assert.ok(!contextText.includes('涉密底价测算'), '上下文不应包含机密文档');
+  assert.ok(!contextText.includes('123 万'));
+
+  // 2) 证据链问答
+  await page.fill('#intel-question', '采购合同的预算金额和合同金额有没有超预算，依据什么制度？');
+  await page.click('#intel-ask-submit');
+  await page.waitForSelector('[data-intel-answer]');
+  await page.waitForFunction(() => /预算金额/.test(document.querySelector('[data-answer-summary]')?.textContent || '') || /超预算/.test(document.querySelector('[data-answer-summary]')?.textContent || ''));
+  assert.match(await page.locator('[data-answer-summary]').innerText(), /超预算|100000/);
+  const factsText = await page.locator('[data-answer-facts]').innerText();
+  assert.match(factsText, /预算金额/);
+  assert.match(factsText, /第 5 行/);
+  const policyText = await page.locator('[data-answer-policies]').innerText();
+  assert.match(policyText, /采购管理办法/);
+  assert.match(policyText, /v3/);
+  assert.match(policyText, /2026-01-01/);
+  assert.match(policyText, /第 2 行/);
+  const overItem = page.locator('[data-answer-inference][data-inference-rule="budget.overspend"]').first();
+  await overItem.waitFor();
+  assert.match(await overItem.innerText(), /100000/);
+  assert.match(await page.locator('[data-answer-toVerify]').innerText(), /待核实/);
+
+  // 3) 反馈学习（驳回）
+  await overItem.locator('[data-feedback-reason]').fill('已补充预算调整审批');
+  await overItem.locator('[data-intel-feedback][data-verdict="rejected"]').click();
+  await page.waitForFunction(() => /已反馈：驳回/.test(document.querySelector('[data-answer-inference][data-inference-rule="budget.overspend"]')?.textContent || ''));
+
+  // 4) 多智能体分工
+  await page.check('#intel-agents');
+  await page.fill('#intel-question', '请从法务、财务、合规、信息安全角度审查采购合同风险');
+  await page.click('#intel-ask-submit');
+  await page.waitForSelector('[data-answer-agents]');
+  assert.equal(await page.locator('[data-agent-role]').count(), 4);
+  const agentText = await page.locator('[data-answer-agents]').innerText();
+  assert.match(agentText, /法务/); assert.match(agentText, /财务/); assert.match(agentText, /合规/); assert.match(agentText, /信息安全/);
+  assert.ok(await page.locator('[data-agent-consensus]').count() === 1 && await page.locator('[data-agent-disputes]').count() === 1);
+  assert.match(agentText, /13800138000|缺失|付款/);
+
+  // 5) 不确定性追问（涉密问题不泄露）
+  await page.uncheck('#intel-agents');
+  await page.fill('#intel-question', '涉密底价测算的底价是多少？');
+  await page.click('#intel-ask-submit');
+  await page.waitForSelector('[data-answer-followups]');
+  assert.match(await page.locator('[data-answer-summary]').innerText(), /信息不足/);
+  const secretFacts = await page.locator('[data-answer-facts]').innerText();
+  assert.ok(!secretFacts.includes('123 万'));
+  assert.match(secretFacts, /暂无可回溯/);
+
+  // 6) 主动助手：扫描、确认并通知、忽略
+  await page.click('[data-intel-tab="alerts"]');
+  await page.waitForSelector('[data-intel-scan]');
+  await page.click('[data-intel-scan]');
+  await page.waitForSelector('[data-alert-card]');
+  const alertRules = await page.evaluate(() => [...document.querySelectorAll('[data-alert-card]')].map((el) => el.getAttribute('data-alert-rule')));
+  for (const rule of ['budget.overspend', 'obligation.due', 'rectification.overdue']) assert.ok(alertRules.includes(rule), '缺少提醒 ' + rule + '：' + alertRules.join(','));
+  const budgetCard = page.locator('[data-alert-card][data-alert-rule="budget.overspend"]').first();
+  await budgetCard.locator('[data-alert-assignee]').selectOption('bob');
+  await budgetCard.locator('[data-alert-confirm]').click();
+  await page.waitForFunction(() => document.querySelector('[data-alert-card][data-alert-rule="budget.overspend"]')?.getAttribute('data-alert-status') === '已确认');
+  const obligationCard = page.locator('[data-alert-card][data-alert-rule="obligation.due"]').first();
+  await obligationCard.locator('[data-alert-ignore]').click();
+  await page.waitForFunction(() => document.querySelector('[data-alert-card][data-alert-rule="obligation.due"]')?.getAttribute('data-alert-status') === '已忽略');
+  const alertText = await page.locator('[data-alert-list]').innerText();
+  assert.match(alertText, /预算超支/);
+  assert.match(alertText, /处理建议/);
+  assert.match(alertText, /原文事实/);
+
+  // 7) 任务规划：逐步授权、未授权拦截、高风险二次确认、结果可复核
+  await page.click('[data-intel-tab="plans"]');
+  await page.waitForSelector('#intel-plan-goal');
+  await page.fill('#intel-plan-goal', '准备项目评审材料');
+  await page.click('#intel-plan-create');
+  await page.waitForSelector('[data-plan-detail]');
+  const steps = page.locator('[data-plan-step]');
+  assert.ok(await steps.count() >= 4);
+  assert.equal(await page.locator('[data-plan-step][data-step-status="待授权"]').count(), await steps.count());
+  const firstStep = steps.first();
+  await firstStep.locator('[data-step-authorize]').click();
+  await page.waitForFunction(() => document.querySelector('[data-plan-step]')?.getAttribute('data-step-status') === '已授权');
+  await page.locator('[data-plan-step]').first().locator('[data-step-execute]').click();
+  await page.waitForFunction(() => document.querySelector('[data-plan-step]')?.getAttribute('data-step-status') === '已执行');
+  assert.match(await page.locator('[data-plan-step]').first().locator('[data-step-result]').innerText(), /业务上下文|文档/);
+  const highStep = page.locator('[data-plan-step][data-step-risk="高"]').first();
+  await highStep.locator('[data-step-authorize]').click();
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('[data-plan-step][data-step-risk="高"]').first().getAttribute('data-step-status'), '待授权');
+  await page.locator('[data-plan-step][data-step-risk="高"]').first().locator('[data-step-confirm]').check();
+  await page.locator('[data-plan-step][data-step-risk="高"]').first().locator('[data-step-authorize]').click();
+  await page.waitForFunction(() => document.querySelector('[data-plan-step][data-step-risk="高"]')?.getAttribute('data-step-status') === '已授权');
+  await page.locator('[data-plan-step][data-step-risk="高"]').first().locator('[data-step-execute]').click();
+  await page.waitForFunction(() => document.querySelector('[data-plan-step][data-step-risk="高"]')?.getAttribute('data-step-status') === '已执行');
+  assert.match(await page.locator('[data-plan-step][data-step-risk="高"]').first().locator('[data-step-result]').innerText(), /不构成正式决定|决策支持/);
+
+  // 8) 企业偏好
+  await page.click('[data-intel-tab="prefs"]');
+  await page.waitForSelector('[data-prefs-form]');
+  assert.equal(await page.locator('#intel-pref-scope').count(), 0, '普通员工不应看到部门偏好范围');
+  await page.selectOption('#intel-pref-style', '要点清单');
+  await page.selectOption('#intel-pref-detail', '简要');
+  await page.selectOption('#intel-pref-template', '项目评审');
+  await page.click('#intel-prefs-save');
+  await page.waitForFunction(() => /当前偏好模板：项目评审/.test(document.querySelector('[data-intel-stats]')?.textContent || ''));
+
+  // 9) 持续质量评测
+  await page.click('[data-intel-tab="eval"]');
+  await page.waitForSelector('[data-intel-eval-run]');
+  await page.click('[data-intel-eval-run]');
+  await page.waitForSelector('[data-eval-result]');
+  assert.match(await page.locator('[data-eval-accuracy]').innerText(), /100%/);
+  assert.match(await page.locator('[data-eval-citations]').innerText(), /100%/);
+  assert.match(await page.locator('[data-eval-fp]').innerText(), /^0/);
+  assert.equal(await page.locator('[data-eval-case]').count(), 9);
+  assert.equal(await page.locator('[data-eval-case][data-eval-passed="true"]').count(), 9);
+  assert.equal(await page.locator('[data-eval-history] tbody tr').count(), 1);
+  assert.match(await page.locator('[data-feedback-summary]').innerText(), /驳回 1/);
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 智能中枢：机密不越界、部门默认偏好与个人偏好隔离', { timeout: 90000 }, async (t) => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: [
+    { username: 'alice', role: '员工', displayName: '张伟', department: '采购部', salt, hash },
+    { username: 'admin', role: '管理员', displayName: '管理员', department: '管理部', salt, hash },
+  ] });
+  const started = await startServer({ port: 0, auth, allowVirtualConfirm: true });
+  t.after(() => started.close());
+  const docs = new Map([
+    ['d-contract', { id: 'd-contract', title: '采购合同', level: '公开', body: '采购合同\n合同金额：100元', expires: '', documentHash: 'c1', owner: null, deleted: false, tainted: false, type: 'document' }],
+    ['d-secret', { id: 'd-secret', title: '涉密底价测算', level: '机密', body: '涉密底价：底价 123 万元，不得外传。', expires: '', documentHash: 's1', owner: null, deleted: false, tainted: false, type: 'document' }],
+  ]);
+  started.service.listDocuments = () => [...docs.values()].map((doc) => ({ ...doc, status: 'available' }));
+  started.service.getDocument = (id, ctx = {}) => {
+    const doc = docs.get(id);
+    if (!doc) throw Object.assign(new Error('NOT_FOUND'), { code: 'NOT_FOUND' });
+    if (doc.level === '机密' && ctx.role !== '管理员') throw Object.assign(new Error('FORBIDDEN'), { code: 'FORBIDDEN' });
+    return doc;
+  };
+  const browser = await launch(t);
+  const alice = await browser.newPage();
+  alice.setDefaultTimeout(10000);
+  const errors = [];
+  alice.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(alice, started.url, 'alice');
+  await alice.goto(started.url + '/#/intel');
+  await alice.waitForSelector('[data-intel-page]');
+  await alice.fill('#intel-question', '涉密底价测算的底价是多少？');
+  await alice.click('#intel-ask-submit');
+  await alice.waitForSelector('[data-answer-followups]');
+  assert.match(await alice.locator('[data-answer-summary]').innerText(), /信息不足/);
+  assert.match(await alice.locator('[data-answer-facts]').innerText(), /暂无可回溯/);
+  const pageText = await alice.locator('[data-intel-page]').innerText();
+  assert.ok(!pageText.includes('123 万'), '员工页面不应出现机密正文');
+  await alice.click('[data-intel-tab="prefs"]');
+  await alice.waitForSelector('[data-prefs-form]');
+  assert.equal(await alice.locator('#intel-pref-scope').count(), 0);
+
+  const admin = await browser.newPage();
+  admin.setDefaultTimeout(10000);
+  admin.on('pageerror', (err) => errors.push(String(err)));
+  await loginAs(admin, started.url, 'admin');
+  await admin.goto(started.url + '/#/intel');
+  await admin.waitForSelector('[data-intel-page]');
+  await admin.click('[data-intel-tab="prefs"]');
+  await admin.waitForSelector('#intel-pref-scope');
+  await admin.selectOption('#intel-pref-scope', 'department');
+  await admin.selectOption('#intel-pref-department', '采购部');
+  await admin.selectOption('#intel-pref-template', '会议纪要');
+  await admin.selectOption('#intel-pref-detail', '详细');
+  await admin.click('#intel-prefs-save');
+  let effective = null;
+  for (let i = 0; i < 20; i += 1) {
+    effective = await alice.evaluate(async () => {
+      const response = await fetch('/api/intel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'preferences-get' }) });
+      return (await response.json()).effective;
+    });
+    if (effective && effective.template === '会议纪要') break;
+    await alice.waitForTimeout(200);
+  }
+  assert.equal(effective.template, '会议纪要');
+  assert.equal(effective.detailLevel, '详细');
+  // 管理员上下文可见机密（仅管理员）
+  const adminCtx = await admin.evaluate(async () => {
+    const response = await fetch('/api/intel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'context' }) });
+    return (await response.json()).context;
+  });
+  assert.ok(adminCtx.objects.documents.some((d) => d.title === '涉密底价测算'));
+  assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
