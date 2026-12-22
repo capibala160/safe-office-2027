@@ -2630,6 +2630,46 @@ async function launchWithFakeMedia(t) {
   return browser;
 }
 
+// 带模拟媒体权限的上下文：视频轨道用离屏画布生成（无头模式下 Edge 的假摄像头偶发卡住 5 秒后自行结束，
+// 导致轨道提前 ended、MediaRecorder 启动失败）；音频仍走浏览器假麦克风。
+async function newFakeMediaContext(browser) {
+  const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
+  await context.addInitScript(() => {
+    const md = navigator.mediaDevices;
+    if (!md || !md.getUserMedia) return;
+    const original = md.getUserMedia.bind(md);
+    md.getUserMedia = async (constraints = {}) => {
+      if (!constraints || !constraints.video) return original(constraints);
+      const canvas = document.createElement('canvas');
+      canvas.width = 640; canvas.height = 480;
+      canvas.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;';
+      (document.body || document.documentElement).appendChild(canvas);
+      const ctx = canvas.getContext('2d');
+      let frame = 0;
+      const draw = () => {
+        frame++;
+        ctx.fillStyle = '#0b3d2e'; ctx.fillRect(0, 0, 640, 480);
+        ctx.fillStyle = '#e8f5e9'; ctx.fillRect((frame * 7) % 560, (frame * 3) % 400, 80, 60);
+        ctx.fillStyle = '#ffd54f'; ctx.font = '28px sans-serif'; ctx.fillText('SIM ' + frame, 24, 48);
+      };
+      draw();
+      const timer = setInterval(draw, 50);
+      const videoStream = canvas.captureStream(20);
+      const tracks = [...videoStream.getVideoTracks()];
+      for (const track of videoStream.getVideoTracks()) {
+        const stop = track.stop.bind(track);
+        try { Object.defineProperty(track, 'stop', { value: () => { clearInterval(timer); stop(); }, configurable: true }); } catch { /* 无法覆盖时保留定时绘制 */ }
+      }
+      if (constraints.audio) {
+        const audioStream = await original(typeof constraints.audio === 'object' ? { audio: constraints.audio } : { audio: true });
+        tracks.push(...audioStream.getAudioTracks());
+      }
+      return new MediaStream(tracks);
+    };
+  });
+  return context;
+}
+
 test('UI 会议中心：真实 MediaRecorder 录音/录像（模拟设备）与 WS63 实体按键联动', { timeout: 120000 }, async (t) => {
   const { salt, hash } = hashPassword('password123');
   const auth = new AuthService({ users: [
@@ -2647,7 +2687,7 @@ test('UI 会议中心：真实 MediaRecorder 录音/录像（模拟设备）与 
   const started = await startServer({ port: 0, auth, allowVirtualConfirm: true, meetingDevice: fakeDevice });
   t.after(() => started.close());
   const browser = await launchWithFakeMedia(t);
-  const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
+  const context = await newFakeMediaContext(browser);
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   const errors = [];
@@ -2736,8 +2776,8 @@ test('UI 会议中心：多人视频会议（WebRTC 模拟设备）与手机扫�
   // 两个参与者各用一个浏览器实例：无头 Chromium 会节流后台标签页的模拟摄像头帧
   const browserA = await launchWithFakeMedia(t);
   const browserB = await launchWithFakeMedia(t);
-  const ctxA = await browserA.newContext({ permissions: ['microphone', 'camera'] });
-  const ctxB = await browserB.newContext({ permissions: ['microphone', 'camera'] });
+  const ctxA = await newFakeMediaContext(browserA);
+  const ctxB = await newFakeMediaContext(browserB);
   const pageA = await ctxA.newPage();
   const pageB = await ctxB.newPage();
   pageA.setDefaultTimeout(10000);
@@ -2879,7 +2919,7 @@ test('UI 监控中心：区域/摄像头接入、实时预览（模拟摄像头�
   const started = await startServer({ port: 0, auth, monitorDevice: fakeDevice, monitorDetector: fakeDetector, monitorNotifier: { pushNotify: async () => true, emailNotify: async () => ({ ok: true, target: 'safety@example.com', message: '已发送' }) } });
   t.after(() => started.close());
   const browser = await launchWithFakeMedia(t);
-  const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
+  const context = await newFakeMediaContext(browser);
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
   const errors = [];

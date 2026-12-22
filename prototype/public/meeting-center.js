@@ -267,10 +267,53 @@ window.meetingCenter = async function meetingCenter(root) {
     await api('recording-chunk', { recordingId, seq, data: base64 });
   }
 
+  function recorderMimeCandidates(kind) {
+    if (!window.MediaRecorder) return [];
+    // 优先 VP8：部分环境下 VP9 编码器初始化缓慢，会拖到停止时才触发 start 并产出空文件
+    const list = kind === 'audio' ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'] : ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'];
+    const supported = list.filter((item) => window.MediaRecorder.isTypeSupported(item));
+    return supported.length ? supported : [''];
+  }
+
   function pickRecorderMime(kind) {
-    if (!window.MediaRecorder) return '';
-    const list = kind === 'audio' ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'] : ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
-    return list.find((item) => window.MediaRecorder.isTypeSupported(item)) || '';
+    return recorderMimeCandidates(kind)[0] || '';
+  }
+
+  // 启动并等待 MediaRecorder 的 start 事件；启动抛错或迟迟不触发时换编码/重试
+  async function openStartedRecorder(stream, kind, onData) {
+    const candidates = recorderMimeCandidates(kind);
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const mimeType = candidates[Math.min(attempt, candidates.length - 1)];
+      let recorder;
+      try {
+        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      recorder.ondataavailable = onData;
+      let timer = null;
+      const started = new Promise((resolve, reject) => {
+        recorder.addEventListener('start', () => { clearTimeout(timer); resolve(); }, { once: true });
+        recorder.addEventListener('error', (event) => { clearTimeout(timer); reject((event && event.error) || new Error('MediaRecorder 启动失败')); }, { once: true });
+        timer = setTimeout(() => reject(new Error('MediaRecorder 启动超时')), 2500);
+      });
+      try {
+        recorder.start(2000);
+        await started;
+        return recorder;
+      } catch (error) {
+        lastError = error;
+        clearTimeout(timer);
+        started.catch(() => { /* 已同步失败，忽略未决 Promise */ });
+        recorder.ondataavailable = null;
+        try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    }
+    throw lastError || new Error('无法启动录制');
   }
 
   async function startNativeRecording(kind, resume) {
@@ -298,20 +341,25 @@ window.meetingCenter = async function meetingCenter(root) {
       recording = started.recording;
       applyDetail(started);
     }
-    const mimeType = pickRecorderMime(kind);
-    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-    const rec = { recordingId: recording.id, kind, stream, recorder, seq: resume ? Number(resume.chunks?.nextSeq || 0) : 0, pending: Promise.resolve(), error: '', startedAt: Date.now(), pausedMs: 0, pauseStarted: 0 };
-    recorder.ondataavailable = (event) => {
-      if (!event.data || !event.data.size) return;
-      const blob = event.data;
-      const seq = rec.seq++;
-      rec.pending = rec.pending.then(async () => {
-        try { await uploadBlobChunk(rec.recordingId, seq, blob); } catch (error) { rec.error = error.message; }
+    const rec = { recordingId: recording.id, kind, stream, recorder: null, seq: resume ? Number(resume.chunks?.nextSeq || 0) : 0, pending: Promise.resolve(), error: '', startedAt: Date.now(), pausedMs: 0, pauseStarted: 0 };
+    let recorder;
+    try {
+      recorder = await openStartedRecorder(stream, kind, (event) => {
+        if (!event.data || !event.data.size) return;
+        const blob = event.data;
+        const seq = rec.seq++;
+        rec.pending = rec.pending.then(async () => {
+          try { await uploadBlobChunk(rec.recordingId, seq, blob); } catch (error) { rec.error = error.message; }
+        });
       });
-    };
+    } catch (error) {
+      for (const track of stream.getTracks()) { try { track.stop(); } catch { /* ignore */ } }
+      if (!resume) { try { await api('recording-abort', { recordingId: recording.id }); applyDetail(await api('detail', { id: meeting.id })); } catch { /* ignore */ } }
+      throw error;
+    }
+    rec.recorder = recorder;
     const tracks = kind === 'screen' ? stream.getVideoTracks() : [];
     for (const track of tracks) track.addEventListener('ended', () => { if (state.localRec && state.localRec.recordingId === rec.recordingId) stopNativeRecording(true).catch((error) => toast(error.message, 'error')); });
-    recorder.start(2000);
     state.localRec = rec;
     renderDetail();
     toast(resume ? '已继续录制，分片将续传到原录制' : '开始' + (kind === 'audio' ? '录音' : kind === 'video' ? '录像' : '录屏') + '，分片每 2 秒上传保存', 'ok');

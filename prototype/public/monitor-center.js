@@ -158,31 +158,62 @@ window.monitorCenter = async function monitorCenter(root) {
       renderAll();
     } catch (err) { toast(err.message || String(err), 'error'); renderBody(); }
   }
+  // 启动并等待 MediaRecorder 的 start 事件；偶发启动失败或迟迟不触发时重试
+  async function openMonitorRecorder(stream, onData) {
+    const list = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
+    const supported = list.filter((type) => MediaRecorder.isTypeSupported(type));
+    const candidates = supported.length ? supported : [''];
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const mime = candidates[Math.min(attempt, candidates.length - 1)];
+      let recorder;
+      try { recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+      catch (error) { lastError = error; await new Promise((resolve) => setTimeout(resolve, 150)); continue; }
+      recorder.ondataavailable = onData;
+      let timer = null;
+      const started = new Promise((resolve, reject) => {
+        recorder.addEventListener('start', () => { clearTimeout(timer); resolve(); }, { once: true });
+        recorder.addEventListener('error', (event) => { clearTimeout(timer); reject((event && event.error) || new Error('MediaRecorder 启动失败')); }, { once: true });
+        timer = setTimeout(() => reject(new Error('MediaRecorder 启动超时')), 2500);
+      });
+      try { recorder.start(2000); await started; return recorder; }
+      catch (error) {
+        lastError = error;
+        clearTimeout(timer);
+        started.catch(() => { /* 已同步失败，忽略未决 Promise */ });
+        recorder.ondataavailable = null;
+        try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    }
+    throw lastError || new Error('无法启动录像');
+  }
   async function startRecording(cameraId) {
     if (state.recorder) { toast('已有进行中的录像，请先结束', 'error'); return; }
     if (!state.liveStreams.has(cameraId)) { toast('请先开启实时预览再录像', 'error'); return; }
     if (typeof window.MediaRecorder !== 'function') { toast('当前浏览器不支持 MediaRecorder 录像', 'error'); return; }
     if (state.busy) return; state.busy = true;
+    let recId = '';
     try {
       const entry = state.liveStreams.get(cameraId);
       const started = await api('record-start', { cameraId, kind: 'manual', mime: 'video/webm' });
-      const recId = started.recording.id;
-      const mime = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type)) || '';
+      recId = started.recording.id;
       const holder = { uploading: Promise.resolve(), seq: 0 };
-      const recorder = new MediaRecorder(entry.stream, mime ? { mimeType: mime } : undefined);
-      recorder.ondataavailable = (event) => {
+      const recorder = await openMonitorRecorder(entry.stream, (event) => {
         if (!event.data || !event.data.size) return;
         const blob = event.data; const seq = holder.seq++;
         holder.uploading = holder.uploading.then(async () => {
           const buffer = await blob.arrayBuffer();
           await api('record-chunk', { recordingId: recId, seq, data: arrayBufferToBase64(buffer) });
         }).catch((err) => { toast('录像分片上传失败：' + (err.message || err), 'error'); });
-      };
-      recorder.start(2000);
+      });
       state.recorder = { cameraId, recId, recorder, startedAt: Date.now(), holder };
       setTileState(cameraId, '● 录像中（加密分片上传）…');
       renderBody();
-    } catch (err) { toast(err.message || String(err), 'error'); }
+    } catch (err) {
+      if (recId) { try { await api('record-discard', { recordingId: recId }); } catch { /* ignore */ } }
+      toast(err.message || String(err), 'error');
+    }
     finally { state.busy = false; }
   }
   async function stopRecording() {
