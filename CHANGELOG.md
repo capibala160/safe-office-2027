@@ -5,6 +5,16 @@
 
 ## 版本记录
 
+- **v0.89.0 工作区改版与智能工作台（2026-12-26）**。界面与工作台改版：全新侧栏与对话式首页（任务场景、项目记忆、常用入口），并补齐工作台与模型规划能力（详见 [docs/149](docs/149-工作区改版与智能工作台-2026-12-26.md)）：
+  - **工作区外壳**（`public/workspace.js`、`workspace.css`、`index.html`、`app.js`）：侧栏 SVG 图标与分组、导航搜索、侧栏独立滚动、移动端抽屉导航与遮罩、工作区设置与安全概览入口；移除顶栏演示控制条与侧栏「五道闸」挂件；新增登录页背景 `/valley.png`。
+  - **对话式工作台**（`public/views.js`）：首页「今天想完成什么？」输入框 + 发送对话/开始任务；任务场景（对话与常规任务 / 协作·本地规划 / 自主·模型规划 / 双模型竞争 / 公文起草与复核 / 决策分析 / 监控异常处置）；项目记忆选择与管理入口；今日简报区、常用功能入口（智能写作 / 文档审查 / 会议中心 / 决策支持）、待处理审批与近 7 天任务直达；任务卡（下一步 / 失败数 / 跟进记录）与协作任务成果区。
+  - **智能工作台与智能体中心**（`src/agent-center.cjs`、`public/agent-center.js`）：每日巡检 `dailyReview` / `workday`（今日简报、并发去重、自动会审交接、跟进记录、审批停止）；跟进记录 `run-note`（仅任务创建人，1–500 字）、我的任务 `my-tasks`、后台执行 `run-background`、编排 `my-recent`；项目记忆 `case-memory`（按案卷编号与当前权限归集邮件、审批与已确认会议，撤销共享即时移除）与 BGE 本地记忆检索 `searchMemory`；工作流保存/检查 `workflow-save` / `workflow-check`。
+  - **模型规划与双模型比选**（`src/agent-planning.cjs`）：模型只选择技能标识（白名单）与公开目标，参数与策略留在服务端，执行前重新核对授权记忆；`planning.consult` 双模型比选（覆盖与依赖排序，单方失效保留可执行方案）。
+  - **邮件影响预演**：`previewCommand` 返回 `mailImpact`（涉及地址与可用资料编号），两次预检对比显示新增/移除的地址与资料编号；`src/project-mail.cjs` 邮件全文定位与跨项目金额核对。
+  - **离线评测**：`eval/business.cjs`（企业标注：未预测不计负例、误报/漏报、拒绝重复编号，示例 `eval/企业标注示例.json`）、`eval/planning.cjs`（规划技能选择固定样本）、`eval/consensus.cjs`（双模型共识/分歧、匿名反转顺序）。
+  - **其他**：会议创建/纪要写入 `recordDelivery` 投递记录（`draft.generate` / `meeting.notice` 等）；监控事件状态筛选扩展（今日 / 逾期 / 整改中）；决策支持、协同通信、会议、监控小修。
+  - 测试与回归：全量 914 项（912 通过 + 2 跳过）；E2E 74/74；lint 0 error（35 warnings，305 文件）；`typecheck`/`typecheck:strict` 通过；版本号统一 0.89.0。
+
 - **v0.88.0 智能编排中心（2026-12-22，Grape 式 AI 原生协同）**。借鉴 Grape 的 A2A 事件驱动、Agent 流水线、广播竞争、自主循环与沙箱隔离理念，新增侧栏「智能编排」`#/orchestration`、`/api/orch`、`public/office-orchestration.js`、`src/orchestration-center.cjs`、`public/orchestration-center.js` 与 `eval/orchestration-quality.cjs`（详见 [docs/147](docs/147-智能编排中心-2026-12-22.md)）：
   - **A2A 智能体通信总线**：`orch_a2a_messages` 记录任务交接/结果回传/证据/质询/复核意见/复核结果/通知/裁决/人工指令，附载荷与证据片段；流水线节点流转与循环退回自动投递消息；页面可查看并发人工指令；按运行创建人/管理员/审计员隔离。
   - **智能体流水线（三类自主循环场景模板）**：智能公文循环（自动起草→多智能体审查→未通过自动生成修订稿并复审→人工审批二次确认→L4 发布预览不自动发布→知识沉淀）、智能决策循环（收集组织上下文→多引擎广播竞争→财务风险量化→反向审查质疑（未通过退回重新竞争）→决策综合建议→人工确认→执行与复盘准备→经验沉淀）、智能监控循环（发现异常→风险定级→匹配制度→IM 通知责任人→督办跟踪→复核验证（未闭环退回督办）→事件归档）；自定义流水线保存/版本/运行/删除；节点类型 agent/broadcast/crosscheck/approval/execute/knowledge/im。

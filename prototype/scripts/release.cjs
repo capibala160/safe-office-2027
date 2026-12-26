@@ -23,6 +23,7 @@ const tarName = `${name}.tar.gz`;
 const EXCLUDE_NAMES = new Set([
   '.git', 'node_modules', 'data', 'out', 'output', 'dist', '.cache', '.claude',
   'config.env', 'devices.json', 'initial-users.txt', '.env',
+  '大创2027', // 申报材料（含个人信息与历史版本）不入发布包
 ]);
 
 /** @param {string} src @returns {boolean} */

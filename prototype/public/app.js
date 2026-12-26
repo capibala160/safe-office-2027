@@ -16,32 +16,32 @@
   })();
 
   const PRIMARY_PAGES = [
-    { route: 'dashboard', label: '工作台', icon: '◈' },
-    { route: 'command', label: '命令台', icon: '⌘' },
-    { route: 'cases', label: '案卷', icon: '▦' },
-    { route: 'approvals', label: '审批与确认', icon: '⛨' },
-    { route: 'replay', label: '任务回放', icon: '↺' },
-    { route: 'files', label: '文件', icon: '▣' },
-    { route: 'reviewdesk', label: '审查工作台', icon: '◎' },
-    { route: 'writing', label: '智能写作', icon: '✎' },
-    { route: 'meetings', label: '会议中心', icon: '◉' },
-    { route: 'monitor', label: '监控中心', icon: '⦿' },
-    { route: 'agents', label: '智能体中心', icon: '🤖' },
-    { route: 'orchestration', label: '智能编排', icon: '🔀' },
-    { route: 'intel', label: '智能中枢', icon: '✦' },
-    { route: 'decisions', label: '决策支持', icon: '⚖' },
-    { route: 'communications', label: '协同通信', icon: '✉' },
-    { route: 'minutes', label: '纪要中心', icon: '▤' },
-    { route: 'mail', label: '邮件', icon: '✉' },
-    { route: 'calendar', label: '日历', icon: '▦' },
-    { route: 'contacts', label: '通讯录', icon: '☏' },
-    { route: 'office', label: '办公现场', icon: '◇' },
+    { route: 'dashboard', label: '工作台' },
+    { route: 'command', label: '命令台' },
+    { route: 'cases', label: '案卷' },
+    { route: 'approvals', label: '审批与确认' },
+    { route: 'replay', label: '任务回放' },
+    { route: 'files', label: '文件' },
+    { route: 'reviewdesk', label: '审查工作台' },
+    { route: 'writing', label: '智能写作' },
+    { route: 'meetings', label: '会议中心' },
+    { route: 'monitor', label: '监控中心' },
+    { route: 'agents', label: '智能体中心' },
+    { route: 'orchestration', label: '智能编排' },
+    { route: 'intel', label: '智能中枢' },
+    { route: 'decisions', label: '决策支持' },
+    { route: 'communications', label: '协同通信' },
+    { route: 'minutes', label: '纪要中心' },
+    { route: 'mail', label: '邮件' },
+    { route: 'calendar', label: '日历' },
+    { route: 'contacts', label: '通讯录' },
+    { route: 'office', label: '办公现场' },
   ];
   const CAPABILITY_PAGES = [
-    { route: 'assistant', label: '办公助手', icon: '✦', assistant: true },
-    { route: 'device', label: '设备', icon: '◉' },
-    { route: 'governance', label: '治理审计', icon: '◎' },
-    { route: 'demo', label: '演示场景', icon: '▶' },
+    { route: 'assistant', label: '办公助手', assistant: true },
+    { route: 'device', label: '设备' },
+    { route: 'governance', label: '治理审计' },
+    { route: 'demo', label: '演示场景' },
   ];
   const TITLES = {
     reviewdesk: '审查工作台', meetings: '智能会议中心', monitor: '智能监控中心',
@@ -193,8 +193,8 @@
 
   function navHtml(items) {
     return items.map((p) => (p.assistant
-      ? `<button class="nav-item" type="button" data-open-assistant><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></button>`
-      : `<a class="nav-item" href="#/${esc(p.route)}"><span class="ico" aria-hidden="true">${esc(p.icon)}</span><span>${esc(p.label)}</span></a>`
+      ? `<button class="nav-item" type="button" data-open-assistant><span class="ico" aria-hidden="true">${window.Workspace.icon(p.route)}</span><span>${esc(p.label)}</span></button>`
+      : `<a class="nav-item" href="#/${esc(p.route)}"><span class="ico" aria-hidden="true">${window.Workspace.icon(p.route)}</span><span>${esc(p.label)}</span></a>`
     )).join('');
   }
 
@@ -462,6 +462,9 @@
     const route = (location.hash.replace(/^#\//, '') || 'dashboard').split('?')[0];
     await ensureRouteScripts(route).catch(() => {});
     store.route = window.Views[route] ? route : 'dashboard';
+    if (store.teamTransfer?.route !== store.route || store.teamTransfer?.actor !== store.bootstrap?.authUser?.username) {
+      delete store.teamTransfer;
+    }
     updateCrumbs();
     const root = document.getElementById('view');
     if (!root) return;
@@ -668,6 +671,7 @@
   }
 
   function bindChrome() {
+    window.Workspace.bindNavigation();
     document.getElementById('auto-mode').addEventListener('change', async (e) => {
       const mode = e.currentTarget.value;
       try {
@@ -786,6 +790,22 @@
 
     // 助手抽屉 / 主题 / 快捷键
     document.getElementById('assistant-open')?.addEventListener('click', () => openAssistant());
+    document.getElementById('assistant-task')?.addEventListener('click', () => {
+      const input = document.getElementById('assistant-input');
+      const goal = input.value.trim();
+      if (!goal || goal.length > 300) {
+        toast('请在输入框填写 1 至 300 字的任务目标', 'info');
+        input.focus();
+        return;
+      }
+      store.pendingCommand = goal;
+      store.pendingSample = null;
+      store.planFromAssistant = true;
+      input.value = '';
+      closeAssistant();
+      if (store.route === 'dashboard') void renderRoute();
+      else ctx.navigate('dashboard');
+    });
     document.getElementById('assistant-close')?.addEventListener('click', () => closeAssistant());
     document.getElementById('assistant-backdrop')?.addEventListener('click', () => closeAssistant());
     document.getElementById('assistant-form')?.addEventListener('submit', (event) => {

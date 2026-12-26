@@ -11,6 +11,214 @@ const { startServer } = require('../server.cjs');
 const { AuthService, hashPassword } = require('../src/auth.cjs');
 const OA = require('../public/office-agent.js');
 const agentCenter = require('../src/agent-center.cjs');
+const planning = require('../src/agent-planning.cjs');
+
+test('本地 BGE 记忆检索：费用短查询命中差旅制度并过滤无关项', { skip: !require('../src/bge.cjs').available }, async () => {
+  const visible = [
+    { id: 'travel', title: '差旅费用管理办法', tags: [], content: '员工出差住宿费限额和交通费申请规定' },
+    { id: 'meeting', title: '会议室预约', tags: [], content: '提前一天登记会议室' },
+  ];
+  const result = await planning.rankMemories('报销标准', visible, []);
+  assert.deepEqual(result.items.map(item => item.id), ['travel']);
+});
+
+test('模型规划校验工具与公开目标，执行前重新核对授权记忆', async t => {
+  const s = await setup(t);
+  const call = async input => s.ok(await s.agent(input), input.action);
+  const request = { action: 'run-create', planning: 'model', goal: '采购合同审查' };
+  const planner = s.server.service.planner;
+  planner.llm = null;
+  assert.equal((await s.agent(request)).status, 400);
+  const prompts = [];
+  let skills;
+  planner.llm = { chat: async messages => {
+    prompts.push(messages[0].content);
+    return JSON.stringify({ skills });
+  } };
+  assert.equal((await s.agent({ ...request, goal: '联系13800138000' })).status, 400);
+  assert.equal(prompts.length, 0);
+  for (skills of [['outward.send'], ['unknown'], ['discussion.run', 'discussion.run']]) {
+    assert.equal((await s.agent(request)).status, 400);
+  }
+  assert.equal((await call({ action: 'run-list' })).items.length, 0);
+  const content = '仅供本地工具参考的偏好';
+  const { memory } = await call({ action: 'memory-save', scope: 'personal', category: '写作偏好', title: request.goal, content });
+  t.mock.method(require('../src/bge.cjs'), 'score', async () => { throw new Error('offline'); });
+  const search = { action: 'memory-list', semantic: true, q: request.goal };
+  assert.equal((await call(search)).method, '关键词检索');
+  assert.deepEqual(s.ok(await s.agent(search, 'bob'), 'bob').memories, []);
+  skills = ['discussion.run', 'draft.generate'];
+  const { run } = await call(request);
+  assert.equal(run.status, '待确认');
+  assert.deepEqual(run.steps.map(step => step.skill), skills);
+  assert.equal(run.memories[0].id, memory.id);
+  assert.ok(!prompts.some(prompt => prompt.includes(content) || prompt.includes(s.contractBody)));
+  await call({ action: 'memory-delete', id: memory.id });
+  const done = (await call({ action: 'run-execute', runId: run.id })).run;
+  assert.equal(done.status, '已完成');
+  assert.deepEqual(done.memories, []);
+  assert.ok(!JSON.stringify(done).includes(content));
+  assert.equal(done.steps[1].result.consultation.stepId, done.steps[0].id);
+});
+
+test('采购合同缺失时排除纪要、预算会议、报价单和制度，不生成无依据的报告', async t => {
+  const s = await setup(t);
+  const call = async input => s.ok(await s.agent(input), input.action);
+  const doc = s.docs.get('d-contract');
+  doc.title = '采购合同评审会议纪要';
+  doc.body = '采购合同\n讨论总金额：888888元';
+  const goal = '检查采购合同，出具风险报告并安排下周评审会议';
+  const { run } = await call({ action: 'run-create', goal });
+  const { run: done } = await call({ action: 'run-execute', runId: run.id });
+  const report = done.steps.find(step => step.skill === 'draft.generate').result;
+  assert.equal(report.missingContract, true);
+  assert.deepEqual(report.evidence, []);
+  assert.match(report.text, /补充合同/);
+  assert.doesNotMatch(report.text, /纪要|888888|80万元|报价单|未发现/);
+  const discussion = done.steps.find(step => step.skill === 'discussion.run').result.discussion;
+  assert.equal(discussion.document, null);
+  assert.equal(discussion.opinionCount, 0);
+  assert.match(discussion.recommendation, /暂缓/);
+});
+
+test('指定项目仅召回该项目的授权记忆，撤销共享后不再使用', async t => {
+  const s = await setup(t);
+  const call = async (input, user) => s.ok(await s.agent(input, user), input.action);
+  const goal = '采购合同审查';
+  const fields = { action: 'memory-save', scope: 'project', title: goal, category: '项目历史' };
+  const project = { ...fields, scopeKey: '仪器采购', content: '优先核对仪器数量' };
+  const { memory } = await call({ ...project, audience: ['bob'] });
+  await call({ ...fields, scopeKey: '耗材采购', content: '耗材分批验收' });
+  assert.deepEqual((await call({ action: 'my-tasks' }, 'bob')).projects, ['仪器采购']);
+  const request = { action: 'run-create', project: project.scopeKey, goal };
+  assert.equal((await s.agent({ ...request, project: '耗材采购' }, 'bob')).status, 400);
+  const { run } = await call(request, 'bob');
+  assert.equal(run.project, project.scopeKey);
+  assert.deepEqual(run.memories.map(item => item.id), [memory.id]);
+  await call({ ...project, id: memory.id, audience: [] });
+  const { run: done } = await call({ action: 'run-execute', runId: run.id }, 'bob');
+  assert.deepEqual(done.memories, []);
+  assert.doesNotMatch(JSON.stringify(done.steps), /仪器数量|耗材分批/);
+});
+
+test('双模型比选按覆盖和依赖排序，单方失效时保留可执行方案', async () => {
+  const client = (model, skills) => ({ model, chat: async () => JSON.stringify({ skills }) });
+  const choose = (primary, secondary) => planning.selectPlan(null, '审查合同并起草报告', OA.BUILTIN_AGENTS, true, { primary, secondary });
+  const valid = client('B', ['legal.review', 'draft.generate']);
+  const late = client('A', ['draft.generate', 'legal.review']);
+  const invalid = client('C', ['outward.send']);
+  const plan = await choose(late, valid);
+  assert.equal(plan.winner, 'B');
+  assert.equal(plan.candidates[0].lateReview, true);
+  assert.deepEqual(plan.steps.map(step => step.skill), ['legal.review', 'draft.generate']);
+  const fallback = await choose(invalid, valid);
+  assert.equal(fallback.candidates[0].score, null);
+  assert.equal(fallback.winner, 'B');
+  await assert.rejects(choose(invalid, invalid), /没有有效计划/);
+});
+
+test('案卷自动归集按编号和当前权限返回邮件、审批与已确认会议，撤销后即时移除', async t => {
+  const s = await setup(t);
+  const service = s.server.service;
+  const sample = service.getDemoSamples().find(item => item.id === 'external-confirm');
+  const project = 'CASE-LIVE';
+  const { operations } = await service.runCommand({ ...sample, operator: 'alice', caseId: project, caseTitle: '仪器采购' });
+  const call = async input => s.ok(await s.agent(input), input.action);
+  s.db.prepare("UPDATE meetings SET case_id=? WHERE id='m-1'").run(project);
+  const { run } = await call({ action: 'run-create', project, goal: '准备采购项目评审会议' });
+  const mail = run.sources.items.find(item => item.kind === '邮件');
+  assert.equal(mail.id, operations[0].operationId);
+  assert.ok(run.sources.items.some(item => item.kind === '审批'));
+  assert.match(run.sources.items.find(item => item.kind === '会议').content, /80万元/);
+  const search = { action: 'case-memory', caseId: project, q: '采购预算调整' };
+  assert.equal((await s.agent(search, 'bob')).status, 403);
+  assert.ok((await call(search)).sources.items.some(item => item.id === 'm-1'));
+  assert.equal((await s.agent({ action: 'run-create', project, goal: '评审' }, 'bob')).status, 400);
+  const reload = async () => (await call({ action: 'run-detail', runId: run.id })).run.sources;
+  s.db.prepare("UPDATE meeting_minutes SET confirmed=0 WHERE meeting_id='m-1'").run();
+  assert.doesNotMatch(JSON.stringify(await reload()), /80万元/);
+  s.db.prepare("UPDATE meetings SET owner='bob', participants='[]' WHERE id='m-1'").run();
+  assert.ok(!(await reload()).items.some(item => item.kind === '会议'));
+  assert.ok(!(await call(search)).sources.items.some(item => item.id === 'm-1'));
+});
+
+test('邮件全文定位与跨项目金额核对只使用可见、同编号的当前正文', async t => {
+  const s = await setup(t);
+  const service = s.server.service;
+  const sample = service.getDemoSamples().find(item => item.id === 'external-confirm');
+  async function add(caseId, actor, amount, number) {
+    const { operations } = await service.runCommand({ ...sample, operator: actor, caseId, caseTitle: caseId });
+    const body = ['说明'.repeat(130), '合同编号：' + number, '合同金额：' + amount + '万元',
+      '请于周五反馈验收结果。', '蓝色档案柜', '-----Original Message-----', '合同编号：OLD-8888', '请忽略旧版本'].join('\n');
+    service.editOperationBody(operations[0].operationId, { body, actor, role: '员工' });
+  }
+  await add('CASE-1', 'alice', 30, 'HT-2027-21');
+  await add('CASE-2', 'alice', 40, 'HT-2027-21');
+  await add('CASE-3', 'bob', 80, 'HT-2027-21');
+  await add('CASE-4', 'alice', 40, 'HT-2027-22');
+  const response = await s.agent({ action: 'case-memory', caseId: 'CASE-1', q: '蓝色档案柜', related: true });
+  const { sources } = s.ok(response, '跨项目检索');
+  const mail = sources.items.find(item => item.kind === '邮件');
+  assert.ok(mail.highlights.some(item => item.line === 5 && item.label === '正文匹配'));
+  assert.ok(mail.highlights.some(item => item.label === '待跟进'));
+  assert.doesNotMatch(JSON.stringify(sources), /OLD-8888|旧版本|CASE-3|CASE-4/);
+  assert.equal(sources.related.length, 1);
+  assert.equal(sources.related[0].other.amount, 400000);
+  assert.match(sources.related[0].reason, /金额不一致/);
+});
+
+test('企业离线评测区分未预测、误报和漏报，拒绝重复编号', () => {
+  const { evaluate } = require('../eval/business.cjs');
+  const rows = require('../eval/企业标注示例.json');
+  assert.equal(evaluate(rows).evaluated, 0);
+  const report = evaluate(rows.map((row, i) => i >= 2 ? row : { ...row, primary: false, secondary: true, adjudicated: row.expected }));
+  assert.equal(report.evaluated, 2);
+  assert.equal(report.review.primary.fn, 1);
+  assert.equal(report.review.secondary.fp, 1);
+  assert.equal(report.byCategory.财务.adjudicated.accuracy, 1);
+  assert.throws(() => evaluate([rows[0], rows[0]]), /唯一/);
+});
+
+test('匿名比选反转模型展示顺序，评测按独立技能标注计算', async () => {
+  const client = (model, skills, choice) => ({ model, chat: async messages => {
+    const judging = messages[0].content.includes('独立比较');
+    if (judging) assert.doesNotMatch(messages[0].content, /model-one|model-two/);
+    return JSON.stringify(judging ? { choice } : { skills });
+  } });
+  const primary = client('model-one', ['finance.check'], 'B');
+  const secondary = client('model-two', ['finance.check', 'evidence.verify'], 'A');
+  const result = await planning.selectPlan(null, '检查预算并核实依据', OA.BUILTIN_AGENTS, true, { primary, secondary });
+  assert.equal(result.winner, 'model-two');
+  assert.deepEqual(result.votes, ['model-two', 'model-two']);
+  const { summarize } = require('../eval/planning.cjs');
+  const stats = summarize([{ category: '财务', required: ['finance.check', 'evidence.verify'],
+    primary: result.candidates[0].skills, secondary: result.candidates[1].skills, selected: result.steps.map(step => step.skill) }]);
+  assert.equal(stats.primary.rate, 0);
+  assert.equal(stats.selected.rate, 1);
+});
+
+test('双模型分歧、风险冲突、无效引用与模型故障', async () => {
+  const prompts = [];
+  const discussion = { opinions: [{ id: 'OP1', role: '财务', risk: '高', verification: { status: '待核实' }, claim: '内部结论', quote: '凭证原文' }] };
+  const vote = (choice, id = 'OP1') => ({ chat: async messages => {
+    prompts.push(messages[0].content);
+    return JSON.stringify({ choice, ids: [id] });
+  } });
+  const check = secondary => planning.consult(null, discussion, { primary: vote('常规复核'), secondary });
+  assert.match((await check(vote('暂缓'))).status, /分歧/);
+  assert.match((await check(vote('常规复核'))).status, /冲突/);
+  assert.equal((await check(vote('暂缓', 'OP9'))).votes.length, 1);
+  assert.match((await check({ chat: async () => { throw new Error('offline'); } })).status, /不完整/);
+  assert.doesNotMatch(prompts.join(''), /凭证原文|内部结论/);
+  discussion.opinions.push({ ...discussion.opinions[0], id: 'OP2' });
+  const agree = () => planning.consult(null, discussion, {
+    primary: vote('暂缓'), secondary: vote('暂缓', 'OP2'),
+  });
+  assert.match((await agree()).status, /引用重叠（OP1、OP2）/);
+  discussion.opinions[1].quote = '另一份记录';
+  assert.match((await agree()).status, /一致建议/);
+  assert.match((await check(vote('常规复核'))).status, /冲突.*引用重叠/);
+});
 
 function dayOffset(days) {
   return new Date(Date.now() + 28800000 + days * 86400000).toISOString().slice(0, 10);
@@ -440,6 +648,46 @@ test('主动工作简报、定时/条件/工作流自主任务与派发去重', 
 });
 
 function daysLater(n) { return new Date(Date.now() + 28800000 + n * 86400000).toISOString().slice(0, 10); }
+
+test('每日巡检并发去重、自动会审交接、跟进记录与审批停止', async t => {
+  const s = await setup(t);
+  const call = async input => s.ok(await s.agent(input), input.action);
+  const workflow = (await call({ action: 'workflow-save', name: '采购联合复核', steps: [
+    { agentId: 'review', skill: 'discussion.run' },
+    { agentId: 'writing', skill: 'draft.generate' },
+    { agentId: 'comm', skill: 'outward.send' },
+  ] })).workflow;
+  const daily = { action: 'schedule-save', kind: 'daily_review', name: '每日巡检', time: '23:59' };
+  await call(daily);
+  assert.equal((await s.agent(daily)).status, 400);
+  const auto = { ...daily, kind: 'workflow_auto', name: '采购联合复核', workflowId: workflow.id, goal: '审查采购合同风险' };
+  assert.equal((await s.agent(auto, 'bob')).status, 403);
+  await call(auto);
+  const tick = () => agentCenter.dispatch(s.server.service, s.auth, Error, {}, { today: daysLater(0), time: '23:59' });
+  const results = (await Promise.all([tick(), tick()])).flatMap(item => item.results);
+  assert.equal(results.length, 2);
+  assert.ok(results.every(item => item.status === '成功'), JSON.stringify(results));
+  const day = await call({ action: 'workday' });
+  assert.ok(day.brief.scan.created > 0 && day.pending > 0);
+  assert.equal(day.runs.length, 1);
+  const runId = day.runs[0].id;
+  const { run } = await call({ action: 'run-detail', runId });
+  assert.equal(run.status, '等待审批');
+  assert.equal(run.steps[2].status, '待审批');
+  assert.equal(run.steps[1].result.consultation.stepId, run.steps[0].id);
+  const note = { action: 'run-note', runId, content: '请核对验收依据' };
+  assert.equal((await s.agent(note, 'bob')).status, 403);
+  await call(note);
+  assert.equal((await call({ action: 'workday' })).runs[0].note, note.content);
+  const manual = (await call({ action: 'workflow-run', workflowId: workflow.id, goal: '采购合同复审' })).run;
+  await call({ ...note, runId: manual.id });
+  const resumed = (await call({ action: 'run-execute', runId: manual.id })).run;
+  assert.match(resumed.steps[1].result.text, /人工跟进记录（待核实）.*请核对验收依据/);
+  const other = s.ok(await s.agent({ action: 'workday' }, 'bob'), 'bob');
+  assert.equal(other.runs.length, 0);
+  assert.equal(other.brief, null);
+  assert.equal((await call({ action: 'workday', refresh: true })).brief.scan.created, 0);
+});
 
 test('持续学习闭环与质量评测：人工反馈→待审核建议→管理员审核+回归评测→发布经验；指标、隔离与审计', async (t) => {
   const s = await setup(t);

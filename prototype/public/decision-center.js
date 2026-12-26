@@ -11,7 +11,7 @@ window.decisionCenter = async function decisionCenter(root) {
   const state = { overview: null, selected: '', detail: null, busy: false };
 
   root.innerHTML = '<div class="collab-page" data-decision-page>'
-    + '<section class="card collab-head"><div class="spread"><div><h1>决策支持中心</h1><p class="sub-text">记录议题、方案与依据，先做风险审查与 AI 辅助分析，由有权限人员确认后才形成正式决定并转为执行任务；执行完成后进行复盘沉淀。</p></div>'
+    + '<section class="card collab-head center-head"><div class="spread"><div><h1>决策支持中心</h1><p class="sub-text">比较方案与风险，跟踪执行进度。正式决定需由授权人员确认。</p></div>'
     + '<div class="btn-row"><button type="button" class="btn ghost small" data-decision-refresh>刷新</button><a class="btn ghost small" href="#/communications">协同通信中心</a></div></div>'
     + '<p class="collab-stats" data-decision-stats>正在读取…</p></section>'
     + '<div class="collab-layout"><aside class="collab-side">'
@@ -53,31 +53,51 @@ window.decisionCenter = async function decisionCenter(root) {
     renderSide();
   }
 
+  const filterDecisions = window.Workspace.listFilter('搜索议题或负责人', '全部决策', {
+    '待确认': row => row.dataset.awaiting === 'true',
+    '高风险': row => row.dataset.high === 'true',
+    '有逾期任务': row => row.dataset.overdue === 'true',
+    '有未完成任务': row => row.dataset.open === 'true',
+  });
   function renderStats() {
     if (!state.overview) return;
     const s = state.overview.stats || {};
-    statsEl.textContent = `决策事项 ${s.total || 0} · 待确认 ${s.awaitingConfirm || 0} · 高风险 ${s.highRisk || 0} · 已决定/执行中 ${s.decided || 0} · 未完成任务 ${s.openTasks || 0}（逾期 ${s.overdueTasks || 0}）· 已复盘 ${s.retrospected || 0}`;
+    window.Workspace.metrics(statsEl, [
+      ['cases', '决策事项', s.total || 0, `已复盘 ${s.retrospected || 0}`],
+      ['approvals', '待确认', s.awaitingConfirm || 0, `已决定或执行中 ${s.decided || 0}`],
+      ['reviewdesk', '高风险', s.highRisk || 0, '按最近一次审查统计'],
+      ['calendar', '未完成任务', s.openTasks || 0, `逾期 ${s.overdueTasks || 0}`],
+    ]);
   }
 
   function renderSide() {
     const items = (state.overview && state.overview.items) || [];
     if (!items.length) {
-      listEl.innerHTML = '<div class="card empty">暂无决策事项。展开「新建决策事项」创建第一项，或从会议决议导入。</div>';
+      filterDecisions(null);
+      listEl.replaceChildren();
       return;
     }
     listEl.innerHTML = items.map((item) => {
       const review = item.latestReview ? `<span class="badge ${riskClass(item.latestReview.level)}">${esc(item.latestReview.level)} ${esc(item.latestReview.score)} 分</span>` : '<span class="sub-text">未审查</span>';
       const overdue = item.overdueTasks ? `<span class="badge danger">逾期任务 ${item.overdueTasks}</span>` : '';
-      return '<button type="button" class="collab-item' + (item.id === state.selected ? ' active' : '') + '" data-decision-open="' + esc(item.id) + '">'
+      return `<button type="button" class="collab-item${item.id === state.selected ? ' active' : ''}" data-decision-open="${esc(item.id)}"
+        data-awaiting="${item.status === '待确认'}" data-high="${item.latestReview?.level === '高风险'}"
+        data-overdue="${item.overdueTasks > 0}" data-open="${item.openTasks > 0}">`
         + '<span class="collab-item-top"><strong>' + esc(item.title) + '</strong><span class="badge ' + badgeClass(item.status) + '">' + esc(item.status) + '</span></span>'
         + '<span class="sub-text">' + esc(item.category) + ' · 负责人 ' + esc(item.ownerName || '未指定') + (item.due ? ' · 截止 ' + esc(item.due) : '') + '</span>'
         + '<span class="sub-text">方案 ' + item.optionCount + ' · 依据 ' + item.evidenceCount + ' · 任务 ' + item.openTasks + '/' + item.taskCount + (item.hasSuggestion ? ' · 有辅助建议' : '') + '</span>'
+        + (item.taskCount ? `<progress aria-label="任务完成进度" max="${Number(item.taskCount)}" value="${item.taskCount - item.openTasks}"></progress>` : '')
         + '<span class="collab-item-meta">' + review + overdue + '</span></button>';
     }).join('');
+    filterDecisions(listEl);
   }
 
   function renderEmpty() {
-    detailEl.innerHTML = '<section class="card empty" data-decision-empty><h3>选择或新建一个决策事项</h3><p class="sub-text">台账会记录议题、方案、依据、负责人、截止时间与最终决定；形成决定后可拆解为执行任务并跟踪进度。</p></section>';
+    detailEl.innerHTML = '<section class="card empty" data-decision-empty><h3>决策台账</h3><p class="sub-text">新建议题或导入已确认的会议决议，添加备选方案后即可对比风险和依据。</p><button type="button" class="btn" data-start-decision>创建或导入议题</button></section>';
+    detailEl.querySelector('[data-start-decision]').onclick = () => {
+      find('[data-decision-create]').open = true;
+      find('#decision-title').focus();
+    };
   }
 
   function syncEvidenceRefs() {

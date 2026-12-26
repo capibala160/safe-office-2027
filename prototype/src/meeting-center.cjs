@@ -724,10 +724,16 @@ async function handle(service, context, auth, input, ErrorType, media, device = 
     const id = crypto.randomUUID();
     const created = now;
     const scheduledAt = scheduled || today;
-    db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,consent_note,case_id,retention_days,materials,created,updated)
+    const insertMeeting = () => db.prepare(`INSERT INTO meetings(id,title,level,status,scheduled_at,owner,chair,location,agenda,participants,consent_note,case_id,retention_days,materials,created,updated)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, title, level, '草稿', scheduledAt, actor, textValue(input.chair, 60), textValue(input.location, 120),
       typeof input.agenda === 'string' ? input.agenda.slice(0, 2000) : arrayOf(input.agenda).join('\n').slice(0, 2000), JSON.stringify(participants), textValue(input.consentNote, 300),
       textValue(input.caseId, 64), retentionDays, JSON.stringify(materials), created, created);
+    if (typeof input.agentStep === 'string' && input.agentStep) {
+      service.store._transaction(() => {
+        insertMeeting();
+        require('./agent-center.cjs').recordDelivery(db, actor, input.agentStep, 'meeting.notice', id);
+      });
+    } else insertMeeting();
     logEvent(db, id, actor, '创建会议', title + ' · ' + level);
     audit('创建会议', { id, title, level, participants: participants.length });
     return { id, detail: detailOf(getMeeting(id)) };

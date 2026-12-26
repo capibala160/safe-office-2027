@@ -51,7 +51,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.88.0';
+const VERSION = '0.89.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -2628,6 +2628,11 @@ class ConsoleService {
     return {
       ok: true,
       previewOnly: true,
+      mailImpact: action ? {
+        action, addresses: emails,
+        documentIds: [...new Set(docs.filter((/** @type {any} */ doc) => doc.level !== '未知')
+          .map((/** @type {any} */ doc) => doc.id))],
+      } : null,
       role,
       case: caseInfo,
       tools: toolDetails,

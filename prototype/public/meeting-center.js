@@ -52,8 +52,8 @@ window.meetingCenter = async function meetingCenter(root) {
 
   // ---------- 骨架 ----------
   root.innerHTML = '<div class="meeting-page">' +
-    '<section class="card meeting-head"><div class="spread"><h1>智能会议中心</h1><span class="sub" data-meeting-stats>正在读取…</span></div>' +
-    '<p class="sub-text">录音/录像/录屏需先取得全体参会人同意；录制内容分片加密存储；会议密级为「机密」时禁用云端转写与云端 AI 纪要；AI 生成的决议与待办经人工确认后生效。</p></section>' +
+    '<section class="card meeting-head center-head"><div class="spread"><h1>智能会议中心</h1><button class="btn" data-start-meeting>＋ 新建会议</button></div>' +
+    '<p class="sub-text">录制前需全员同意，内容分片加密保存。机密会议禁用云端转写与云端 AI 纪要。AI 决议和待办经人工确认后生效。</p><div data-meeting-stats>正在读取…</div></section>' +
     '<div class="meeting-layout"><aside class="meeting-side">' +
     '<details class="card meeting-create" data-create-box><summary>新建会议</summary>' +
     '<form data-create-form class="meeting-form">' +
@@ -75,6 +75,16 @@ window.meetingCenter = async function meetingCenter(root) {
     '<div data-player-extra></div><div data-live-stage class="card meeting-live-stage" data-live-stage hidden></div><div data-meeting-detail></div></section></div></div>';
 
   const statsEl = find('[data-meeting-stats]');
+  find('[data-start-meeting]').onclick = () => {
+    find('[data-create-box]').open = true;
+    find('#meeting-title').focus();
+  };
+  const filterMeetings = window.Workspace.listFilter('搜索会议主题、日期或发起人', '全部会议', {
+    '进行中': row => row.dataset.active === 'true',
+    '纪要待确认': row => row.dataset.pending === 'true',
+    '有逾期督办': row => row.dataset.overdue === 'true',
+    '已归档': row => row.dataset.archived === 'true',
+  });
   const listEl = find('[data-meeting-list]');
   const detailEl = find('[data-meeting-detail]');
   const playerEl = find('[data-player]');
@@ -106,7 +116,12 @@ window.meetingCenter = async function meetingCenter(root) {
   function renderStats() {
     if (!state.list) return;
     const s = state.list.stats || {};
-    statsEl.textContent = `可见会议 ${s.total || 0} · 进行中 ${s.active || 0} · 待确认纪要 ${s.pendingConfirm || 0} · 未完成督办 ${s.openTasks || 0} · 逾期 ${s.overdueTasks || 0} · 已归档 ${s.archived || 0}`;
+    window.Workspace.metrics(statsEl, [
+      ['calendar', '可见会议', s.total || 0, '已归档 ' + (s.archived || 0)],
+      ['meetings', '进行中', s.active || 0, '当前会议'],
+      ['minutes', '待确认纪要', s.pendingConfirm || 0, '待人工核对'],
+      ['approvals', '未完成督办', s.openTasks || 0, '逾期 ' + (s.overdueTasks || 0)],
+    ]);
   }
 
   function renderCreateChoices() {
@@ -124,7 +139,8 @@ window.meetingCenter = async function meetingCenter(root) {
     if (!state.list) return;
     const items = state.list.items || [];
     if (!items.length) {
-      listEl.replaceChildren(h('div', { class: 'card empty', text: '暂无会议。展开「新建会议」创建第一场会议。' }));
+      filterMeetings(null);
+      listEl.replaceChildren(h('div', { class: 'card empty', text: '暂无会议记录' }));
       return;
     }
     listEl.replaceChildren(...items.map((item) => {
@@ -132,8 +148,13 @@ window.meetingCenter = async function meetingCenter(root) {
         h('span', { class: 'meeting-item-top' }, h('strong', { text: item.title }), h('span', { class: 'meeting-badge', text: item.status })),
         h('span', { class: 'sub-text', text: `${item.scheduledAt || item.created.slice(0, 10)} · ${item.level} · ${item.ownerName}` }),
         h('span', { class: 'sub-text', text: `录制 ${item.counts.recordings} · 转写 ${item.counts.transcript} · 决议 ${item.counts.decisions} · 待办 ${item.counts.openTasks}${item.counts.overdueTasks ? '（逾期 ' + item.counts.overdueTasks + '）' : ''}${item.minutes ? (item.minutes.confirmed ? ' · 纪要已确认' : ' · 纪要待确认') : ''}` }));
+      btn.dataset.active = String(item.status === '进行中');
+      btn.dataset.pending = String(Boolean(item.minutes && !item.minutes.confirmed));
+      btn.dataset.overdue = String(item.counts.overdueTasks > 0);
+      btn.dataset.archived = String(Boolean(item.archived));
       return btn;
     }));
+    filterMeetings(listEl);
   }
 
   function markActiveSide() {
@@ -220,7 +241,6 @@ window.meetingCenter = async function meetingCenter(root) {
   }
 
   function renderPlayerExtra() {
-    const recs = readyRecordings();
     const active = (state.detail?.recordings || []).filter((rec) => rec.status !== 'ready');
     const nodes = [];
     for (const rec of active) {
@@ -610,7 +630,6 @@ window.meetingCenter = async function meetingCenter(root) {
   }
 
   async function makeOffer(peerId) {
-    const live = state.live;
     const entry = createPeer(peerId);
     if (entry.makingOffer || entry.pc.signalingState !== 'stable') return;
     entry.makingOffer = true;
@@ -1414,7 +1433,7 @@ window.meetingCenter = async function meetingCenter(root) {
       const participants = [...root.querySelectorAll('[data-create-user]:checked')].map((input) => input.value);
       const materials = [...root.querySelectorAll('[data-create-material]:checked')].map((input) => input.value);
       const payload = {
-        action: 'create', title,
+        action: 'create', title, agentStep: form.dataset.agentStep,
         level: find('#meeting-level')?.value || '内部',
         scheduledAt: find('#meeting-date')?.value || '',
         chair: find('#meeting-chair')?.value || '',
@@ -1426,6 +1445,8 @@ window.meetingCenter = async function meetingCenter(root) {
         caseId: find('#meeting-case')?.value || '',
       };
       const result = await api('create', payload);
+      delete form.dataset.agentStep;
+      find('#meeting-date').required = false;
       const titleInput = find('#meeting-title'); if (titleInput) titleInput.value = '';
       const agendaInput = find('#meeting-agenda'); if (agendaInput) agendaInput.value = '';
       root.querySelectorAll('[data-create-user]:checked,[data-create-material]:checked').forEach((input) => { input.checked = false; });
@@ -1475,6 +1496,22 @@ window.meetingCenter = async function meetingCenter(root) {
 };
 
 window.Views = window.Views || {};
-window.Views.meetings = async function meetingsView(root) {
+window.Views.meetings = async function meetingsView(root, { store } = {}) {
   await window.meetingCenter(root);
+  if (store?.route !== 'meetings' || store.teamTransfer?.route !== 'meetings') return;
+  const { goal, step, caseId } = store.teamTransfer;
+  delete store.teamTransfer;
+  const review = step.result.consultation;
+  root.querySelector('[data-create-form]').dataset.agentStep = step.id;
+  if (caseId) root.querySelector('#meeting-case').value = caseId;
+  root.querySelector('[data-create-box]').open = true;
+  root.querySelector('#meeting-title').value = /采购.*评审/.test(goal) ? '采购项目评审会议' : goal.slice(0, 120);
+  root.querySelector('#meeting-agenda').value = [
+    goal,
+    ...(review ? ['核对会审意见（待确认）：' + review.recommendation, ...review.unresolved] : []),
+  ].join('\n');
+  const date = root.querySelector('#meeting-date');
+  date.value = '';
+  date.required = true;
+  date.focus();
 };

@@ -269,7 +269,29 @@
     )).join('')}</div>`;
   }
 
-  function renderCommandPreview(res) {
+  function renderMailImpact(current, previous) {
+    if (!current && !previous) return '';
+    const changes = [];
+    if (previous) {
+      for (const [field, label] of [['addresses', '地址'], ['documentIds', '资料编号']]) {
+        const before = new Set(previous[field]);
+        const after = new Set(current?.[field] || []);
+        const added = [...after].filter(value => !before.has(value));
+        const removed = [...before].filter(value => !after.has(value));
+        if (added.length) changes.push('新增' + label + '：' + added.join('、'));
+        if (removed.length) changes.push('移除' + label + '：' + removed.join('、'));
+      }
+      if (current && previous.action !== current.action) changes.push('邮件动作已切换');
+    }
+    const scope = current
+      ? '指令涉及地址：' + (current.addresses.join('、') || '未识别明确地址') + '。可用资料 ' + current.documentIds.length + ' 份。'
+      : '本次未选用可用的邮件工具。';
+    const comparison = previous ? changes.join('；') || '与上次预检相比，地址和资料编号相同。' : '';
+    return `<div class="notice info mt8"><strong>邮件影响预演</strong><div>${esc(scope)}</div>
+      <div>${esc(comparison)}</div><small>仅按指令和资料选择估计，实际收件人及附件请在草稿中核对。</small></div>`;
+  }
+
+  function renderCommandPreview(res, previous) {
     const verdict = res.risk && res.risk.verdict === 'blocked'
       ? ['预计拦截', 'block']
       : res.risk && res.risk.verdict === 'confirm' ? ['预计需要确认', 'warn'] : ['预计通过', 'pass'];
@@ -283,6 +305,7 @@
       <div class="card-head"><h2>安全预检</h2><span class="badge ${verdict[1]}">${verdict[0]}</span></div>
       <div class="notice info">预检只做静态检查与策略解析：<strong>不创建令牌、不冻结操作、不调用模型、不执行动作</strong>。</div>
       ${res.case ? `<div class="notice ${res.case.blocked ? 'block' : 'info'} mt8">案卷 <span class="mono">${esc(res.case.id)}</span> · ${esc(res.case.title)} · ${esc(res.case.status === 'new' ? '将自动建档' : res.case.status === 'closed' ? '已结案（不能新增操作）' : res.case.status === 'archived' ? '已归档（不能新增操作）' : '进行中')}</div>` : ''}
+      ${renderMailImpact(res.mailImpact, previous)}
       <div class="studio-preview-gates">${(res.gates || []).map((gate) => `<div class="studio-preview-gate ${esc(gate.status)}">
         <strong>${esc(gate.label)}</strong><span>${esc(gateLabel[gate.status] || gate.status)}</span><small>${esc(gate.detail)}</small>
       </div>`).join('')}</div>
@@ -732,71 +755,64 @@
     const chatHint = chatReady
       ? (model.location === 'cloud' ? `对话会发送给 ${esc(model.model || '云端模型')}，请勿输入敏感信息。` : '')
       : '未配置真实模型，仍可开始任务。';
+    const canRun = ['员工', '管理员', '审计员'].includes(role);
+    const icon = window.Workspace.icon;
+    const today = new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
+    if (c.store.route !== 'dashboard') return;
     const productMode = Boolean(state.productMode);
     root.innerHTML = `
       ${state.mailMock ? '<div class="notice block"><strong>邮件仍为本地收件端</strong>：当前不会真实外发；配置真实 SMTP 后此提示消失。</div>' : ''}
       ${risk.frozen ? `<div class="notice block"><strong>风险已冻结</strong>：风险分 ${esc(risk.score)} ≥ 阈值 ${esc(risk.threshold)}，高危动作会在转交前被拦截。<a href="#/governance">去人工复核</a></div>` : ''}
-      <section class="studio-hello">
-        <div>
+      <section class="valley">
+        <header class="welcome">
+          <span>${icon('calendar')} ${esc(today)} ${esc(deptLine)}</span>
           <h1>${greeting}，${esc(displayName)}</h1>
-          <p>${deptLine ? `${esc(deptLine)} · ` : ''}今天有 <strong>${pending.length}</strong> 项待处理，最近 7 天 <strong>${trendTotal}</strong> 个任务。</p>
-        </div>
-        <a class="btn" href="#/command">新建任务</a>
-      </section>
-      <section class="studio-kpis" aria-label="工作台指标">
-        <a class="studio-kpi" href="#/approvals"><span>待处理审批</span><strong>${pending.length}</strong><small>核对后确认或拒绝</small></a>
-        <a class="studio-kpi" href="#/replay"><span>近 7 天任务</span><strong>${trendTotal}</strong><small>点击查看任务回放</small></a>
-        <a class="studio-kpi" href="#/governance"><span>风险分</span><strong>${esc(risk.score || 0)}<em> / ${esc(risk.threshold || 60)}</em></strong><small>${risk.frozen ? '已冻结，需人工复核' : '正常范围'}</small></a>
-        <a class="studio-kpi" href="#/governance"><span>审计条目</span><strong>${auditCount}</strong><small>链校验 ${state.audit && state.audit.verified ? '通过' : '异常'}</small></a>
-      </section>
-      <section class="card hero" aria-labelledby="dash-title">
+          <p><a href="#/approvals">待处理审批 <b>${opsRes ? pending.length : '—'}</b></a><a href="#/replay">近 7 天任务 <b>${runsRes ? trendTotal : '—'}</b></a></p>
+        </header>
         <div class="hero-compose">
           <header class="workbench-heading">
-            <div class="workbench-identity"><span class="chat-avatar" aria-hidden="true">助</span><h1 id="dash-title">办公助手</h1></div>
+            <div class="workbench-identity">${icon('assistant')}<strong id="dash-title">办公助手</strong><span id="dash-chat-empty">今天想完成什么？</span></div>
             <details class="workbench-menu" id="dash-chat-menu">
               <summary aria-label="对话选项">⋯</summary>
               <div class="workbench-menu-panel"><button class="btn ghost small" id="dash-chat-clear" type="button" disabled>清空对话</button></div>
             </details>
           </header>
-          <p class="chat-empty" id="dash-chat-empty">今天要做什么？可以问我问题，或在下方描述任务。</p>
           <div id="dash-chat-log" class="chat-log" role="log" aria-label="对话记录" tabindex="0" hidden></div>
           <div id="dash-chat-status" class="chat-status" role="status"></div>
           <div class="workbench-composer">
-            <textarea class="hero-input" id="dash-command" aria-label="输入消息或任务" ${chatHint ? 'aria-describedby="dash-chat-hint"' : ''} placeholder="说点什么…">${esc(draft)}</textarea>
+            <textarea class="hero-input" id="dash-command" aria-label="输入消息或任务" ${chatHint ? 'aria-describedby="dash-chat-hint"' : ''} placeholder="描述任务，或输入想讨论的问题…">${esc(draft)}</textarea>
             <div class="hero-actions">
-              <button class="btn${chatReady ? ' ghost' : ''}" id="dash-start" type="button">开始任务</button>
-              <button class="btn${chatReady ? '' : ' ghost'}" id="dash-send" type="button" ${chatReady ? '' : 'disabled'}>发送</button>
+              ${canRun ? `<select aria-label="任务场景" id="dash-scene">
+                <option value="">对话与常规任务</option>
+                <option value="team">协作 · 本地规划</option>
+                <option value="model" disabled>自主 · 模型规划</option>
+                <option value="competition" disabled>自主 · 双模型竞争</option>
+                <option value="doc-loop">公文起草与复核</option>
+                <option value="decision-loop">决策分析</option><option value="monitor-loop">监控异常处置</option>
+              </select>` : ''}
+              <button class="btn ghost" id="dash-send" type="button" ${chatReady ? '' : 'disabled'}>发送对话</button>
+              <button class="btn" id="dash-start" type="button">开始任务 ${icon('arrow')}</button>
             </div>
           </div>
           ${chatHint ? `<p class="chat-hint" id="dash-chat-hint">${chatHint}</p>` : ''}
+          ${canRun ? `<div id="team-options" hidden>
+            <label>项目记忆 <select id="team-project" class="select"><option value="">自动召回</option></select></label>
+            <a href="#/agents?tab=memory">管理记忆</a>
+            <p id="team-hint" class="sub-text"></p>
+          </div>` : ''}
         </div>
+        ${canRun ? `<div class="team-shortcuts">
+          <button type="button" data-team-example>采购合同审查与评审会 ${icon('arrow')}</button>
+          <button type="button" data-team-history>最近协作任务</button>
+        </div>` : ''}
+        ${canRun ? '<div id="flow-result" hidden></div>' : ''}
       </section>
-      ${productMode ? '' : `<section class="dashboard-templates" aria-labelledby="dashboard-templates-title">
-        <h2 id="dashboard-templates-title">快捷模板</h2>
-        <div class="quick-row">
-          <button class="quick" data-quick="纪要" type="button"><span class="quick-icon" aria-hidden="true">▤</span><strong>整理会议纪要</strong><span>汇总周例会要点并归档</span></button>
-          <button class="quick" data-quick="外发" type="button"><span class="quick-icon" aria-hidden="true">✉</span><strong>合作材料外发</strong><span>准备草稿并核对收件人</span></button>
-          <button class="quick" data-quick="日程" type="button"><span class="quick-icon" aria-hidden="true">▦</span><strong>安排来访日程</strong><span>填写会议主题与时间</span></button>
-          <button class="quick" data-quick="设备" type="button"><span class="quick-icon" aria-hidden="true">◇</span><strong>设备联动演示</strong><span>体验门锁确认与回执</span></button>
-        </div>
-      </section>`}
-      <div class="studio-insights">
-        <section class="card" aria-labelledby="dashboard-trend-title">
-          <div class="card-head"><h2 id="dashboard-trend-title">近 7 天任务</h2>${trendDays.length ? `<span class="sub">${trendTotal} 项 · 北京时间</span>` : ''}</div>
-          ${trendDays.length ? dailyChart(trendDays, '近 7 天每日任务数量') : '<div class="empty">任务统计暂时不可用</div>'}
-        </section>
-        <section class="card" aria-labelledby="dashboard-status-title">
-          <div class="card-head"><h2 id="dashboard-status-title">审批状态</h2><span class="sub">${opTotal} 条</span></div>
-          <div class="studio-status-list">
-            ${opDist.length ? opDist.map((item) => `<div class="studio-status-row">
-              <span>${esc(item.label)}</span>
-              <div class="studio-status-bar"><i data-status-width="${Math.round(item.count / opTotal * 100)}" class="${esc(item.tone)}"></i></div>
-              <strong>${item.count}</strong>
-            </div>`).join('') : '<div class="empty">暂无操作记录</div>'}
-          </div>
-          <div class="sub-text mt8">状态统计来自当前账号可见的操作。</div>
-        </section>
-      </div>
+      ${canRun ? '<section id="team-desk" aria-label="协作任务与成果" hidden></section>' : ''}
+      ${canRun ? '<section class="card" id="workday" aria-label="今日简报与协同任务"></section><section class="card" id="flow-recent" hidden></section>' : ''}
+      <section class="launchers" aria-label="常用功能">
+        ${[['writing','智能写作','起草与润色'],['reviewdesk','文档审查','检查条款与风险'],['meetings','会议中心','会议与纪要'],['decisions','决策支持','比较备选方案']].map(([route,title,desc]) =>
+          `<a href="#/${route}"><i>${icon(route)}</i><div><strong>${title}</strong><small>${desc}</small></div>${icon('arrow')}</a>`).join('')}
+      </section>
       <div class="two-col dashboard-lists">
         <section class="card">
           <div class="card-head"><h2>待你处理${opsRes ? ` <span class="sub">${pending.length} 条</span>` : ''}</h2><a href="#/approvals">全部审批</a></div>
@@ -840,6 +856,40 @@
             </div>
           </article>`).join('')}</div>` : `<div class="empty">还没有案卷。发起任务时在「高级设置」填写案卷编号即可归卷。<a class="btn ghost small" href="#/command">新建任务</a></div>`}
       </section>
+      ${productMode ? '' : `<section class="dashboard-templates" aria-labelledby="dashboard-templates-title">
+        <h2 id="dashboard-templates-title">快捷模板</h2>
+        <div class="quick-row">
+          <button class="quick" data-quick="纪要" type="button"><span class="quick-icon" aria-hidden="true">${icon('minutes')}</span><strong>整理会议纪要</strong><span>汇总周例会要点并归档</span></button>
+          <button class="quick" data-quick="外发" type="button"><span class="quick-icon" aria-hidden="true">${icon('mail')}</span><strong>合作材料外发</strong><span>准备草稿并核对收件人</span></button>
+          <button class="quick" data-quick="日程" type="button"><span class="quick-icon" aria-hidden="true">${icon('calendar')}</span><strong>安排来访日程</strong><span>填写会议主题与时间</span></button>
+          <button class="quick" data-quick="设备" type="button"><span class="quick-icon" aria-hidden="true">${icon('device')}</span><strong>设备联动演示</strong><span>体验门锁确认与回执</span></button>
+        </div>
+      </section>`}
+      <details class="card dashboard-more"><summary>任务统计与安全指标</summary>
+      <section class="studio-kpis" aria-label="工作台指标">
+        <a class="studio-kpi" href="#/approvals"><span>待处理审批</span><strong>${pending.length}</strong><small>核对后确认或拒绝</small></a>
+        <a class="studio-kpi" href="#/replay"><span>近 7 天任务</span><strong>${trendTotal}</strong><small>点击查看任务回放</small></a>
+        <a class="studio-kpi" href="#/governance"><span>风险分</span><strong>${esc(risk.score || 0)}<em> / ${esc(risk.threshold || 60)}</em></strong><small>${risk.frozen ? '已冻结，需人工复核' : '正常范围'}</small></a>
+        <a class="studio-kpi" href="#/governance"><span>审计条目</span><strong>${auditCount}</strong><small>链校验 ${state.audit && state.audit.verified ? '通过' : '异常'}</small></a>
+      </section>
+      <div class="studio-insights">
+        <section class="card" aria-labelledby="dashboard-trend-title">
+          <div class="card-head"><h2 id="dashboard-trend-title">近 7 天任务</h2>${trendDays.length ? `<span class="sub">${trendTotal} 项 · 北京时间</span>` : ''}</div>
+          ${trendDays.length ? dailyChart(trendDays, '近 7 天每日任务数量') : '<div class="empty">任务统计暂时不可用</div>'}
+        </section>
+        <section class="card" aria-labelledby="dashboard-status-title">
+          <div class="card-head"><h2 id="dashboard-status-title">审批状态</h2><span class="sub">${opTotal} 条</span></div>
+          <div class="studio-status-list">
+            ${opDist.length ? opDist.map((item) => `<div class="studio-status-row">
+              <span>${esc(item.label)}</span>
+              <div class="studio-status-bar"><i data-status-width="${Math.round(item.count / opTotal * 100)}" class="${esc(item.tone)}"></i></div>
+              <strong>${item.count}</strong>
+            </div>`).join('') : '<div class="empty">暂无操作记录</div>'}
+          </div>
+          <div class="sub-text mt8">状态统计来自当前账号可见的操作。</div>
+        </section>
+      </div>
+      </details>
       <details class="card dashboard-more">
         <summary>任务怎么走</summary>
         <div class="dashboard-insights">
@@ -869,6 +919,7 @@
     const quickSamples = { 外发: 'external-confirm', 设备: 'device' };
     const input = root.querySelector('#dash-command');
     const chat = c.store.chat;
+    const flow = canRun ? window.Workspace.connect(root, c, esc) : null;
     const updateChat = () => {
       if (c.store.chat === chat && c.store.route === 'dashboard') renderDashboardChat(root, chat, chatReady);
     };
@@ -923,6 +974,7 @@
       }
     });
     input.addEventListener('keydown', (event) => {
+      if (flow?.selected()) return;
       if (!chatReady || event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       void sendChat();
@@ -946,6 +998,7 @@
     });
     root.querySelectorAll('[data-quick]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        flow?.reset();
         input.value = quickText[btn.dataset.quick] || '';
         input.dataset.sampleId = quickSamples[btn.dataset.quick] || '';
         const kind = btn.dataset.quick;
@@ -960,6 +1013,10 @@
       const text = String(input.value || '').trim();
       if (!text) { toast('先描述一下要完成的任务', 'info'); input.focus(); return; }
       c.store.pendingCommand = text;
+      if (flow?.selected()) {
+        void flow.start(text);
+        return;
+      }
       const sampleId = input.dataset.sampleId;
       if (sampleId) {
         const selected = (c.store.bootstrap?.samples || []).find((sample) => sample.id === sampleId);
@@ -1177,12 +1234,21 @@
     });
 
     const previewButton = root.querySelector('#cmd-preview');
+    let previousPreview;
     previewButton?.addEventListener('click', async () => {
       const box = root.querySelector('#cmd-preview-result');
       previewButton.disabled = true;
       try {
-        const res = await API.post('/api/commands/preview', collect());
-        box.innerHTML = renderCommandPreview(res);
+        const request = collect();
+        const res = await API.post('/api/commands/preview', request);
+        if (JSON.stringify(request) !== JSON.stringify(collect())) {
+          box.textContent = '指令或选项已更改，请重新预检。';
+          return;
+        }
+        const sameTask = previousPreview && previousPreview.role === res.role &&
+          previousPreview.case?.id === res.case?.id;
+        box.innerHTML = renderCommandPreview(res, sameTask ? previousPreview.mailImpact : null);
+        previousPreview = res;
       } catch (err) {
         box.innerHTML = `<div class="notice block">${esc(c.errorText(err))}</div>`;
       } finally {
@@ -1393,6 +1459,8 @@
     if (!resumeId && !sample?.replacement) { try { resumeId = localStorage.getItem('safe-office.activeRun'); } catch { resumeId = null; } }
     if (resumeId) void watch(resumeId);
     root.querySelector('#cmd-clear').addEventListener('click', () => {
+      previousPreview = null;
+      root.querySelector('#cmd-preview-result').textContent = '';
       root.querySelector('#cmd-text').value = '';
       c.store.pendingCommand = null;
       root.querySelectorAll('#cmd-tools input').forEach((x) => { x.checked = false; });
@@ -1687,9 +1755,11 @@
 
   async function files(root, c) {
     const docs = (await API.get('/api/documents')).items;
-    root.innerHTML = `${page('文件', '导入资料、转写录音，并按密级管理共享与访问。删除操作需要确认。')}
-      <section class="card">
-        <div class="card-head"><h2>导入真实资料</h2><span class="sub">.txt / .md / .docx，单个 ≤5MB</span></div>
+    if (c.store.route !== 'files') return;
+    root.innerHTML = `<section class="card center-head"><div class="spread"><h1>文件管理</h1><a class="btn ghost small" href="#/writing">智能写作</a></div>
+      <div id="file-metrics"></div></section>
+      <div class="file-intake"><section class="card">
+        <div class="card-head"><h2>导入资料</h2><span class="sub">.txt / .md / .docx，单个 ≤5MB</span></div>
         <div class="btn-row">
           <input type="file" multiple id="doc-file" accept=".txt,.md,.markdown,.docx" />
           <select id="doc-level" class="select"><option value="内部">内部</option><option value="公开">公开</option><option value="机密">机密</option></select>
@@ -1706,12 +1776,14 @@
         </div>
         <div class="sub-text mt8">音频会发送到腾讯云 ASR（只限「公开」级）；转写文本按不可信输入过闸1（注入隔离）后入知识库，并写审计。未配置 ASR 时会明确报错。</div>
         <div id="audio-result" class="mt12"></div>
-      </section>
+      </section></div>
       <section class="card">
         <div class="card-head"><h2>文件列表</h2><span class="sub">${docs.length} 项</span></div>
         <div class="w-actions" id="file-tools">
           <input class="input" type="search" placeholder="搜索标题、标签、已读取正文">
           <select class="input" aria-label="文件夹"><option>全部文件夹</option></select>
+          <select class="input" aria-label="文件密级" data-level-filter><option value="">全部密级</option><option>公开</option><option>内部</option><option>机密</option></select>
+          <select class="input" aria-label="文件范围" data-scope-filter><option value="">全部范围</option><option value="mine">我上传的</option><option value="shared">共享给我</option><option value="deleted">已删除</option></select>
           <button class="btn ghost small" data-all>全选 / 取消</button>
           <button class="btn ghost small" data-set="folder">批量移动</button>
           <button class="btn ghost small" data-set="tags">批量标签</button><button class="btn ghost small" data-export>导出已读正文</button><button class="btn ghost small" data-originals>导出本人原件 ZIP</button><span role="status"></span>
@@ -1729,7 +1801,18 @@
       </section>
       <div id="files-detail"></div><div id="files-result"></div>`;
     const detail = root.querySelector('#files-detail');
-    window.setupFileManager(root);
+    const visible = docs.filter(doc => !doc.deleted);
+    const username = c.store.authUser?.username;
+    const mine = doc => Boolean(username && username === doc.owner);
+    window.Workspace.metrics(root.querySelector('#file-metrics'), [
+      ['files', '当前资料', visible.length, '已删除 ' + (docs.length - visible.length)],
+      ['writing', '我上传的', visible.filter(mine).length, '当前账号'],
+      ['contacts', '共享给我', visible.filter(doc => doc.sharedWithMe).length, '他人授权'],
+      ['governance', '机密资料', visible.filter(doc => doc.level === '机密').length, '按密级管理'],
+    ]);
+    window.setupFileManager(root, new Map(docs.map(doc => [doc.id, {
+      level: doc.level, deleted: doc.deleted, mine: mine(doc), shared: doc.sharedWithMe,
+    }])));
     root.querySelectorAll('[data-doc]').forEach((btn) => btn.addEventListener('click', () => showDocDetail(detail, c, btn.dataset.doc)));
     root.querySelectorAll('[data-share]').forEach((btn) => btn.addEventListener('click', () => showSharePanel(detail, c, btn.dataset.share)));
     // 从文件页直接发起任务：带上当前文档授权跳转到命令台

@@ -13,22 +13,25 @@
   <link rel="stylesheet" href="/office-intel.css">
   <link rel="stylesheet" href="/office-agent.css">
   <link rel="stylesheet" href="/office-orch.css">
+  <link rel="stylesheet" href="/workspace.css">
 </head>
 <body>
   <div class="app studio-app">
-    <aside class="sidebar studio-sidebar">
+    <button id="nav-shade" aria-label="关闭导航" hidden></button>
+    <aside class="sidebar studio-sidebar" id="workspace-nav">
       <div class="brand studio-brand">
-        <span class="brand-mark">安</span>
+        <span class="brand-mark" data-symbol="brand" aria-hidden="true"></span>
         <div class="brand-text">
           <strong>安全智慧办公</strong>
-          <small>办公安全运行中心 · v0.88.0</small>
+          <small>办公安全运行中心 · v0.89.0</small>
         </div>
       </div>
       <a class="studio-new-task" id="studio-new-task" href="#/command">
         <span class="studio-new-plus" aria-hidden="true">＋</span>
         <span>新建任务</span>
-        <kbd>Ctrl K</kbd>
       </a>
+      <input id="nav-search" type="search" placeholder="搜索功能" aria-label="搜索功能">
+      <div class="nav-scroll">
       <div class="studio-nav-section">
         <div class="studio-nav-label">办公工作区</div>
         <nav id="nav-primary" class="nav" aria-label="办公工作区"></nav>
@@ -37,13 +40,9 @@
         <div class="studio-nav-label">治理与工具</div>
         <nav id="nav-capability" class="nav" aria-label="治理与工具"></nav>
       </div>
+        <div id="nav-empty" hidden>未找到匹配的功能</div>
+      </div>
       <div class="side-foot studio-side-foot">
-        <div class="studio-gates" aria-label="五道闸状态">
-          <div class="studio-gates-head"><span>五道闸</span><em>内置</em></div>
-          <div class="studio-gates-dots">
-            <span title="闸1 输入消毒">1</span><span title="闸2 权限令牌">2</span><span title="闸3 数据边界">3</span><span title="闸4 近场确认">4</span><span title="闸5 输出检测">5</span>
-          </div>
-        </div>
         <div id="conn-status" class="studio-conn"><span class="dot"></span><span>服务连接正常</span></div>
         <div class="studio-account">
           <span class="account-avatar" id="account-avatar" aria-hidden="true">安</span>
@@ -62,47 +61,20 @@
 
     <div class="main studio-main">
       <header class="topbar studio-header">
+        <button class="studio-icon-btn" id="nav-toggle" aria-label="打开导航" aria-controls="workspace-nav" aria-expanded="false" data-symbol="menu"></button>
         <div class="crumbs" id="crumbs">工作台</div>
         <div class="studio-header-actions">
           <button class="studio-icon-btn" id="assistant-open" type="button" title="办公助手（Ctrl K）"><span aria-hidden="true">✦</span> 办公助手</button>
           <button class="studio-icon-btn" id="theme-toggle" type="button" title="切换主题" aria-label="切换主题">◐</button>
+          <button class="studio-icon-btn" id="settings-toggle" title="工作区设置与安全概览" aria-label="工作区设置与安全概览" data-symbol="settings"></button>
           <div class="top-status" id="top-status"></div>
         </div>
       </header>
-
-      <div class="studio-controls" aria-label="演示控制">
-        <label class="field-inline">模式
-          <select id="auto-mode">
-            <option value="manual">人在环</option>
-            <option value="auto-safe">低风险自动</option>
-            <option value="auto-full">全自动（演示）</option>
-          </select>
-        </label>
-        <label class="field-inline">角色
-          <select id="role-select"></select>
-        </label>
-        <label class="field-inline">模型
-          <select id="model-select">
-            <option value="local">本地 Mock</option>
-            <option value="cloud">云端（演示）</option>
-          </select>
-        </label>
-        <label class="switch" title="仅影响上传/共享等内置动作；外发/删除/打印/设备走确认端（虚拟/真板/手机）">
-          <input type="checkbox" id="nearfield-toggle" checked>
-          <span>近场确认</span>
-        </label>
-        <button class="btn ghost small" id="btn-reset">重置演示</button>
-      </div>
 
       <div id="mode-banner" class="mode-banner" hidden></div>
 
       <div class="content studio-content">
         <main id="view" class="view" aria-live="polite"></main>
-        <aside class="rail studio-rail" aria-label="安全概览">
-          <section class="rail-card" id="rail-risk"></section>
-          <section class="rail-card" id="rail-chain"></section>
-          <section class="rail-card" id="rail-events"></section>
-        </aside>
       </div>
 
       <footer class="foot studio-foot-note">
@@ -112,6 +84,39 @@
     </div>
   </div>
 
+  <dialog id="workspace-settings">
+    <div class="spread"><strong>工作区设置与安全概览</strong><form method="dialog"><button class="btn ghost small">关闭</button></form></div>
+    <div class="studio-controls" aria-label="演示控制">
+    <label class="field-inline">模式
+      <select id="auto-mode">
+        <option value="manual">人在环</option>
+        <option value="auto-safe">低风险自动</option>
+        <option value="auto-full">全自动（演示）</option>
+      </select>
+    </label>
+    <label class="field-inline">角色
+      <select id="role-select"></select>
+    </label>
+    <label class="field-inline">模型
+      <select id="model-select">
+        <option value="local">本地 Mock</option>
+        <option value="cloud">云端（演示）</option>
+      </select>
+    </label>
+    <label class="switch" title="仅影响上传/共享等内置动作；外发/删除/打印/设备走确认端（虚拟/真板/手机）">
+      <input type="checkbox" id="nearfield-toggle" checked>
+      <span>近场确认</span>
+    </label>
+    <button class="btn ghost small" id="btn-reset">重置演示</button>
+  </div>
+
+    <details><summary>五道闸 · 内置安全检查</summary><p>输入消毒 · 权限令牌 · 数据边界 · 近场确认 · 输出检测</p></details>
+    <aside class="rail studio-rail" aria-label="安全概览">
+      <section class="rail-card" id="rail-risk"></section>
+      <section class="rail-card" id="rail-chain"></section>
+      <section class="rail-card" id="rail-events"></section>
+    </aside>
+  </dialog>
   <div id="assistant-backdrop" class="assistant-backdrop" hidden></div>
   <aside id="assistant-drawer" class="assistant-drawer" aria-label="办公助手" hidden>
     <header class="assistant-head">
@@ -124,7 +129,7 @@
     <div id="assistant-status" class="assistant-status" role="status"></div>
     <form id="assistant-form" class="assistant-form">
       <textarea id="assistant-input" rows="3" maxlength="4000" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
-      <div class="assistant-form-actions"><span class="sub">Ctrl K 打开</span><button class="btn" id="assistant-send" type="submit">发送</button></div>
+      <div class="assistant-form-actions"><button class="btn ghost" id="assistant-task" type="button">转为协作任务</button><button class="btn" id="assistant-send" type="submit">发送</button></div>
     </form>
   </aside>
 
@@ -181,6 +186,7 @@
   <script src="/comm-center.js"></script>
   <script src="/intel-center.js"></script>
   <script src="/writing.js"></script>
+  <script src="/workspace.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

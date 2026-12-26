@@ -594,6 +594,16 @@ function listEvents(db, actor, role, filters = {}) {
   }
   if (filters.cameraId) { clauses.push('e.camera_id=?'); args.push(String(filters.cameraId)); }
   if (filters.status === 'open') { clauses.push("e.status IN ('待确认','已确认','已派发','待复查')"); }
+  else if (filters.status === 'rectifying') { clauses.push("e.status IN ('已派发','待复查')"); }
+  else if (filters.status === 'overdue') {
+    clauses.push("EXISTS (SELECT 1 FROM monitor_rectifications r WHERE r.event_id=e.id AND r.status<>'已完成' AND r.due<>'' AND r.due<?)");
+    args.push(cstToday());
+  }
+  else if (filters.status === 'today') {
+    const { from, to } = cstDayBounds(cstToday());
+    clauses.push('e.occurred_at BETWEEN ? AND ?');
+    args.push(from, to);
+  }
   else if (filters.status) { clauses.push('e.status=?'); args.push(String(filters.status)); }
   if (filters.type) { clauses.push('e.type=?'); args.push(String(filters.type)); }
   if (filters.level) { clauses.push('e.level=?'); args.push(String(filters.level)); }
@@ -1430,7 +1440,7 @@ async function handle(service, context, auth, input, ErrorType, media = null, de
   // ---------- 事件 ----------
   if (action === 'event-list') {
     const items = listEvents(db, actor, role, {
-      status: input.status === 'open' || OM.STATUSES.includes(input.status) ? input.status : '',
+      status: ['open', 'today', 'overdue', 'rectifying'].includes(input.status) || OM.STATUSES.includes(input.status) ? input.status : '',
       type: OM.EVENT_TYPES.includes(input.type) ? input.type : '',
       level: OM.LEVELS.includes(input.level) ? input.level : '',
       zoneId: textValue(input.zoneId, 60), cameraId: textValue(input.cameraId, 60),

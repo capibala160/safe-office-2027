@@ -61,7 +61,7 @@ window.monitorCenter = async function monitorCenter(root) {
     return data;
   }
   async function loadEvents() {
-    const res = await api('event-list', { status: state.eventFilter.status === 'open' ? 'open' : state.eventFilter.status, type: state.eventFilter.type });
+    const res = await api('event-list', state.eventFilter);
     state.events = res.items || [];
     return res;
   }
@@ -260,16 +260,18 @@ window.monitorCenter = async function monitorCenter(root) {
     const summary = '当前账号：' + esc(data.me.displayName || data.me.actor) + '（' + esc(data.me.role) + '） · 摄像头 ' + data.cameras.length + ' 路 · 可见区域 ' + data.zones.length + ' 个' + (data.detector.configured ? ' · AI 检测：' + esc(data.detector.engine || data.detector.kind) : ' · AI 检测未配置');
     const alarm = data.device && data.device.alarm ? data.device.alarm : { configured: false };
     page.innerHTML = ''
-      + '<div class="monitor-head"><div><h1>智能监控中心</h1><p class="sub-text" data-monitor-summary>' + summary + '</p></div>'
+      + '<section class="card center-head"><div class="monitor-head"><div><h1>智能监控中心</h1><p class="sub-text" data-monitor-summary>' + summary + '</p></div>'
       + '<div class="btn-row">'
       + (data.me.manage ? '<button class="btn ghost small" type="button" data-alarm-quick="on"' + (alarm.configured ? '' : ' disabled title="未配置声光报警器"') + '>鸣响报警器</button><button class="btn ghost small" type="button" data-alarm-quick="off"' + (alarm.configured ? '' : ' disabled title="未配置声光报警器"') + '>关闭报警器</button>' : '')
       + '<button class="btn small" type="button" data-monitor-refresh>刷新</button></div></div>'
       + '<div class="monitor-kpis" data-monitor-kpis>' + renderKpis() + '</div>'
       + '<div class="monitor-tabs" role="tablist">' + TABS.map(([key, label]) => '<button type="button" class="monitor-tab' + (state.tab === key ? ' active' : '') + '" role="tab" aria-selected="' + (state.tab === key) + '" data-monitor-tab="' + key + '">' + esc(label) + '</button>').join('') + '</div>'
-      + '<div class="monitor-body" data-monitor-body></div>';
+      + '</section><div class="monitor-body" data-monitor-body></div>';
   }
   function kpi(label, value, key, extra = '') {
-    return '<div class="monitor-kpi' + (extra ? ' ' + extra : '') + '" data-monitor-kpi="' + key + '"><span class="monitor-kpi-value">' + esc(value) + '</span><span class="monitor-kpi-label">' + esc(label) + '</span></div>';
+    return `<button type="button" class="monitor-kpi ${extra}" data-monitor-kpi="${key}">
+      <span class="monitor-kpi-label">${esc(label)}</span><span class="monitor-kpi-value">${esc(value)}</span>
+      ${window.Workspace.icon('arrow')}</button>`;
   }
   function renderKpis() {
     const s = state.data.stats;
@@ -420,10 +422,12 @@ window.monitorCenter = async function monitorCenter(root) {
   // ---------- 告警事件 ----------
   function eventsHtml() {
     const data = state.data;
-    const filters = data.options.statuses.map((s) => '<option value="' + esc(s) + '"' + (state.eventFilter.status === s ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+    const statuses = [['open','未闭环'], ['today','今日新增'], ['rectifying','整改中'], ['overdue','整改逾期'],
+      ...data.options.statuses.map(status => [status, status])];
+    const filters = statuses.map(([value, label]) => `<option value="${esc(value)}"${state.eventFilter.status === value ? ' selected' : ''}>${esc(label)}</option>`).join('');
     const typeOpts = data.options.types.map((t) => '<option value="' + esc(t) + '"' + (state.eventFilter.type === t ? ' selected' : '') + '>' + esc(t) + '</option>').join('');
     const filterBar = '<div class="monitor-toolbar"><div class="btn-row">'
-      + '<select class="input monitor-inline" data-event-filter-status aria-label="按状态筛选"><option value="">全部状态</option><option value="open"' + (state.eventFilter.status === 'open' ? ' selected' : '') + '>未闭环</option>' + filters + '</select>'
+      + '<select class="input monitor-inline" data-event-filter-status aria-label="按状态筛选"><option value="">全部状态</option>' + filters + '</select>'
       + '<select class="input monitor-inline" data-event-filter-type aria-label="按类型筛选"><option value="">全部类型</option>' + typeOpts + '</select>'
       + '<button class="btn small" type="button" data-events-refresh>刷新</button></div>'
       + (data.me.manage ? '<details class="monitor-details" data-event-create><summary>人工上报事件</summary>'
@@ -685,6 +689,15 @@ window.monitorCenter = async function monitorCenter(root) {
     if (!target) return;
     const attr = (name) => { const hit = target.closest('[' + name + ']'); return hit ? hit.getAttribute(name) : null; };
     const tab = attr('data-monitor-tab');
+    const metric = attr('data-monitor-kpi');
+    if (metric) {
+      if (metric === 'cameras') return switchTab('live');
+      if (metric === 'sensor') return switchTab('env');
+      state.eventFilter = { status: metric === 'pending' ? '待确认' : metric, type: '' };
+      state.eventDetail = null;
+      state.events = [];
+      return switchTab('events');
+    }
     if (tab) { switchTab(tab); return; }
     if (target.closest('[data-monitor-refresh]')) { await act(() => refreshAll(), '已刷新'); return; }
     const alarmQuick = attr('data-alarm-quick');

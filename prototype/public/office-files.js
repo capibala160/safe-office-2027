@@ -1,6 +1,6 @@
 'use strict';
 
-window.setupFileManager = function setupFileManager(root) {
+window.setupFileManager = function setupFileManager(root, documents) {
   const bar = root.querySelector('#file-tools');
   const rows = Array.from(root.querySelectorAll('button[data-doc]'), button => {
     const row = button.closest('tr');
@@ -14,6 +14,8 @@ window.setupFileManager = function setupFileManager(root) {
   });
   const query = bar.querySelector('input');
   const folders = bar.querySelector('select');
+  const level = bar.querySelector('[data-level-filter]');
+  const scope = bar.querySelector('[data-scope-filter]');
   const result = bar.querySelector('span');
   let seq = 0;
   async function refresh(patch = {}) {
@@ -38,7 +40,11 @@ window.setupFileManager = function setupFileManager(root) {
       for (const { id, row, checkbox, meta } of rows) {
         const item = map.get(id);
         checkbox.disabled = !item;
-        row.hidden = (!item && !!query.value) || item?.match === false || !!folders.value && item?.folder !== folders.value && !item?.folder?.startsWith(folders.value + '/');
+        const doc = documents.get(id);
+        const outsideScope = scope.value === 'deleted' ? !doc.deleted :
+          Boolean(scope.value && (doc.deleted || !doc[scope.value]));
+        row.hidden = outsideScope || (level.value && level.value !== doc.level) ||
+          (!item && !!query.value) || item?.match === false || !!folders.value && item?.folder !== folders.value && !item?.folder?.startsWith(folders.value + '/');
         if (row.hidden) checkbox.checked = false;
         else count++;
         meta.textContent = [item?.folder, item?.tags].filter(Boolean).join(' · ');
@@ -110,7 +116,7 @@ window.setupFileManager = function setupFileManager(root) {
     clearTimeout(timer);
     timer = setTimeout(refresh, 220);
   };
-  folders.onchange = () => refresh();
+  folders.onchange = level.onchange = scope.onchange = () => refresh();
   bar.querySelector('[data-all]').onclick = () => {
     const available = rows.filter(entry => !entry.row.hidden && !entry.checkbox.disabled);
     const select = !available.every(entry => entry.checkbox.checked);

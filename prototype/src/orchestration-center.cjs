@@ -880,6 +880,11 @@ async function handle(service, context, auth, input, ErrorType, notifier = null,
     return { run: detail };
   }
 
+  if (action === 'my-recent') {
+    const items = db.prepare('SELECT id, goal, status, scene_name AS sceneName FROM orch_runs WHERE created_by=? ORDER BY created DESC LIMIT 5').all(actorName);
+    return { items };
+  }
+
   if (action === 'run-list') {
     const rows = admin || auditor ? safeAll(db, 'SELECT * FROM orch_runs ORDER BY created DESC LIMIT 100') : safeAll(db, 'SELECT * FROM orch_runs WHERE created_by=? ORDER BY created DESC LIMIT 100', actorName);
     return { items: rows.map((r) => runDetail(db, r, users)) };

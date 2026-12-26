@@ -21,8 +21,8 @@ window.commCenter = async function commCenter(root) {
   const TABS = [['inbox', '消息中心'], ['threads', '业务会话'], ['directory', '通讯录与群组'], ['audit', '通信审计']];
 
   root.innerHTML = '<div class="collab-page" data-comm-page>'
-    + '<section class="card collab-head"><div class="spread"><div><h1>协同通信中心</h1><p class="sub-text">统一汇总待办、审批、会议、整改与系统告警；围绕文稿、审查问题、决策事项和整改任务开展业务会话；通知按紧急程度路由并区分送达状态；高敏感内容只发提示与受控链接。</p></div>'
-    + '<div class="btn-row"><a class="btn ghost small" href="#/meetings" data-comm-meeting-link>即时音视频（复用会议中心）</a><button type="button" class="btn ghost small" data-comm-refresh>刷新</button></div></div>'
+    + '<section class="card collab-head center-head"><div class="spread"><div><h1>协同通信中心</h1><p class="sub-text">处理待办、跟进会话和通知送达情况。敏感通知仅展示提示与受控链接。</p></div>'
+    + '<div class="btn-row"><a class="btn small" href="#/meetings" data-comm-meeting-link>音视频会议</a><button type="button" class="btn ghost small" data-comm-refresh>刷新</button></div></div>'
     + '<p class="collab-stats" data-comm-stats>正在读取…</p>'
     + '<div class="collab-tabs" role="tablist" data-comm-tabs>' + TABS.map(([key, label]) => '<button type="button" class="collab-tab" data-comm-tab="' + key + '">' + label + '</button>').join('') + '</div></section>'
     + '<div data-comm-body></div></div>';
@@ -46,10 +46,20 @@ window.commCenter = async function commCenter(root) {
   function renderTabs() {
     tabsEl.querySelectorAll('[data-comm-tab]').forEach((btn) => btn.classList.toggle('active', btn.dataset.commTab === state.tab));
   }
+  const filterInbox = window.Workspace.listFilter('搜索待办标题或内容', '全部优先级', {
+    '紧急': row => row.dataset.inboxUrgency === '紧急',
+    '重要': row => row.dataset.inboxUrgency === '重要',
+    '已逾期': row => row.dataset.overdue === 'true',
+  });
   function renderStats() {
     const inbox = state.inbox || { counts: {}, unreadNotifications: 0 };
     const stats = (state.notifications && state.notifications.stats) || {};
-    statsEl.textContent = `待办 ${inbox.counts.total || 0} · 紧急 ${inbox.counts.urgent || 0} · 逾期 ${inbox.counts.overdue || 0} · 未读通知 ${inbox.unreadNotifications || 0} · 通知失败 ${stats.失败 || 0} · 业务会话 ${state.threads.length}`;
+    window.Workspace.metrics(statsEl, [
+      ['approvals', '待办', inbox.counts.total || 0, `已逾期 ${inbox.counts.overdue || 0}`],
+      ['calendar', '紧急', inbox.counts.urgent || 0, '当前待办中的紧急事项'],
+      ['mail', '未读通知', inbox.unreadNotifications || 0, `通知失败 ${stats.失败 || 0}`],
+      ['communications', '业务会话', state.threads.length, '当前账号可见'],
+    ]);
   }
 
   // ---------- 消息中心 ----------
@@ -59,7 +69,7 @@ window.commCenter = async function commCenter(root) {
     const chips = [['', '全部 ' + (inbox.counts ? inbox.counts.total : 0)]].concat(Object.entries(counts).map(([category, count]) => [category, category + ' ' + count]))
       .map(([key, label]) => '<button type="button" class="collab-chip' + (state.inboxCategory === key ? ' active' : '') + '" data-inbox-cat="' + esc(key) + '">' + esc(label) + '</button>').join('');
     const items = (inbox.items || []).filter((item) => !state.inboxCategory || item.category === state.inboxCategory);
-    const itemHtml = items.length ? items.map((item) => '<article class="collab-inbox-item" data-inbox-item data-inbox-category="' + esc(item.category) + '" data-inbox-urgency="' + esc(item.urgency) + '">'
+    const itemHtml = items.length ? items.map((item) => '<article class="collab-inbox-item" data-inbox-item data-inbox-category="' + esc(item.category) + '" data-inbox-urgency="' + esc(item.urgency) + '" data-overdue="' + Boolean(item.overdue) + '">'
       + '<div class="spread"><div class="collab-item-meta"><span class="collab-chip">' + esc(item.category) + '</span><span class="badge ' + statusClass(item.urgency) + '">' + esc(item.urgency) + '</span>' + (item.overdue ? '<span class="badge danger">已逾期</span>' : '') + '</div>'
       + (item.link ? '<a class="btn ghost small" href="' + esc(item.link) + '">前往处理</a>' : '') + '</div>'
       + '<strong>' + esc(item.title) + '</strong><p class="sub-text">' + esc(item.detail || '') + (item.due ? ' · 截止 ' + esc(item.due) : '') + ' · 状态 ' + esc(item.status || '—') + '</p></article>').join('')
@@ -214,6 +224,7 @@ window.commCenter = async function commCenter(root) {
     else if (state.tab === 'threads') bodyEl.innerHTML = renderThreadsHtml();
     else if (state.tab === 'directory') bodyEl.innerHTML = renderDirectoryHtml();
     else bodyEl.innerHTML = renderAuditHtml();
+    filterInbox(bodyEl.querySelector('[data-inbox-item]')?.parentElement);
     applyBarWidths();
   }
   function renderAll() { renderTabs(); renderStats(); renderBody(); }

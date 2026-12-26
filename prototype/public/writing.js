@@ -105,7 +105,8 @@ window.Views.writing = async function writing(root, { store }) {
   let revision = 0;
   let checkpoint = true;
   root.innerHTML = `
-    <div class="spread"><h2>智能写作</h2><span class="sub-text">个人草稿 · 服务器同步 · 保留最近 20 个历史版本</span></div>
+    <div class="spread writing-head"><div><h2>智能写作</h2><span class="sub-text">个人草稿 · 服务器同步 · 保留最近 20 个历史版本</span></div>
+      <button class="btn ghost" id="writing-focus" type="button" aria-pressed="false">专注写作</button></div>
     <div class="writing">
       <section class="card w-library">
         <button class="btn" id="w-new">＋ 新建草稿</button>
@@ -257,6 +258,13 @@ window.Views.writing = async function writing(root, { store }) {
   const get = id => panel.querySelector('#w-' + id);
   const title = get('title');
   const body = get('body');
+  const focusButton = root.querySelector('#writing-focus');
+  focusButton.onclick = () => {
+    const focused = panel.classList.toggle('writing-focus');
+    focusButton.setAttribute('aria-pressed', String(focused));
+    focusButton.textContent = focused ? '退出专注' : '专注写作';
+    (body.hidden ? get('sheet') : body).focus({ preventScroll: true });
+  };
   const request = get('request');
   const status = get('status');
   const message = get('message');
@@ -932,7 +940,9 @@ window.Views.writing = async function writing(root, { store }) {
       return `<button data-index="${index}" aria-pressed="${draft === current}">${esc(draft.title || draft.body.slice(0, 24) || '未命名草稿')}
         <small>${esc(draft.kind)} · ${new Date(draft.time).toLocaleDateString()}</small></button>`
     }).join('') || '<span class="sub-text">暂无草稿</span>';
-    get('count').textContent = body.value.replace(/\s/g, '').length + ' 字';
+    const characters = body.value.replace(/\s/g, '').length;
+    const paragraphs = body.value.split(/\r?\n/).filter(line => line.trim()).length;
+    get('count').textContent = characters + ' 字 · ' + paragraphs + ' 个非空行 · 预计阅读 ' + Math.ceil(characters / 400) + ' 分钟';
     get('history').disabled = !current.history.length;
     title.readOnly = body.readOnly = !!current.archived;
     get('archive').textContent = current.archived ? '复制为新稿' : '定稿归档';
@@ -1264,6 +1274,21 @@ window.Views.writing = async function writing(root, { store }) {
   notices();
   if (imported) persist();
   else if (dirty || (!remote.version && drafts.length)) sync();
+  if (store.teamTransfer?.route === 'writing') {
+    const { step, goal } = store.teamTransfer;
+    delete store.teamTransfer;
+    const subject = (step.title + ' · ' + goal).slice(0, 100);
+    const match = drafts.find(d => !d.trash && d.agentStep === step.id);
+    if (match) open(match);
+    else {
+      open();
+      current.kind = '报告';
+      current.agentStep = step.id;
+      title.value = subject;
+      body.value = step.result.text;
+      update(true);
+    }
+  }
   if (window.officeReviewTarget) {
     const target = window.officeReviewTarget;
     delete window.officeReviewTarget;

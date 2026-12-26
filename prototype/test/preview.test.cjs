@@ -50,6 +50,16 @@ test('安全预检：外发邮件命中策略、需要近场确认、不产生�
   const service = setup(t);
   const preview = service.previewCommand(input());
   assert.equal(preview.previewOnly, true);
+  assert.deepEqual(preview.mailImpact, {
+    action: 'sendExternalEmail', addresses: ['partner@partner-example.com'], documentIds: ['M2'],
+  });
+  const amended = service.previewCommand(input({
+    command: '改发 new@partner-example.com 和 NEW@partner-example.com',
+    documentIds: ['M2', 'missing-doc'],
+  }));
+  assert.deepEqual(amended.mailImpact.addresses, ['new@partner-example.com']);
+  assert.deepEqual(amended.mailImpact.documentIds, ['M2']);
+  assert.equal(service.previewCommand(input({ tools: ['readDoc'] })).mailImpact, null);
   assert.equal(preview.approval.policyId, 'POL-MKT-EXT');
   assert.deepEqual(preview.approval.approvers, ['reviewer', 'second']);
   assert.equal(preview.approval.mode, 'sequential');

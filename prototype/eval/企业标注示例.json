@@ -1,0 +1,33 @@
+[
+  {
+    "id": "F01",
+    "category": "财务",
+    "role": "财务",
+    "text": "材料费320元，运费80元，共计420元。",
+    "expected": true,
+    "reason": "分项相加应为400元，多计20元。"
+  },
+  {
+    "id": "F02",
+    "category": "财务",
+    "role": "财务",
+    "text": "材料费320元，运费80元，共计400元。",
+    "expected": false,
+    "reason": "两项金额与合计一致。"
+  },
+  {
+    "id": "C01",
+    "category": "合同",
+    "role": "法务",
+    "text": "合同金额：50万元。预算金额：40万元。未附预算调整批复。",
+    "expected": true,
+    "reason": "合同金额高于预算，需核实是否履行预算调整审批。"
+  },
+  {
+    "id": "P01",
+    "category": "任务规划",
+    "goal": "审查合同条款，核对预算后起草报告。",
+    "required": ["legal.review|review.multi", "finance.check", "draft.generate"],
+    "reason": "需先审查、核对预算，最后生成报告。"
+  }
+]

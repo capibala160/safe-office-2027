@@ -5,18 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>登录 · 安全智慧办公</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<meta name="theme-color" content="#0b2622">
+<meta name="theme-color" content="#e4f6f4">
 <link rel="stylesheet" href="/login.css">
 </head>
 <body>
-  <div class="meteor-sky" aria-hidden="true">
-    <span></span><span></span><span></span><span></span>
-  </div>
-  <form class="card" id="login-form">
+  <main class="login-shell">
     <header class="brand">
-      <span class="brand-mark" aria-hidden="true">安</span>
-      <div><h1>安全智慧办公</h1><div class="sub">登录办公套件控制台</div></div>
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z M7 13l4-5 3 5 3-3"/></svg>
+      </span>
+      <h1>安全智慧办公</h1>
     </header>
+    <form class="card" id="login-form">
+    <h2>登录工作区</h2>
     <label for="username">用户名</label>
     <input id="username" name="username" autocomplete="username" required>
     <label for="password">密码</label>
@@ -26,7 +27,8 @@
     <button id="submit" type="button">登录</button>
     <div class="err" id="err" role="alert"></div>
     <div class="hint" id="hint"></div>
-  </form>
+    </form>
+  </main>
 <script src="/login.js" defer></script>
 </body>
 </html>

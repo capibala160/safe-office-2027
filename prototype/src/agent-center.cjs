@@ -13,6 +13,8 @@ const OD = require('../public/office-decision.js');
 const intelCenter = require('./intel-center.cjs');
 const commCenter = require('./comm-center.cjs');
 const monitorCenter = require('./monitor-center.cjs');
+const planning = require('./agent-planning.cjs');
+const projectMail = require('./project-mail.cjs');
 
 const MAX_GOAL = 300;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -93,6 +95,23 @@ function prepare(db) {
       finished_at TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS agent_runs_owner ON agent_runs(created_by, created);
+    CREATE TABLE IF NOT EXISTS agent_run_context (
+      run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+      project TEXT NOT NULL, competition TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_deliveries (
+      step_id TEXT NOT NULL, target TEXT NOT NULL, created TEXT NOT NULL,
+      PRIMARY KEY(step_id,target)
+    );
+    CREATE TABLE IF NOT EXISTS agent_background (
+      run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+      queued TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_run_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, actor TEXT NOT NULL,
+      content TEXT NOT NULL, created TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_run_notes_run ON agent_run_notes(run_id, id);
     CREATE TABLE IF NOT EXISTS agent_run_steps (
       id TEXT PRIMARY KEY, run_id TEXT NOT NULL, seq INTEGER NOT NULL, stage TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL, skill TEXT NOT NULL,
@@ -221,7 +240,7 @@ function memoryOut(row, today) {
 
 /** @param {any} db @param {string} actor @param {string} role @param {string} department @param {string} today @param {any} [options] */
 function listMemories(db, actor, role, department, today, options = {}) {
-  const rows = safeAll(db, 'SELECT * FROM agent_memories ORDER BY updated DESC, id DESC LIMIT 800').map((/** @type {any} */ r) => ({
+  const rows = safeAll(db, 'SELECT * FROM agent_memories ORDER BY updated DESC, id DESC').map((/** @type {any} */ r) => ({
     id: r.id, scope: r.scope, scopeKey: r.scope_key || '', category: r.category, title: r.title, content: r.content,
     tags: arrayOf(r.tags), source: r.source || '', owner: r.owner || '', audience: arrayOf(r.audience),
     expiresAt: r.expires_at || '', created: r.created, updated: r.updated, _raw: r,
@@ -237,6 +256,82 @@ function recallMemories(db, context, auth, query, limit = 3) {
   const me = users.find((/** @type {any} */ u) => u.username === context.actor) || { department: '' };
   const list = listMemories(db, String(context.actor || ''), String(context.role || ''), me.department || '', today, { q: query });
   return list.slice(0, limit);
+}
+
+// Build a live projection instead of copying mail or meeting content into shared memory.
+function caseMemory(service, context, caseId, limit = 30, query = '') {
+  const record = service.listCases(context).items.find(item => item.id === caseId);
+  if (!record) return null;
+  const items = [];
+  const states = { frozen: '待确认', executed: '已执行', failed: '失败', rejected: '已驳回', expired: '已过期', cancelled: '已取消' };
+  for (const op of service.listOperations({ ...context, caseId }).items) {
+    if (op.caseId !== caseId || op.level === '机密') continue;
+    const title = op.subject || op.protocolLabel || op.action;
+    const status = states[op.state] || op.state;
+    const updated = op.updatedAt || op.createdAt;
+    if (op.protocolAction === 1) {
+      const mail = record.level === '机密' ? null : projectMail.read(service, op);
+      const highlights = mail?.highlights || [];
+      if (query && mail) {
+        const offset = mail.text.toLowerCase().indexOf(query.toLowerCase());
+        if (offset >= 0) {
+          const line = mail.text.slice(0, offset).split('\n').length;
+          highlights.unshift({ label: '正文匹配', line, quote: mail.text.slice(Math.max(0, offset - 24), offset + 150) });
+        }
+      }
+      items.push({ kind: '邮件', id: op.operationId, title, updated,
+        highlights,
+        content: '邮件操作' + status + (op.outbox ? ' · 发件箱 ' + op.outbox.state : '') });
+    }
+    const approval = op.mailApproval;
+    const progress = approval?.required?.length
+      ? ' · 已审批 ' + (approval.approvedBy?.length || 0) + '/' + approval.required.length : '';
+    items.push({ kind: '审批', id: op.operationId, title, updated, content: status + progress });
+  }
+  const db = service.store.db;
+  const meetings = safeAll(db, `SELECT m.id,m.title,m.status,m.scheduled_at,m.updated,m.owner,m.participants,
+      CASE WHEN n.confirmed=1 THEN substr(n.text,1,240) ELSE '' END AS minutes
+    FROM meetings m LEFT JOIN meeting_minutes n ON n.meeting_id=m.id
+    WHERE m.case_id=? AND m.status<>'已销毁' AND m.level<>'机密'`, caseId);
+  for (const meeting of meetings) {
+    if (context.role !== '管理员' && meeting.owner !== context.actor && !arrayOf(meeting.participants).includes(context.actor)) continue;
+    items.push({ kind: '会议', id: meeting.id, title: meeting.title, updated: meeting.updated,
+      content: [meeting.scheduled_at, meeting.status, meeting.minutes].filter(Boolean).join(' · ') });
+  }
+  items.sort((a, b) => String(b.updated).localeCompare(String(a.updated)));
+  return { id: record.id, title: record.title, total: items.length, items: items.slice(0, limit) };
+}
+
+async function searchCaseMemory(service, context, caseId, query) {
+  const sources = caseMemory(service, context, caseId, query ? Infinity : 30, query);
+  if (!sources || !query) return sources;
+  const rows = sources.items.map(item => ({ ...item, id: item.kind + ':' + item.id,
+    tags: [item.kind, ...(item.highlights || []).map(field => field.quote)] }));
+  const terms = OI.extractTerms(query);
+  const lexical = rows.map(item => ({
+    ...item, score: OI.scoreText(terms, [...item.tags, item.title, item.content].join(' ')),
+  })).filter(item => item.score > 0).sort((a, b) => b.score - a.score);
+  const ranked = await planning.rankMemories(query, rows, lexical);
+  const current = caseMemory(service, context, caseId, Infinity, query);
+  if (!current) return null;
+  const allowed = new Map(current.items.map(item => [item.kind + ':' + item.id, item]));
+  const hits = [];
+  for (const row of ranked.items) {
+    const item = allowed.get(row.id);
+    if (item && item.content === row.content && item.title === row.title &&
+        JSON.stringify(item.highlights) === JSON.stringify(row.highlights)) hits.push(item);
+  }
+  return { ...current, method: ranked.method, total: hits.length, items: hits.slice(0, 30) };
+}
+
+async function searchMemory(db, context, department, query, options = {}) {
+  const read = () => listMemories(db, context.actor, context.role, department, todayIso(), options)
+    .filter(item => !options.project || (item.scope === 'project' && item.scopeKey === options.project));
+  const visible = read();
+  const lexical = OA.filterMemories(visible, context.actor, context.role, department, todayIso(), { ...options, q: query });
+  const ranked = await planning.rankMemories(query, visible, lexical);
+  const current = new Map(read().map(item => [item.id, item.updated]));
+  return { method: ranked.method, items: ranked.items.filter(item => current.get(item.id) === item.updated) };
 }
 
 /** @param {any} db @param {string} agentId */
@@ -329,13 +424,46 @@ async function buildDailyBriefData(service, context, auth, today) {
 /** @param {any} db @param {string} actor @param {any} brief */
 function saveBrief(db, actor, brief) {
   const now = new Date().toISOString();
-  db.prepare('DELETE FROM agent_briefs WHERE actor=? AND date=?').run(actor, brief.date);
-  const id = newId('BRF');
-  db.prepare('INSERT INTO agent_briefs(id,actor,date,content,text,created) VALUES (?,?,?,?,?,?)').run(id, actor, brief.date, JSON.stringify(brief), brief.text, now);
-  return { ...brief, id };
+  db.exec('SAVEPOINT replace_daily_brief');
+  try {
+    db.prepare('DELETE FROM agent_briefs WHERE actor=? AND date=?').run(actor, brief.date);
+    const id = newId('BRF');
+    db.prepare('INSERT INTO agent_briefs(id,actor,date,content,text,created) VALUES (?,?,?,?,?,?)').run(id, actor, brief.date, JSON.stringify(brief), brief.text, now);
+    db.exec('RELEASE replace_daily_brief');
+    return { ...brief, id, created: now };
+  } catch (error) {
+    db.exec('ROLLBACK TO replace_daily_brief; RELEASE replace_daily_brief');
+    throw error;
+  }
+}
+
+/** @param {any} service @param {any} context @param {any} auth @param {any} ErrorType @param {any} notifier @param {string} today */
+async function dailyReview(service, context, auth, ErrorType, notifier, today) {
+  const scan = await intelCenter.handle(service, context, auth, { action: 'scan' }, ErrorType, notifier);
+  const brief = await buildDailyBriefData(service, context, auth, today);
+  brief.scan = { created: scan.created, updated: scan.updated, total: scan.total };
+  return saveBrief(service.store.db, context.actor, brief);
 }
 
 // ---------- 主文档与讨论 ----------
+// Procurement contract facts must come from a readable contract, never a meeting hit.
+function procurementSources(bundle, goal, documentId) {
+  if (!/采购[^，。；\n]{0,18}(?:合同|协议)/.test(goal)) return bundle;
+  const standards = new Set(bundle.standards.map(item => item.doc));
+  const documents = bundle.documents.filter(doc => {
+    if (!doc.body?.trim() || standards.has(doc.id) || (documentId && doc.id !== documentId)) return false;
+    const heading = doc.title + '\n' + doc.body.trim().split('\n', 1)[0];
+    return /采购.{0,18}(合同|协议)/.test(heading) && !/纪要|录音|会议记录|评审会|通知|模板|管理办法|转写|审查报告/.test(heading);
+  });
+  return {
+    ...bundle, documents, meetings: [], decisions: [], obligations: [], rectifications: [],
+    tasks: [], approvals: [], monitorEvents: [], sensors: [],
+    standards: bundle.standards.filter(item => /采购|合同/.test(item.title)),
+  };
+}
+
+const missingContract = '未找到可读取的采购合同正文，请补充合同后重新审查。';
+
 /** @param {any} bundle @param {string} subject @param {string} [docId] */
 function pickPrimaryDoc(bundle, subject, docId) {
   if (docId) {
@@ -370,7 +498,7 @@ function sourceTextOf(bundle) {
 async function runDiscussion(service, context, auth, subject, options = {}) {
   const today = options.today || todayIso();
   const ctx = intelCenter.buildContext(service, context, auth, { today });
-  const bundle = ctx.bundle;
+  const bundle = procurementSources(ctx.bundle, subject, options.documentId);
   const doc = pickPrimaryDoc(bundle, subject, options.documentId || '');
   /** @type {any[]} */
   const opinions = [];
@@ -378,6 +506,9 @@ async function runDiscussion(service, context, auth, subject, options = {}) {
   if (doc) {
     const answer = await OI.answerQuestion(subject || doc.title, { ...bundle, documents: bundle.documents.map((/** @type {any} */ d) => d.id === doc.id ? { ...d, body: doc.body } : d) }, { agents: true, preferences: bundle.preferences, withRelations: false });
     const agents = (answer.agents && answer.agents.agents) || [];
+    if (bundle !== ctx.bundle && !agents.some(agent => agent.role === '财务' && agent.findings.length)) {
+      agents.push({ role: '财务', findings: OI.localRoleFindings(doc.body, '财务') });
+    }
     /** @type {Record<string, string>} */
     const roleMap = { 法务: 'legal', 财务: 'finance', 合规: 'security', 信息安全: 'security' };
     for (const agent of agents) {
@@ -415,7 +546,7 @@ async function runDiscussion(service, context, auth, subject, options = {}) {
     if (totalField && !/审批|批准|签批/.test(body)) {
       opinions.push({ agentId: 'security', role: '合规', agentName: '合规智能体（安全）', risk: '中', claim: '合同/采购材料未见审批权限或审批依据表述，需核对采购审批权限与流程', quote: totalField.quote || `${totalField.label}：${totalField.raw}`, line: totalField.line || 0, suggestion: '补充采购审批单或说明审批权限与依据', uncertainties: ['可能审批记录存在于未上传材料'] });
     }
-  } else {
+  } else if (bundle === ctx.bundle) {
     // 没有可读文档时基于证据链回答给出意见
     const answer = await OI.answerQuestion(subject || '当前业务风险', bundle, { preferences: bundle.preferences, withRelations: false });
     for (const inf of (answer.inferences || []).slice(0, 5)) {
@@ -424,6 +555,12 @@ async function runDiscussion(service, context, auth, subject, options = {}) {
   }
   const verified = OA.crossVerify(opinions, sourceText, { today });
   const synthesis = OA.synthesizeDiscussion(opinions, verified);
+  if (!doc && bundle !== ctx.bundle) {
+    synthesis.recommendation = '暂缓，待补充采购合同';
+    synthesis.confidence = 0;
+    synthesis.summary = missingContract;
+    synthesis.conditions = [missingContract];
+  }
   const result = {
     subject: subject || (doc && doc.title) || '业务风险讨论',
     document: doc ? { id: doc.id, title: doc.title, link: doc.link || '#/files?id=' + encodeURIComponent(doc.id) } : null,
@@ -443,13 +580,19 @@ async function runDiscussion(service, context, auth, subject, options = {}) {
 /** @param {any} service @param {any} context @param {any} auth @param {string} skill @param {any} agent @param {string} goal @param {any} ctx @param {any} [options] */
 async function executeSkill(service, context, auth, skill, agent, goal, ctx, options = {}) {
   const db = service.store.db;
-  const bundle = ctx.bundle;
+  const contractSkill = ['draft.generate', 'legal.review', 'review.multi', 'finance.check', 'contract.obligation', 'knowledge.search'].includes(skill);
+  const bundle = contractSkill ? procurementSources(ctx.bundle, goal, options.documentId) : ctx.bundle;
+  if (bundle !== ctx.bundle && !bundle.documents.length && skill !== 'knowledge.search') {
+    return { summary: missingContract, text: missingContract, missingContract: true,
+      evidence: [], policies: [], inferences: [], uncertainties: [missingContract], items: [] };
+  }
   const today = options.today || todayIso();
   const prefs = bundle.preferences || {};
   const memories = options.memories || [];
   const experiences = agentExperiences(db, agent.id);
   const q = String(goal || '').trim();
-  const answer = () => OI.answerQuestion(q || '请汇总当前业务与风险情况', bundle, { preferences: prefs, withRelations: false });
+  const query = bundle === ctx.bundle ? q : '采购合同金额、预算、付款条件、履约风险与制度依据';
+  const answer = () => OI.answerQuestion(query || '请汇总当前业务与风险情况', bundle, { preferences: prefs, withRelations: false });
   const mapEvidence = (/** @type {any[]} */ facts) => (facts || []).slice(0, 5).map((f) => ({ tier: f.tier || '原文事实', title: f.title || '', quote: String(f.quote || '').slice(0, 180), locator: f.locator || '', source: f.source || null, link: (f.source && f.source.link) || '' }));
   const mapPolicies = (/** @type {any[]} */ policies) => (policies || []).slice(0, 5).map((p) => ({ title: p.title || '', revision: p.revision || 1, effective: p.effective || '', expires: p.expires || '', quote: String(p.quote || '').slice(0, 180), locator: p.locator || '' }));
   const doc = pickPrimaryDoc(bundle, q, options.documentId || '');
@@ -601,8 +744,13 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
     }
   } else if (skill === 'meeting.notice') {
     const terms = OI.extractTerms(q);
-    const meeting = (bundle.meetings || []).map((/** @type {any} */ m) => ({ m, score: OI.scoreText(terms, `${m.title} ${m.agenda}`) })).sort((/** @type {any} */ a, /** @type {any} */ b) => b.score - a.score).map((x) => x.m)[0];
-    const conflicts = findMeetingConflicts(safeAll(db, 'SELECT * FROM meetings').map((/** @type {any} */ m) => ({ title: m.title, scheduledAt: m.scheduled_at, status: m.status })), today);
+    const visible = bundle.meetings || [];
+    const creating = /安排|筹备|新建|下周|下星期/.test(q);
+    const meeting = creating ? null : visible.map(m => ({ m, score: OI.scoreText(terms, `${m.title} ${m.agenda}`) }))
+      .filter(item => item.score > 0).sort((a, b) => b.score - a.score)[0]?.m;
+    const conflicts = findMeetingConflicts(visible.map(m => ({
+      title: m.title, status: m.status, scheduledAt: safeGet(db, 'SELECT scheduled_at FROM meetings WHERE id=?', m.id)?.scheduled_at,
+    })), today);
     const notice = meeting
       ? `关于召开「${meeting.title}」的通知（草稿）\n时间：${meeting.date || '[待确认]'} ${safeGet(db, 'SELECT scheduled_at FROM meetings WHERE id=?', meeting.id)?.scheduled_at ? String(safeGet(db, 'SELECT scheduled_at FROM meetings WHERE id=?', meeting.id).scheduled_at).slice(11, 16) : '[待确认]'}\n地点：${safeGet(db, 'SELECT location FROM meetings WHERE id=?', meeting.id)?.location || '[待确认]'}\n议题：${meeting.agenda || '[待确认]'}\n请各参会人提前准备相关材料。\n（草稿仅预览，需人工确认后在协同通信中心/会议中心发送）`
       : `关于「${q || '业务评审会议'}」的通知（草稿）\n时间：[待确认]\n地点：[待确认]\n议题：${q || '[待确认]'}\n请各参会人提前准备相关材料。\n（草稿仅预览，需人工确认后发送）`;
@@ -699,7 +847,35 @@ function actor(context) { return String((context && context.actor) || ''); }
 
 // ---------- 任务运行引擎 ----------
 /** @param {any} db @param {any} row */
-function runDetail(db, row) {
+function resolveRunMemories(db, row, context, department) {
+  const today = todayIso();
+  const result = [];
+  for (const ref of parseJson(row.memories, [])) {
+    const raw = safeGet(db, 'SELECT * FROM agent_memories WHERE id=?', ref.id);
+    if (!raw || (ref.updated && raw.updated !== ref.updated)) continue;
+    const item = memoryOut(raw, today);
+    if (!item.expired && OA.canViewMemory(item, context.actor, context.role, department)) result.push(item);
+  }
+  return result;
+}
+
+// Called inside the business write transaction. Only the owner can link an executed step.
+function recordDelivery(db, actor, stepId, skill, target) {
+  const step = safeGet(db, `SELECT s.run_id,s.result FROM agent_run_steps s JOIN agent_runs r ON r.id=s.run_id
+    WHERE s.id=? AND r.created_by=? AND s.skill=? AND s.status='已执行'`, stepId, actor, skill);
+  if (!step || parseJson(step.result, {}).missingContract || !target || target.length > 120) return;
+  const now = new Date().toISOString();
+  const result = db.prepare('INSERT OR IGNORE INTO agent_deliveries VALUES (?,?,?)').run(stepId, target, now);
+  if (result.changes) {
+    db.prepare('UPDATE agent_runs SET updated=? WHERE id=?').run(now, step.run_id);
+    logEvent(db, actor, '业务成果回写', step.run_id, { stepId, skill, target }, now);
+  }
+}
+
+function describeRun(db, row, memories) {
+  const meta = safeGet(db, 'SELECT * FROM agent_run_context WHERE run_id=?', row.id);
+  const deliveries = safeAll(db, `SELECT s.id AS stepId,s.skill,d.target,d.created
+    FROM agent_run_steps s JOIN agent_deliveries d ON d.step_id=s.id WHERE s.run_id=? ORDER BY d.created`, row.id);
   const steps = safeAll(db, 'SELECT * FROM agent_run_steps WHERE run_id=? ORDER BY seq', row.id).map((/** @type {any} */ s) => ({
     id: s.id, seq: s.seq, stage: s.stage, title: s.title, description: s.description, agentId: s.agent_id, skill: s.skill,
     levelRequired: s.level_required, risk: s.risk, requiresApproval: !!s.requires_approval, confirmRequired: !!s.confirm_required,
@@ -709,8 +885,12 @@ function runDetail(db, row) {
   const metrics = OA.summarizeRun(steps);
   return {
     id: row.id, goal: row.goal, template: row.template, workflowId: row.workflow_id || '', source: row.source || 'manual',
+    background: !!safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', row.id),
+    project: meta?.project || '', competition: parseJson(meta?.competition, null), deliveries,
     status: row.status, createdBy: row.created_by, created: row.created, updated: row.updated, finishedAt: row.finished_at || '',
-    memories: parseJson(row.memories, []), selfCheck: parseJson(row.self_check, {}),
+    memories: memories.map(({ id, scope, scopeLabel, title }) => ({ id, scope, scopeLabel, title })),
+    selfCheck: parseJson(row.self_check, {}),
+    notes: safeAll(db, 'SELECT id, actor, content, created FROM agent_run_notes WHERE run_id=? ORDER BY id DESC LIMIT 20', row.id),
     calls: Number(row.calls || 0), durationMs: Number(row.duration_ms || 0), tokens: Number(row.tokens || 0), metrics, steps,
     feedbacks: safeAll(db, 'SELECT actor, verdict, reason, created FROM agent_feedback WHERE run_id=? ORDER BY id', row.id),
   };
@@ -745,9 +925,13 @@ function createRun(db, actorName, role, options) {
   let workflowId = '';
   /** @type {any[]} */
   let rawSteps = [];
-  if (options.workflowId) {
+  if (options.modelSteps) {
+    rawSteps = options.modelSteps;
+    templateName = '模型动态规划';
+  } else if (options.workflowId) {
     const wf = safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', String(options.workflowId));
     if (!wf) throw new Error('工作流不存在');
+    if (!wf.enabled) throw new Error('工作流已停用');
     workflowId = wf.id; templateName = wf.name;
     rawSteps = arrayOf(parseJson(wf.steps, []));
   } else {
@@ -760,25 +944,24 @@ function createRun(db, actorName, role, options) {
     const agentId = String(step.agentId || step.agent_id || '');
     const check = usableAgent(db, agentId, role, actorName);
     if (!check.ok) throw new Error(check.message);
+    if (options.modelSteps && (!check.row.enabled || !check.row.builtin)) throw new Error('工具授权已变化，请重新规划');
     if (!OA.skillOf(step.skill)) throw new Error('步骤技能无效：' + step.skill);
-    if (!(arrayOf(check.row.skills) || []).includes(step.skill) && !step.fromWorkflow) {
-      // 总控模板步骤使用的智能体必须绑定对应技能
-      if (!arrayOf(check.row.skills).includes(step.skill)) throw new Error('智能体「' + check.row.name + '」未绑定技能：' + step.skill);
-    }
+    if (!arrayOf(check.row.skills).includes(step.skill)) throw new Error('智能体「' + check.row.name + '」未绑定技能：' + step.skill);
     if (!OA.canUseAgent({ enabled: true, allowedRoles: arrayOf(check.row.allowed_roles) }, role)) throw new Error('当前岗位角色「' + role + '」无权使用智能体：' + check.row.name);
   }
   const id = newId('RUN');
   const now = new Date().toISOString();
-  const memories = recallMemories(db, { actor: actorName, role }, options.auth || null, goal, 3);
+  const memories = options.memories || recallMemories(db, { actor: actorName, role }, options.auth || null, goal, 3);
+  const refs = memories.map(({ id, updated }) => ({ id, updated }));
   db.prepare('INSERT INTO agent_runs(id,goal,template,workflow_id,source,status,created_by,memories,self_check,calls,duration_ms,tokens,created,updated,finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run(id, goal, templateName, workflowId, options.source || 'manual', '待确认', actorName, JSON.stringify(memories), '{}', 0, 0, 0, now, now, '');
+    .run(id, goal, templateName, workflowId, options.source || 'manual', '待确认', actorName, JSON.stringify(refs), '{}', 0, 0, 0, now, now, '');
   rawSteps.forEach((step, index) => {
     const agentId = String(step.agentId || step.agent_id);
     const skill = OA.skillOf(step.skill) || { levelMin: 'L0', risk: '低' };
     const levelRequired = step.levelRequired || skill.levelMin;
     const risk = step.risk || skill.risk;
-    const requiresApproval = step.requiresApproval !== undefined ? !!step.requiresApproval : (levelRequired === 'L4' || risk === '高');
-    const confirmRequired = step.confirmRequired !== undefined ? !!step.confirmRequired : levelRequired === 'L4';
+    const confirmRequired = !!step.confirmRequired || levelRequired === 'L4' || skill.levelMin === 'L4';
+    const requiresApproval = !!step.requiresApproval || confirmRequired || risk === '高' || skill.risk === '高';
     db.prepare(`INSERT INTO agent_run_steps(id,run_id,seq,stage,title,description,agent_id,skill,level_required,risk,requires_approval,confirm_required,status,approved_by,approved_at,result,error,duration_ms,tokens,calls,created,updated)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id + '-S' + (index + 1), id, index + 1, step.stage || '执行', String(step.title || '步骤').slice(0, 120), String(step.description || '').slice(0, 400),
@@ -814,20 +997,49 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
   const agent = agentRow(db, step.agent_id);
   try {
     if (!agent) throw new Error('智能体不存在：' + step.agent_id);
+    const access = usableAgent(db, step.agent_id, String(context.role || ''), String(context.actor || ''));
+    if (!access.ok) throw new Error(access.message);
+    if (!arrayOf(agent.skills).includes(step.skill) || OA.LEVEL_RANK[step.level_required] > OA.LEVEL_RANK[agent.level]) {
+      throw new Error('智能体技能或授权已变更，请重新核对工作流');
+    }
     const ctx = intelCenter.buildContext(service, context, auth, { today });
     const result = await executeSkill(service, context, auth, step.skill, agent, run.goal, ctx, { memories, today, approvedBy: step.approved_by || '' });
+    if (!result.missingContract && ['draft.generate', 'decision.analyze', 'meeting.notice'].includes(step.skill)) {
+      const prior = safeGet(db, `SELECT id,result FROM agent_run_steps WHERE run_id=? AND seq<? AND stage<>?
+        AND skill='discussion.run' AND status='已执行' ORDER BY seq DESC LIMIT 1`, run.id, step.seq, step.stage);
+      const review = prior && parseJson(prior.result, {});
+      if (review?.discussion) {
+        const { recommendation, opinionCount } = review.discussion;
+        const unresolved = (review.uncertainties || []).slice(0, 5);
+        result.consultation = { stepId: prior.id, recommendation, opinionCount, unresolved };
+        result.text += `\n\n前序会审建议（待人工确认）：${recommendation}。共 ${opinionCount} 条意见。`
+          + unresolved.map((/** @type {string} */ item) => '\n· ' + item).join('');
+        if (step.skill === 'draft.generate' && review.discussion.opinions?.length) {
+          const findings = review.discussion.opinions.slice(0, 8).map(opinion =>
+            `- ${opinion.agentName}（${opinion.risk}风险，${opinion.status}）：${opinion.claim}`
+            + (opinion.quote ? '\n  引用：' + opinion.quote.slice(0, 180) : ''));
+          result.text += '\n\n会审意见摘录\n' + findings.join('\n');
+        }
+      }
+    }
     const duration = Date.now() - start;
     const payload = JSON.stringify(result || {});
+    const stored = payload.length <= 30000 ? payload : JSON.stringify({
+      summary: result.summary, text: String(result.text || '').slice(0, 16000), truncated: true,
+      discussion: result.discussion && { recommendation: result.discussion.recommendation, opinionCount: result.discussion.opinionCount },
+      uncertainties: result.uncertainties?.slice(0, 5), consultation: result.consultation,
+    });
     const tokens = OA.estimateTokens(String(result && (result.text || result.summary) || ''));
-    db.prepare("UPDATE agent_run_steps SET status='已执行', result=?, error='', duration_ms=?, tokens=?, calls=1, updated=? WHERE id=?")
-      .run(payload.slice(0, 30000), duration, tokens, now, step.id);
+    const saved = db.prepare("UPDATE agent_run_steps SET status='已执行', result=?, error='', duration_ms=?, tokens=?, calls=1, updated=? WHERE id=? AND status='待执行'")
+      .run(stored, duration, tokens, now, step.id);
+    if (!saved.changes) return { ok: false, status: '已跳过' };
     db.prepare('INSERT INTO agent_calls(run_id,step_id,agent_id,skill,status,duration_ms,tokens,created) VALUES (?,?,?,?,?,?,?,?)')
       .run(run.id, step.id, step.agent_id, step.skill, '成功', duration, tokens, now);
     return { ok: true, status: '已执行' };
   } catch (error) {
     const duration = Date.now() - start;
     const message = (error && /** @type {any} */ (error).message) || String(error);
-    db.prepare("UPDATE agent_run_steps SET status='失败', error=?, result=?, duration_ms=?, tokens=0, calls=1, updated=? WHERE id=?")
+    db.prepare("UPDATE agent_run_steps SET status='失败', error=?, result=?, duration_ms=?, tokens=0, calls=1, updated=? WHERE id=? AND status='待执行'")
       .run(message.slice(0, 300), JSON.stringify({ summary: '执行失败：' + message, text: '执行失败：' + message }).slice(0, 2000), duration, now, step.id);
     db.prepare('INSERT INTO agent_calls(run_id,step_id,agent_id,skill,status,duration_ms,tokens,created) VALUES (?,?,?,?,?,?,?,?)')
       .run(run.id, step.id, step.agent_id, step.skill, '失败', duration, 0, now);
@@ -835,11 +1047,23 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
   }
 }
 
+const runningTasks = new Set();
+
+async function executeRun(service, context, auth, db, runId) {
+  if (runningTasks.has(runId)) return { ok: false, code: 409, message: '任务正在执行，请稍后刷新' };
+  runningTasks.add(runId);
+  try {
+    return await executeStages(service, context, auth, db, runId);
+  } finally {
+    runningTasks.delete(runId);
+  }
+}
+
 /**
  * 执行/继续任务：阶段并行、审批暂停、失败阻断与断点恢复。
  * @param {any} service @param {any} context @param {any} auth @param {any} db @param {string} runId
  */
-async function executeRun(service, context, auth, db, runId) {
+async function executeStages(service, context, auth, db, runId) {
   const run = safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', runId);
   if (!run) return { ok: false, code: 404, message: '任务不存在' };
   if (run.status === '已取消') return { ok: false, code: 400, message: '任务已取消' };
@@ -847,10 +1071,19 @@ async function executeRun(service, context, auth, db, runId) {
   if (run.status === '已完成') return { ok: true, status: '已完成', waiting: '', failed: '', done: true };
   if (run.status === '待确认') db.prepare("UPDATE agent_runs SET status='执行中', updated=? WHERE id=?").run(new Date().toISOString(), runId);
   const today = todayIso();
-  const memories = parseJson(run.memories, []);
+  const department = directoryOf(auth).find(user => user.username === context.actor)?.department || '';
+  const notes = [];
+  for (const note of safeAll(db, 'SELECT id, content FROM agent_run_notes WHERE run_id=? ORDER BY id DESC LIMIT 3', runId)) {
+    notes.push({ id: 'note-' + note.id, scope: '任务', title: '人工跟进记录（待核实）', content: note.content });
+  }
   let guard = 0;
   while (guard < 30) {
     guard += 1;
+    const current = safeGet(db, 'SELECT status FROM agent_runs WHERE id=?', runId);
+    if (!current || ['已取消', '已暂停'].includes(current.status)) {
+      refreshRunTotals(db, runId);
+      return { ok: true, status: current?.status || '已取消' };
+    }
     const steps = safeAll(db, 'SELECT * FROM agent_run_steps WHERE run_id=? ORDER BY seq', runId);
     let progressed = false;
     for (let i = 0; i < steps.length; i++) {
@@ -883,7 +1116,9 @@ async function executeRun(service, context, auth, db, runId) {
         if (nextNeedsApproval) break;
         batch.push(next);
       }
+      const memories = resolveRunMemories(db, run, context, department).concat(notes);
       await Promise.all(batch.map((item) => runSingleStep(service, context, auth, db, run, item, memories, today)));
+      await new Promise(resolve => setImmediate(resolve));
       progressed = true;
       break;
     }
@@ -905,27 +1140,64 @@ async function executeRun(service, context, auth, db, runId) {
 }
 
 // ---------- 自主任务调度 ----------
+const draining = new WeakSet();
+
+// Each queued run represents an explicit confirmation. Resume only its unfinished stages.
+async function drainTasks(service, auth) {
+  const db = service.store.db;
+  if (draining.has(db)) return;
+  draining.add(db);
+  try {
+    while (true) {
+      const job = safeGet(db, `SELECT q.run_id, r.created_by, r.status FROM agent_background q
+        JOIN agent_runs r ON r.id=q.run_id ORDER BY q.queued LIMIT 1`);
+      if (!job) break;
+      const user = directoryOf(auth).find(item => item.username === job.created_by);
+      let outcome = '账号不可用';
+      if (user && ['员工', '管理员', '审计员'].includes(user.role)) {
+        const context = { actor: user.username, role: user.role };
+        const result = await executeRun(service, context, auth, db, job.run_id);
+        outcome = result.failed ? '步骤失败' : result.status || result.message;
+      }
+      db.prepare('DELETE FROM agent_background WHERE run_id=?').run(job.run_id);
+      logEvent(db, job.created_by, '后台执行结束', job.run_id, { outcome }, new Date().toISOString());
+    }
+  } finally {
+    draining.delete(db);
+  }
+}
+
 /** @param {any} service @param {any} context @param {any} auth @param {any} db @param {any} sched @param {any} ErrorType @param {any} notifier @param {string} today */
 async function executeSchedule(service, context, auth, db, sched, ErrorType, notifier, today) {
   const now = new Date().toISOString();
   let summary = ''; let status = '成功';
   try {
-    if (sched.kind === 'daily_brief') {
+    if (sched.kind === 'daily_review') {
+      const review = await dailyReview(service, context, auth, ErrorType, notifier, today);
+      summary = `简报已生成，待关注 ${review.totalOpen} 项，新增风险 ${review.scan.created} 条，更新 ${review.scan.updated} 条`;
+    } else if (sched.kind === 'daily_brief') {
       const brief = await buildDailyBriefData(service, context, auth, today);
       saveBrief(db, sched.owner, brief);
       summary = `今日智能办公简报已生成（待关注 ${brief.totalOpen} 项）`;
     } else if (sched.kind === 'risk_scan') {
       const res = await intelCenter.handle(service, context, auth, { action: 'scan' }, ErrorType, notifier);
       summary = `风险扫描完成：新增 ${res.created} 条、更新 ${res.updated} 条`;
-    } else if (sched.kind === 'workflow') {
+    } else if (sched.kind === 'workflow' || sched.kind === 'workflow_auto') {
       if (!sched.workflow_id) throw new Error('未配置工作流');
       const wf = safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', sched.workflow_id);
       if (!wf) throw new Error('工作流不存在');
+      const auto = sched.kind === 'workflow_auto';
+      if (auto && (wf.created_by !== sched.owner || sched.created_by !== sched.owner)) throw new Error('自动执行仅限本人配置的自有工作流');
       const goal = text(sched.goal || wf.name, MAX_GOAL);
       const runId = createRun(db, sched.owner, String(context.role || '员工'), { goal, workflowId: wf.id, source: 'schedule', auth });
       summary = `已按工作流「${wf.name}」创建任务 ${runId}（待确认）`;
+      if (auto) {
+        const result = await executeRun(service, context, auth, db, runId);
+        if (!result.ok || result.failed) status = '失败';
+        summary = `工作流「${wf.name}」${status === '失败' ? '执行失败，请检查步骤' : result.status} · ${runId}`;
+      }
       try {
-        await commCenter.notify(service, { actor: sched.owner, recipients: [sched.owner], title: '自主任务已创建协同任务：' + sched.name, body: summary + '，请前往智能体中心确认并执行。', link: '#/agents?tab=runs', urgency: '普通', level: '内部', category: '待办提醒', channels: ['站内'], sourceType: 'agent-schedule', sourceId: sched.id }, notifier);
+        await commCenter.notify(service, { actor: sched.owner, recipients: [sched.owner], title: '协同任务：' + sched.name, body: summary, link: '#/agents?tab=runs&run=' + encodeURIComponent(runId), urgency: '普通', level: '内部', category: '待办提醒', channels: ['站内'], sourceType: 'agent-schedule', sourceId: sched.id }, notifier);
       } catch { /* 通知失败不阻断 */ }
     } else {
       throw new Error('未知自主任务类型：' + sched.kind);
@@ -947,6 +1219,7 @@ async function executeSchedule(service, context, auth, db, sched, ErrorType, not
 async function dispatch(service, auth, ErrorType, notifier, nowArg = {}) {
   const db = service.store.db;
   prepare(db);
+  await drainTasks(service, auth);
   const cst = cstNow();
   const today = nowArg.today || cst.today;
   const time = nowArg.time || cst.time;
@@ -957,7 +1230,7 @@ async function dispatch(service, auth, ErrorType, notifier, nowArg = {}) {
   for (const sched of schedules) {
     if (sched.last_run_day === today) continue;
     const user = users.find((/** @type {any} */ u) => u.username === sched.owner);
-    if (!user) continue;
+    if (!user || !['员工', '管理员', '审计员'].includes(user.role)) continue;
     const context = { actor: sched.owner, role: user.role || '员工' };
     let due = false;
     if (sched.trigger === 'daily') due = !!sched.time && time >= sched.time;
@@ -975,6 +1248,9 @@ async function dispatch(service, auth, ErrorType, notifier, nowArg = {}) {
       due = alerts.some((a) => rules.includes(a.rule));
     }
     if (!due) continue;
+    const claim = db.prepare("UPDATE agent_schedules SET last_run_day=?, last_status='执行中', last_run_at=? WHERE id=? AND enabled=1 AND last_run_day<>? AND updated=?")
+      .run(today, new Date().toISOString(), sched.id, today, sched.updated);
+    if (!claim.changes) continue;
     const res = await executeSchedule(service, context, auth, db, sched, ErrorType, notifier, today);
     results.push(res);
   }
@@ -994,6 +1270,11 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
   const users = directoryOf(auth);
   const usersMap = new Map(users.map((/** @type {any} */ u) => [u.username, u]));
   const me = usersMap.get(actorName) || { username: actorName, role, displayName: actorName, department: '' };
+  const runDetail = (db, row, includeSources = true) => {
+    const run = describeRun(db, row, resolveRunMemories(db, row, context, me.department));
+    if (includeSources && run.project) run.sources = caseMemory(service, context, run.project);
+    return run;
+  };
   const admin = role === '管理员';
   const auditor = role === '审计员';
   const now = new Date().toISOString();
@@ -1008,7 +1289,38 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
   };
   const nameOf = (/** @type {string} */ username) => displayNameOf(users, username);
 
+  if (action === 'workday') {
+    const row = safeGet(db, 'SELECT * FROM agent_briefs WHERE actor=? AND date=? ORDER BY created DESC LIMIT 1', actorName, today);
+    let brief = row ? { ...parseJson(row.content, {}), created: row.created } : null;
+    if (input.refresh === true) {
+      brief = await dailyReview(service, context, auth, ErrorType, notifier, today);
+      audit('更新工作台简报', { totalOpen: brief.totalOpen, scan: brief.scan }, brief.id);
+    }
+    const schedule = safeGet(db, "SELECT id,time,enabled,last_status AS status FROM agent_schedules WHERE owner=? AND kind='daily_review' ORDER BY enabled DESC, updated DESC LIMIT 1", actorName);
+    const runs = safeAll(db, `SELECT r.id,r.goal,r.status,
+      (SELECT content FROM agent_run_notes WHERE run_id=r.id ORDER BY id DESC LIMIT 1) AS note,
+      (SELECT title FROM agent_run_steps WHERE run_id=r.id AND status IN ('待执行','待审批','失败') ORDER BY seq LIMIT 1) AS nextTitle,
+      (SELECT COUNT(*) FROM agent_run_steps WHERE run_id=r.id AND status='失败') AS failures
+      FROM agent_runs r WHERE r.created_by=? AND r.status NOT IN ('已取消','已完成')
+      ORDER BY (r.status='等待审批') DESC, r.updated DESC LIMIT 5`, actorName);
+    const pending = safeGet(db, "SELECT COUNT(*) AS n FROM intel_alerts WHERE actor=? AND status='待确认'", actorName);
+    return { brief, schedule: schedule || null, runs, pending: pending?.n || 0 };
+  }
+
+  if (action === 'run-note') {
+    const runId = text(input.runId, 80);
+    const run = safeGet(db, 'SELECT created_by FROM agent_runs WHERE id=?', runId);
+    if (!run || run.created_by !== actorName) forbid('仅任务创建人可添加跟进记录');
+    const content = text(input.content, 501);
+    if (!content || content.length > 500) fail('跟进记录需为 1–500 字');
+    db.prepare('INSERT INTO agent_run_notes(run_id,actor,content,created) VALUES (?,?,?,?)').run(runId, actorName, content, now);
+    db.prepare('UPDATE agent_runs SET updated=? WHERE id=?').run(now, runId);
+    audit('添加任务跟进记录', { runId }, runId);
+    return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', runId)) };
+  }
+
   if (action === 'overview') {
+    const clients = planning.models(service);
     const favs = favoriteSet(db, actorName);
     const agents = safeAll(db, 'SELECT * FROM agent_definitions ORDER BY builtin DESC, name').map((r) => agentOut(r, favs, role));
     const visibleAgents = admin ? agents : agents.filter((a) => a.enabled || a.createdBy === actorName);
@@ -1032,6 +1344,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const todayBrief = safeGet(db, 'SELECT * FROM agent_briefs WHERE actor=? AND date=? ORDER BY created DESC LIMIT 1', actorName, today);
     return {
       me: { username: actorName, role, displayName: me.displayName || actorName, department: me.department || '' },
+      planning: { available: Boolean(clients.primary), dual: Boolean(clients.primary && clients.secondary) },
       users: users.map((u) => ({ username: u.username, displayName: u.displayName, department: u.department, role: u.role })),
       agents: visibleAgents,
       counts: { agents: visibleAgents.length, enabled: visibleAgents.filter((a) => a.enabled).length, favorites: [...favs].filter((id) => visibleAgents.some((a) => a.id === id)).length },
@@ -1168,15 +1481,93 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
       if (!goalInput) goalInput = wf.name;
     }
     if (!goalInput && !workflowId) fail('请填写任务目标');
+    let modelSteps;
+    let memories;
+    let competition;
+    const project = text(input.project, 64);
+    if (project && !service.listCases(context).items.some(item => item.id === project)
+      && !listMemories(db, actorName, role, me.department, today, { scope: 'project' })
+      .some(item => item.scopeKey === project)) fail('该项目没有可用的授权记忆');
+    let retrieval = '';
+    const compete = input.planning === 'competition';
+    if (input.planning === 'model' || compete) {
+      if (workflowId || action !== 'run-create') fail('模型规划与指定工作流不能同时启用');
+      if (String(input.goal).length > MAX_GOAL) fail('任务目标最多 300 字');
+      if (!planning.models(service).primary) fail('模型不可用，可改选本地业务模板');
+      if (compete && !planning.models(service).secondary) fail('双模型竞争需要两个不同的模型');
+      if (SENSITIVE_PATTERNS.some(pattern => goalInput.match(pattern)) ||
+          (await service.runtime.jevSemantic?.checkInput(goalInput))?.level === 'block') fail('请移除敏感内容后再规划');
+      const agents = OA.BUILTIN_AGENTS.map(agent => agentRow(db, agent.id))
+        .filter(row => row?.enabled && row.builtin && usableAgent(db, row.id, role, actorName).ok)
+        .map(agentSnapshot);
+      try {
+        const plan = await planning.selectPlan(service, goalInput, agents, compete);
+        modelSteps = plan.steps;
+        if (compete) competition = { winner: plan.winner, candidates: plan.candidates, votes: plan.votes, reason: plan.reason };
+      } catch {
+        audit('模型规划未通过', { reason: '无法获得有效工具序列' });
+        fail('模型未返回可执行的工具序列，请重试或改选本地业务模板');
+      }
+    }
+    if (modelSteps || project) {
+      const search = await searchMemory(db, context, me.department, goalInput, { project });
+      retrieval = search.method;
+      memories = search.items.slice(0, 3);
+    }
     let runId;
-    try { runId = createRun(db, actorName, role, { goal: goalInput, workflowId, source: action === 'workflow-run' ? 'workflow' : 'manual', auth }); } catch (error) { fail(((error && /** @type {any} */ (error).message) || String(error))); }
+    const source = modelSteps ? 'model' : action === 'workflow-run' ? 'workflow' : 'manual';
+    try {
+      runId = service.store._transaction(() => {
+        const id = createRun(db, actorName, role, { goal: goalInput, workflowId, source, auth, modelSteps, memories });
+        if (project || competition) {
+          db.prepare('INSERT INTO agent_run_context VALUES (?,?,?)').run(id, project, JSON.stringify(competition || null));
+        }
+        return id;
+      });
+    } catch (error) {
+      fail(error.message || String(error));
+    }
+    if (modelSteps) audit('模型规划已校验', { runId, skills: modelSteps.map(step => step.skill), retrieval, winner: competition?.winner }, runId);
     audit('创建智能体任务', { runId, goal: goalInput.slice(0, 80), workflowId, template: (safeGet(db, 'SELECT template FROM agent_runs WHERE id=?', runId) || {}).template }, runId);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', runId)) };
   }
 
+  if (action === 'case-memory') {
+    const caseId = text(input.caseId, 64);
+    const sources = await searchCaseMemory(service, context, caseId, text(input.q, 120));
+    if (!sources) forbid('案卷不可访问');
+    if (input.related === true) sources.related = projectMail.related(service, context, caseId);
+    return { sources };
+  }
+
+  if (action === 'my-tasks') {
+    const items = safeAll(db, `SELECT id, goal, status, template FROM agent_runs
+      WHERE created_by=? ORDER BY updated DESC LIMIT 12`, actorName);
+    const clients = planning.models(service);
+    const projects = listMemories(db, actorName, role, me.department, today, { scope: 'project' })
+      .map(item => item.scopeKey).filter(Boolean);
+    const cases = service.listCases(context).items.map(({ id, title }) => ({ id, title }));
+    return { items, projects: [...new Set(projects)], cases, model: !!clients.primary, dual: !!clients.primary && !!clients.secondary };
+  }
+
+  if (action === 'run-background') {
+    const runId = text(input.runId, 80);
+    const row = safeGet(db, 'SELECT * FROM agent_runs WHERE id=? AND created_by=?', runId, actorName);
+    if (!row) forbid('仅任务创建人可提交后台执行');
+    if (!['待确认', '执行中'].includes(row.status)) fail('当前状态不可执行，请查看任务详情');
+    if (runningTasks.has(runId) || safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', runId)) {
+      return { run: runDetail(db, row) };
+    }
+    if (safeGet(db, "SELECT 1 FROM agent_run_steps WHERE run_id=? AND status IN ('失败','待审批')", runId)) fail('请先处理失败或审批步骤');
+    db.prepare('INSERT INTO agent_background(run_id,queued) VALUES (?,?)').run(runId, now);
+    audit('确认后台执行', { runId }, runId);
+    setImmediate(() => drainTasks(service, auth).catch(() => console.warn('后台智能任务等待调度重试')));
+    return { run: runDetail(db, row) };
+  }
+
   if (action === 'run-list') {
     const rows = admin || auditor ? safeAll(db, 'SELECT * FROM agent_runs ORDER BY created DESC LIMIT 100') : safeAll(db, 'SELECT * FROM agent_runs WHERE created_by=? ORDER BY created DESC LIMIT 100', actorName);
-    return { items: rows.map((row) => runDetail(db, row)) };
+    return { items: rows.map((row) => runDetail(db, row, false)) };
   }
 
   if (action === 'run-detail') {
@@ -1189,6 +1580,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const access = requireRun(db, text(input.runId || input.id, 80), actorName, role);
     if (!access.ok) { if (access.code === 404) notFound(access.message); forbid(access.message); }
     if (access.row.created_by !== actorName && !admin) forbid('仅任务创建人或管理员可执行任务');
+    if (safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', access.row.id)) fail('任务已提交后台执行');
     const res = await executeRun(service, context, auth, db, access.row.id);
     if (!res.ok) fail(res.message);
     audit('执行智能体任务', { runId: access.row.id, status: res.status, waiting: res.waiting, failed: res.failed }, access.row.id);
@@ -1311,6 +1703,10 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const subject = text(input.subject || input.question || '业务风险讨论', 200);
     if (!subject) fail('请填写讨论主题');
     const discussion = await runDiscussion(service, context, auth, subject, { documentId: text(input.documentId, 80), today });
+    if (input.dual === true) {
+      discussion.consensus = await planning.consult(service, discussion);
+      audit('双模型处置建议', { status: discussion.consensus.status, votes: discussion.consensus.votes.length });
+    }
     const id = newId('DSC');
     db.prepare('INSERT INTO agent_discussions(id,actor,subject,document_id,result,created) VALUES (?,?,?,?,?,?)').run(id, actorName, subject, discussion.document ? discussion.document.id : '', JSON.stringify(discussion), now);
     audit('多智能体讨论', { discussionId: id, subject: subject.slice(0, 80), opinions: discussion.opinions.length, verification: discussion.verification, recommendation: discussion.synthesis.recommendation }, id);
@@ -1324,6 +1720,10 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
 
   if (action === 'memory-list') {
     const options = { scope: text(input.scope, 20), category: text(input.category, 20), q: text(input.q, 80), includeExpired: input.includeExpired === true };
+    if (options.q && input.semantic === true) {
+      const result = await searchMemory(db, context, me.department, options.q, { ...options, q: '' });
+      return { memories: result.items, method: result.method, scopes: OA.MEMORY_SCOPES, categories: OA.MEMORY_CATEGORIES, today };
+    }
     return { memories: listMemories(db, actorName, role, me.department || '', today, options), scopes: OA.MEMORY_SCOPES, categories: OA.MEMORY_CATEGORIES, today };
   }
 
@@ -1338,7 +1738,6 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const scopeRaw = ['personal', 'project', 'department', 'enterprise'].includes(String(input.scope)) ? String(input.scope) : (existing ? existing.scope : 'personal');
     if (scopeRaw === 'enterprise' && !admin) forbid('仅管理员可维护企业级记忆');
     if (!existing && scopeRaw === 'department' && !admin && text(input.scopeKey, 60) !== (me.department || '')) forbid('仅管理员或本部门成员可新增部门记忆');
-    if (!existing && scopeRaw === 'project' && !admin && actorName !== actorName) forbid('无权新增项目记忆');
     const title = text(input.title, 80); const content = text(input.content, 2000);
     if (!title) fail('请填写记忆标题');
     if (!content) fail('请填写记忆内容');
@@ -1376,7 +1775,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
 
   if (action === 'brief') {
     let row = safeGet(db, 'SELECT * FROM agent_briefs WHERE actor=? AND date=? ORDER BY created DESC LIMIT 1', actorName, today);
-    if (!row) {
+    if (!row || input.refresh === true) {
       const brief = await buildDailyBriefData(service, context, auth, today);
       const saved = saveBrief(db, actorName, brief);
       audit('生成今日智能办公简报', { briefId: saved.id, totalOpen: saved.totalOpen }, saved.id);
@@ -1392,15 +1791,23 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const owner = existing ? existing.owner : (admin && input.owner && usersMap.has(String(input.owner)) ? String(input.owner) : actorName);
     const name = text(input.name, 60);
     if (!name) fail('请填写自主任务名称');
-    const kind = ['daily_brief', 'risk_scan', 'workflow'].includes(String(input.kind)) ? String(input.kind) : 'daily_brief';
+    const kind = ['daily_brief', 'risk_scan', 'workflow', 'workflow_auto', 'daily_review'].includes(String(input.kind)) ? String(input.kind) : 'daily_brief';
     const trigger = ['daily', 'condition', 'event'].includes(String(input.trigger)) ? String(input.trigger) : 'daily';
     const time = TIME_RE.test(String(input.time || '08:30')) ? String(input.time || '08:30') : '08:30';
     const rules = String(input.condition || '').split(/[,\s，]+/).filter((r) => CONDITION_RULES.includes(r));
     if ((trigger === 'condition' || trigger === 'event') && !rules.length) fail('条件/事件触发需选择至少一个有效规则：' + CONDITION_RULES.join('、'));
     const workflowId = text(input.workflowId, 80);
-    if (kind === 'workflow') {
+    if (kind === 'daily_review') {
+      if (trigger !== 'daily' || owner !== actorName) fail('每日巡检仅支持本人定时运行');
+      const duplicate = safeGet(db, "SELECT id FROM agent_schedules WHERE owner=? AND kind='daily_review' AND id<>?", owner, id);
+      if (duplicate) fail('已有每日巡检，请刷新后编辑');
+    }
+    if (kind === 'workflow' || kind === 'workflow_auto') {
       const wf = safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', workflowId);
       if (!wf) fail('请选择有效的工作流');
+      if (kind === 'workflow_auto' && (owner !== actorName || wf.created_by !== owner || !wf.enabled || (existing && existing.created_by !== owner))) {
+        forbid('自动执行仅限本人创建并已启用的工作流');
+      }
     }
     if (existing) {
       db.prepare('UPDATE agent_schedules SET name=?, owner=?, kind=?, trigger=?, time=?, condition=?, goal=?, workflow_id=?, enabled=?, updated=? WHERE id=?')
@@ -1442,7 +1849,11 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const row = safeGet(db, 'SELECT * FROM agent_schedules WHERE id=?', text(input.id, 80));
     if (!row) notFound('自主任务不存在');
     if (row.owner !== actorName && !admin) forbid('仅任务所有者或管理员可立即运行');
-    const ownerUser = usersMap.get(row.owner) || { role: '员工' };
+    const ownerUser = usersMap.get(row.owner);
+    if (!ownerUser || !['员工', '管理员', '审计员'].includes(ownerUser.role)) forbid('任务所有者已停用或岗位权限已变更');
+    const claim = db.prepare(`UPDATE agent_schedules SET last_run_day=?,last_run_at=?,last_status='执行中'
+      WHERE id=? AND (last_status<>'执行中' OR last_run_day<>?)`).run(today, now, row.id, today);
+    if (!claim.changes) fail('任务正在执行');
     const res = await executeSchedule(service, { actor: row.owner, role: ownerUser.role || '员工' }, auth, db, row, ErrorType, notifier, today);
     return { result: res, schedule: scheduleOut(safeGet(db, 'SELECT * FROM agent_schedules WHERE id=?', row.id), usersMap) };
   }
@@ -1452,7 +1863,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     return { workflows: rows.map((w) => workflowOut(db, w, usersMap)) };
   }
 
-  if (action === 'workflow-save') {
+  if (action === 'workflow-save' || action === 'workflow-check') {
     const id = text(input.id, 80);
     const existing = id ? safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', id) : null;
     if (existing && existing.created_by !== actorName && !admin) forbid('仅创建人或管理员可编辑工作流');
@@ -1471,12 +1882,19 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
       const skillMeta = OA.skillOf(skill);
       if (!skillMeta) fail('第 ' + (i + 1) + ' 步技能无效：' + skill);
       if (OA.LEVEL_RANK[skillMeta.levelMin] > OA.LEVEL_RANK[agentRowHit.level]) fail(`第 ${i + 1} 步技能需要 ${skillMeta.levelMin}，高于智能体等级 ${agentRowHit.level}`);
-      const risk = text(raw.risk, 10) || skillMeta.risk;
+      const risk = skillMeta.risk === '高' ? '高' : text(raw.risk, 10) || skillMeta.risk;
       steps.push({
         seq: i + 1, agentId: agentRowHit.id, skill, title: text(raw.title, 120) || `${agentRowHit.name}：${skillMeta.name}`,
         description: text(raw.description, 400) || skillMeta.desc, risk, stage: text(raw.stage, 30) || ('阶段 ' + (i + 1)),
         levelRequired: skillMeta.levelMin, requiresApproval: skillMeta.levelMin === 'L4' || risk === '高', confirmRequired: skillMeta.levelMin === 'L4', fromWorkflow: true,
       });
+    }
+    if (action === 'workflow-check') {
+      for (const step of steps) {
+        const access = usableAgent(db, step.agentId, role, actorName);
+        if (!access.ok) fail(access.message);
+      }
+      return { steps };
     }
     const desc = text(input.description, 300);
     if (existing) {
@@ -1587,6 +2005,6 @@ function workflowOut(db, row, usersMap) {
 }
 
 module.exports = {
-  prepare, handle, dispatch, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData,
+  prepare, handle, dispatch, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
   saveBrief, listMemories, recallMemories, computeSelfCheck, findMeetingConflicts, sourceTextOf, agentRow, usableAgent, agentOut,
 };

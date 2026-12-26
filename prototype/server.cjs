@@ -438,7 +438,8 @@ function createConsoleServer({
   imGateway = null,
 } = {}) {
   const AUTH_PUBLIC = new Set([
-    '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/api/login', '/api/logout', '/api/me', '/api/health',
+    '/office-sw.js', '/login.html', '/login.css', '/login.js', '/favicon.svg', '/valley.png',
+    '/api/login', '/api/logout', '/api/me', '/api/health',
     '/confirm.html', '/confirm.js', '/confirm.css', '/sfc1-browser.js',
     '/api/phone/pair', '/api/phone/state', '/api/phone/decision',
     '/meeting-join.html', '/meeting-join.js', '/meeting-mobile.css', '/meeting-terminal.html', '/meeting-terminal.js', '/api/meeting/join',
@@ -1705,7 +1706,12 @@ function createConsoleServer({
           require('./src/office-workbench.cjs').recordDrafts(db,owner,drafts);
           const save = db.prepare(`INSERT INTO writing_drafts VALUES (?,?,?)
             ON CONFLICT(owner,position) DO UPDATE SET data=excluded.data WHERE data<>excluded.data`);
-          for (const [position, draft] of drafts.entries()) save.run(owner, position, JSON.stringify(draft));
+          for (const [position, draft] of drafts.entries()) {
+            const written = save.run(owner, position, JSON.stringify(draft));
+            if (written.changes && typeof draft.agentStep === 'string' && typeof draft.reviewSeries === 'string') {
+              require('./src/agent-center.cjs').recordDelivery(db, owner, draft.agentStep, 'draft.generate', draft.reviewSeries);
+            }
+          }
           db.prepare('DELETE FROM writing_drafts WHERE owner=? AND position>=?').run(owner, drafts.length);
         });
         service.auditAction(owner, '写作保存', { version: version + 1, count: drafts.length });

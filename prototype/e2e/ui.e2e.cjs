@@ -37,6 +37,10 @@ test('智能写作：自动保存、版本恢复与选段改写', { timeout: 450
   assert.match(await body.inputValue(), /发布单位/);
   await page.fill('#w-title', '项目例会');
   await body.fill('请周五参加会议。');
+  await page.click('#writing-focus');
+  assert.equal(await page.isVisible('.w-library'), false);
+  assert.equal(await body.inputValue(), '请周五参加会议。');
+  await page.click('#writing-focus');
   await page.click('#w-save');
   await body.fill('明天开会');
   await page.click('[data-template="邮件"]');
@@ -550,6 +554,11 @@ test('审查工作台：登记结果、统计、返回原稿复审', { timeout: 
   await page.locator('.nav-item[href="#/reviewdesk"].active').waitFor();
   assert.equal(await page.textContent('#crumbs'), '审查工作台');
   await page.locator('[data-history]').filter({ hasText: '待处理 1 项' }).waitFor();
+  const reviewSearch = page.getByPlaceholder('搜索审查编号、人员或问题');
+  await reviewSearch.fill('无匹配审查编号');
+  assert.equal(await page.locator('[data-history] article:visible').count(), 0);
+  await reviewSearch.fill('');
+  await page.locator('[data-history] article:visible').first().waitFor();
   await page.setViewportSize({width:390,height:844});
   await page.locator('.review-heat').waitFor();
   await page.getByText('业务时间线与签章',{exact:true}).click();
@@ -818,7 +827,7 @@ test('产品验收：批量导入和恢复同名版本', { timeout: 30000 }, asy
 test('产品验收：文件批量整理与已授权全文搜索', { timeout: 30000 }, async t => {
   const server = await startServer({ port: 0 });
   t.after(() => server.close());
-  server.service.runtime.knowledge.M2 = { id: 'M2', title: '例会', level: '公开', body: '青竹厅讨论事项' };
+  server.service.runtime.knowledge.M2 = { ...server.service.runtime.knowledge.M2, body: '青竹厅讨论事项' };
   const page = await (await launch(t)).newPage();
   page.setDefaultTimeout(6000);
   await page.goto(server.url);
@@ -833,6 +842,10 @@ test('产品验收：文件批量整理与已授权全文搜索', { timeout: 300
   await page.locator('td small').filter({ hasText: '待复核' }).first().waitFor();
   await page.reload();
   await page.fill('#file-tools input', '青竹厅讨论事项');
+  await page.locator('#file-tools span').filter({ hasText: /^1 项$/ }).waitFor();
+  await page.selectOption('[data-level-filter]', '机密');
+  await page.locator('#file-tools span').filter({ hasText: /^0 项$/ }).waitFor();
+  await page.selectOption('[data-level-filter]', '内部');
   await page.locator('#file-tools span').filter({ hasText: /^1 项$/ }).waitFor();
   assert.equal(await page.locator('[data-doc="M2"]').isVisible(), true);
   await page.check('[aria-label="选择文件 M2"]');
@@ -995,6 +1008,7 @@ test('产品验收：低带宽手机视口下登录、讨论与草稿自动保�
     await page.click('#submit');
     await page.waitForURL(url => !url.pathname.endsWith('login.html'));
     await page.waitForLoadState('load');
+    if (await page.locator('#nav-toggle').isVisible()) await page.click('#nav-toggle');
     await page.locator('#nav-primary a[href="#/writing"]').click();
     await page.waitForSelector('#w-body');
   }
@@ -1019,7 +1033,9 @@ test('产品验收：低带宽手机视口下登录、讨论与草稿自动保�
   });
   const loaded = Date.now();
   await login(reader, 'reader');
+  await reader.tap('#nav-toggle');
   await reader.waitForSelector('#btn-logout:visible');
+  await reader.tap('#nav-shade', { position: { x: 370, y: 200 } });
   const loadMs = Date.now() - loaded;
   assert.ok(loadMs < 60000, '低带宽首屏加载过慢：' + loadMs + 'ms');
   await reader.tap('#w-unread button');
@@ -2446,13 +2462,18 @@ test('UI 会议中心：创建会议、告知同意、上传录音回放、转�
   await loginAs(page, started.url, 'author');
   await page.click('a[href="#/meetings"]');
   await page.waitForSelector('[data-create-box]');
-  await page.click('[data-create-box] summary');
+  await page.click('[data-start-meeting]');
   await page.fill('#meeting-title', '采购预算调整专题会');
   await page.fill('#meeting-agenda', '采购预算调整\n付款安排');
   await page.check('[data-create-user][value="lina"]');
   await page.check('[data-create-material][value="d-e2e"]');
   await page.click('#meeting-create-submit');
   await page.waitForFunction(() => document.querySelector('[data-meeting-title]')?.textContent.includes('采购预算调整专题会'));
+  const meetingSearch = page.getByPlaceholder('搜索会议主题、日期或发起人');
+  await meetingSearch.fill('不存在的会议主题');
+  assert.equal(await page.locator('[data-meeting-open]:visible').count(), 0);
+  await meetingSearch.fill('采购预算');
+  await page.waitForSelector('[data-meeting-open]');
   assert.match(await page.locator('[data-consent-panel] summary').innerText(), /0\/2/);
   await page.click('#meeting-start');
   await page.waitForFunction(() => document.querySelector('[data-meeting-status]')?.textContent.includes('进行中'));
@@ -2957,7 +2978,9 @@ test('UI 监控中心：区域/摄像头接入、实时预览（模拟摄像头�
   await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('AI 检测到'), null, { timeout: 15000 });
   assert.deepEqual(alarmCalls, [true]);
   // 5) 告警事件：确认风险 → 分派给 alice
-  await page.click('[data-monitor-tab="events"]');
+  await page.click('[data-monitor-kpi="today"]');
+  await page.waitForSelector('[data-event-filter-status]');
+  assert.equal(await page.inputValue('[data-event-filter-status]'), 'today');
   await page.waitForSelector('[data-event-item]');
   const eventCard = page.locator('[data-event-item]').filter({ hasText: '烟火' }).first();
   assert.match(await eventCard.innerText(), /紧急/);
@@ -3280,6 +3303,10 @@ test('UI 协同通信中心：统一消息、业务会话关联决策、通知�
   // 2) 统一消息中心：汇总决策执行任务与通知送达状态
   await page.click('[data-comm-tab="inbox"]');
   await page.waitForSelector('[data-comm-inbox]');
+  await page.waitForSelector('[data-inbox-item]');
+  await page.getByPlaceholder('搜索待办标题或内容').fill('无匹配待办测试');
+  assert.equal(await page.locator('[data-inbox-item]:visible').count(), 0);
+  await page.locator('[data-comm-inbox] .center-filter button').click();
   await page.waitForSelector('[data-inbox-item]');
   const inboxText = await page.locator('[data-comm-inbox]').innerText();
   assert.match(inboxText, /决策执行/);
@@ -3686,6 +3713,11 @@ test('UI 智能体中心：广场/自定义/版本、记忆、总控任务与审
   assert.equal(await page.locator('[data-edge-agent]').count(), 6);
   await page.locator('[data-agent-card][data-agent-id="legal"] [data-agent-favorite]').click();
   await page.waitForFunction(() => /已收藏/.test(document.querySelector('[data-agent-card][data-agent-id="legal"]')?.textContent || ''));
+  const agentFilter = page.getByLabel('全部智能体', { exact: true });
+  await agentFilter.selectOption('我的收藏');
+  assert.equal(await page.locator('[data-agent-card]:visible').count(), 1);
+  await page.locator('[data-agent-card][data-agent-id="legal"]').waitFor();
+  await agentFilter.selectOption('');
   await page.click('[data-agent-new]');
   await page.fill('#agent-form-name', '采购比价助手');
   await page.fill('#agent-form-role', '采购');
@@ -3787,14 +3819,28 @@ test('UI 智能体中心：广场/自定义/版本、记忆、总控任务与审
   await page.click('[data-wf-add="legal"]');
   await page.click('[data-wf-add="writing"]');
   await page.waitForFunction(() => document.querySelectorAll('[data-wf-step]').length === 2);
+  await page.dragAndDrop('[data-wf-jump="0"]', '[data-wf-jump="1"]');
+  assert.match(await page.innerText('[data-wf-jump="0"]'), /公文/);
+  await page.click('[data-wf-up="1"]');
+  await page.locator('[data-wf-stage]').first().fill('起草会审');
+  await page.locator('[data-wf-stage]').last().fill('起草会审');
+  await page.click('#workflow-check');
+  await page.locator('[data-workflow-check]').getByText(/权限与技能检查通过/).waitFor();
+  assert.equal(await page.locator('.wf-stage').count(), 1);
   await page.click('#workflow-save');
   await page.waitForFunction(() => [...document.querySelectorAll('[data-workflow-card]')].some((el) => el.textContent.includes('合同审查流程')));
+  await page.locator('[data-workflow-card]').filter({ hasText: '合同审查流程' }).locator('[data-workflow-edit]').click();
+  assert.deepEqual(await page.locator('[data-wf-stage]').evaluateAll(fields => fields.map(el => el.value)), ['起草会审', '起草会审']);
+  await page.click('[data-wf-cancel]');
   await page.locator('[data-workflow-card]').filter({ hasText: '合同审查流程' }).locator('[data-workflow-run]').click();
   await page.waitForSelector('[data-run-detail]');
   const wfAgents = await page.evaluate(() => [...document.querySelectorAll('[data-run-step]')].map((el) => el.getAttribute('data-step-agent')));
   assert.deepEqual(wfAgents, ['legal', 'writing']);
   await page.click('[data-run-execute]');
   await page.waitForSelector('[data-run-detail][data-run-status="已完成"]');
+  await page.click('[data-workflow-replay] summary');
+  await page.click('[data-replay-step="1"]');
+  assert.match(await page.innerText('[data-replay-result]'), /已执行/);
 
   // 6) 学习与评测（员工）：员工无审核按钮；运行评测
   await page.click('[data-agent-tab="learning"]');
@@ -3905,6 +3951,162 @@ test('UI 智能体中心：权限隔离（机密不越界、岗位限制自定�
   assert.equal(adminCtx.status, 200);
   assert.ok(adminCtx.data.results.some((r) => /123 万/.test(r.text || r.summary || '')), '管理员可访问机密文档：' + JSON.stringify(adminCtx.data.results).slice(0, 400));
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
+});
+
+test('UI 工作台：全局入口、关页后台执行、审批停止、报告和会议交接', { timeout: 45000 }, async t => {
+  const auth = new AuthService({ users: [{ username: 'alice', role: '员工', ...hashPassword('password123') }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const contract = { id: 'purchase', title: '仪器采购合同', body: '采购合同\n合同金额：500000元\n预算金额：400000元\n付款条件：签订后支付全部货款。',
+    type: 'document', status: 'available', level: '公开', documentHash: 'sample', owner: null };
+  started.service.listDocuments = () => [contract];
+  started.service.getDocument = id => id === contract.id ? contract : null;
+  started.service.createCase({ caseId: 'CASE-UI', title: '仪器采购' }, { actor: 'alice', role: '员工' });
+  const browser = await launch(t);
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  context.setDefaultTimeout(6500);
+  await loginAs(page, started.url, 'alice');
+  await page.goto(started.url + '/#/agents?tab=runs');
+  await page.waitForSelector('#agent-run-goal');
+  await page.click('#assistant-open');
+  await page.fill('#assistant-input', '检查采购合同并安排下周评审会议');
+  await page.click('#assistant-task');
+  await page.waitForSelector('#team-hint');
+  assert.equal(await page.inputValue('#dash-scene'), 'team');
+  assert.match(await page.inputValue('#dash-command'), /下周评审/);
+  await page.selectOption('#team-project', 'CASE-UI');
+  await page.click('#dash-start');
+  await page.waitForSelector('[data-team-confirm]');
+  assert.equal(await page.locator('[data-team-step]').count(), 11);
+  const accepted = page.waitForResponse(response => response.url().endsWith('/api/agent')
+    && response.request().postDataJSON().action === 'run-background');
+  await page.click('[data-team-confirm]');
+  assert.ok((await accepted).ok());
+  await page.close();
+  const resumed = await context.newPage();
+  await resumed.goto(started.url + '/#/dashboard');
+  await resumed.click('[data-team-history]');
+  await resumed.locator('.team-plan').getByText('等待审批', { exact: true }).waitFor();
+  await resumed.locator('[data-team-step]').filter({ hasText: '生成评审报告' }).click();
+  const report = await resumed.textContent('[data-team-output] pre');
+  assert.match(report, /前序会审建议/);
+  assert.match(report, /仪器采购合同/);
+  const saved = resumed.waitForResponse(response => response.url().endsWith('/api/writing/space') && response.request().method() === 'POST');
+  await resumed.click('[data-team-transfer]');
+  assert.ok((await saved).ok());
+  assert.equal(await resumed.inputValue('#w-body'), report);
+  await resumed.setViewportSize({ width: 390, height: 850 });
+  await resumed.goto(started.url + '/#/dashboard');
+  await resumed.click('[data-team-history]');
+  await resumed.locator('[data-team-receipt]').filter({ hasText: '写作草稿已保存' }).waitFor();
+  await resumed.locator('[data-team-step]').filter({ hasText: '起草会议通知' }).click();
+  assert.ok(await resumed.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await resumed.click('[data-team-transfer]');
+  await resumed.waitForSelector('#meeting-agenda');
+  assert.match(await resumed.inputValue('#meeting-agenda'), /核对会审意见/);
+  assert.equal(await resumed.inputValue('#meeting-case'), 'CASE-UI');
+  assert.equal(await resumed.inputValue('#meeting-date'), '');
+  await resumed.fill('#meeting-date', '2027-03-02T10:00');
+  await resumed.click('#meeting-create-submit');
+  await resumed.waitForSelector('[data-meeting-title]');
+  await resumed.goto(started.url + '/#/dashboard');
+  await resumed.click('[data-team-history]');
+  await resumed.locator('[data-team-step]').filter({ hasText: '起草会议通知' }).click();
+  await resumed.locator('[data-team-receipt]').filter({ hasText: '会议草稿已创建' }).waitFor();
+  await resumed.click('[data-project-timeline] summary');
+  await resumed.fill('[data-case-search] input', '采购项目评审会议');
+  await resumed.click('[data-case-search] button[type=submit]:not([name])');
+  await resumed.locator('[data-project-timeline] summary').filter({ hasText: '匹配 1 条' }).waitFor();
+  assert.match(await resumed.innerText('[data-project-timeline]'), /会议 · 采购项目评审会议/);
+});
+
+test('UI 模型规划：确认执行与检索时保留记忆草稿', { timeout: 45000 }, async t => {
+  const auth = new AuthService({ users: [{ username: 'alice', role: '员工', ...hashPassword('password123') }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  started.service.planner.llm = { chat: async () => JSON.stringify({ skills: ['draft.generate'] }) };
+  const page = await (await launch(t)).newPage();
+  page.setDefaultTimeout(8000);
+  await loginAs(page, started.url, 'alice');
+  await page.goto(started.url + '/#/agents?tab=runs');
+  await page.selectOption('#agent-run-workflow', 'model');
+  await page.waitForSelector('[data-planning-hint]');
+  await page.fill('#agent-run-goal', '起草评审报告');
+  await page.click('#agent-run-create');
+  await page.waitForSelector('[data-run-detail][data-run-status="待确认"]');
+  await page.click('[data-run-execute]');
+  await page.waitForSelector('[data-run-detail][data-run-status="已完成"]');
+  await page.click('[data-agent-tab="memory"]');
+  await page.fill('#memory-title', '尚未保存');
+  await page.fill('[data-memory-search] input', '采购流程');
+  await page.click('[data-memory-search] button');
+  await page.locator('[data-memory-summary]').filter({ hasText: '关键词检索' }).waitFor();
+  assert.equal(await page.inputValue('#memory-title'), '尚未保存');
+});
+
+test('UI 工作台：每日巡检开关、风险扫描、协同任务续办与跟进记录', { timeout: 30000 }, async t => {
+  const auth = new AuthService({ users: [{ username: 'alice', role: '员工', ...hashPassword('password123') }] });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const page = await (await launch(t)).newPage();
+  page.setDefaultTimeout(6000);
+  await loginAs(page, started.url, 'alice');
+  await page.fill('#workday input', '09:15');
+  await page.click('[data-day-save]');
+  await page.waitForSelector('[data-day-stop]');
+  await page.reload();
+  await page.waitForSelector('[data-day-stop]');
+  assert.equal(await page.inputValue('#workday input'), '09:15');
+  await page.click('[data-day-stop]');
+  await page.waitForSelector('[data-day-stop]', { state: 'detached' });
+  await page.click('[data-day-refresh]');
+  await page.locator('#workday').getByText(/本次扫描命中/).waitFor();
+  await page.goto(started.url + '/#/agents?tab=runs');
+  await page.fill('#agent-run-goal', '审查采购合同风险');
+  await page.click('#agent-run-create');
+  await page.click('[data-journal] summary');
+  await page.fill('[data-run-note] input', '待核对发票');
+  await page.click('[data-run-note] button');
+  await page.locator('[data-journal]').getByText('待核对发票').waitFor();
+  await page.goto(started.url + '/#/dashboard');
+  await page.locator('.day-run').filter({ hasText: '待核对发票' }).click();
+  await page.click('[data-journal] summary');
+  assert.match(await page.innerText('[data-journal]'), /待核对发票/);
+});
+
+test('UI 工作台：智能任务到审批、刷新续办、账户隔离与移动导航', { timeout: 45000 }, async t => {
+  const { salt, hash } = hashPassword('password123');
+  const auth = new AuthService({ users: ['alice', 'bob'].map(username => ({ username, role: '员工', salt, hash })) });
+  const started = await startServer({ port: 0, auth });
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(7000);
+  await loginAs(page, started.url, 'alice');
+  await page.selectOption('#dash-scene', 'doc-loop');
+  await page.fill('#dash-command', '字'.repeat(301));
+  await page.click('#dash-start');
+  assert.match(await page.innerText('#flow-result'), /300/);
+  await page.fill('#dash-command', '准备下周采购评审会议通知');
+  await page.click('#dash-start');
+  await page.locator('#flow-result').getByText('查看并审批').waitFor();
+  assert.match(await page.innerText('#flow-result'), /自动起草 · 已完成/);
+  await page.reload();
+  await page.click('[data-flow]');
+  await page.click('#flow-result a');
+  await page.waitForSelector('[data-orch-run-detail][data-run-status="等待审批"]');
+  const other = await browser.newPage();
+  await loginAs(other, started.url, 'bob');
+  const recent = await other.evaluate(() => window.API.post('/api/orch', { action: 'my-recent' }));
+  assert.deepEqual(recent.items, []);
+  await other.setViewportSize({ width: 390, height: 844 });
+  await other.click('#nav-toggle');
+  await other.fill('#nav-search', '写作');
+  assert.equal(await other.locator('.nav-item:visible').count(), 1);
+  await other.click('#nav-primary a[href="#/writing"]');
+  await other.waitForSelector('#w-body');
+  assert.equal(await other.isVisible('#workspace-nav'), false);
 });
 
 // ---------- v0.88 智能编排中心（Grape 式 AI 原生协同） ----------
