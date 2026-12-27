@@ -1,0 +1,14 @@
+services:
+  console:
+    environment:
+      SAFE_OFFICE_BGE_URL: http://ai:7813
+    networks: [default, inference]
+  ai:
+    build: ./prototype/ai
+    volumes:
+      - ./prototype/models/bge-small-zh-v1.5:/app/models/bge-small-zh-v1.5:ro
+    networks: [inference]
+    restart: unless-stopped
+networks:
+  inference:
+    internal: true

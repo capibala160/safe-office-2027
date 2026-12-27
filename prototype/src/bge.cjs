@@ -41,7 +41,7 @@ let pending = 0;
 function run(query,passages,embed=false) {
   if (!enoughMemory()) return Promise.reject(new Error('可用内存不足，跳过本地语义模型'));
   if (!worker) {
-    worker = new Worker(require.resolve('./bge-worker.cjs'),{workerData:directory});
+    worker = new Worker(require.resolve('./bge-worker.cjs'));
     worker.on('exit',()=>{ if (worker===thread) worker=undefined; });
   }
   const thread = worker;
