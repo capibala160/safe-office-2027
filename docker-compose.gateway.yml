@@ -1,0 +1,23 @@
+# Layer on docker-compose.ai.yml only when the model gateway is enabled.
+services:
+  console:
+    environment:
+      SAFE_OFFICE_LLM_ENDPOINT: http://ai:7813/v1
+      SAFE_OFFICE_LLM_KEY: ${SAFE_OFFICE_AI_TOKEN:?Set a private gateway token}
+      SAFE_OFFICE_LLM_MODEL: ${SAFE_OFFICE_LLM_MODEL:-glm-4-flash}
+      SAFE_OFFICE_REVIEW_MODEL: ${SAFE_OFFICE_REVIEW_MODEL:-}
+    depends_on:
+      ai:
+        condition: service_healthy
+  ai:
+    networks: [model_outbound]
+    environment:
+      SAFE_OFFICE_AI_TOKEN: ${SAFE_OFFICE_AI_TOKEN:?Set a private gateway token}
+      SAFE_OFFICE_AI_UPSTREAM_ENDPOINT: ${SAFE_OFFICE_LLM_ENDPOINT:?Set upstream endpoint}
+      SAFE_OFFICE_AI_UPSTREAM_KEY: ${SAFE_OFFICE_LLM_KEY:?Set upstream credential}
+      SAFE_OFFICE_LLM_MODEL: ${SAFE_OFFICE_LLM_MODEL:-glm-4-flash}
+      SAFE_OFFICE_REVIEW_MODEL: ${SAFE_OFFICE_REVIEW_MODEL:-}
+      SAFE_OFFICE_LLM_TIMEOUT_MS: ${SAFE_OFFICE_LLM_TIMEOUT_MS:-60000}
+      SAFE_OFFICE_AI_CONCURRENCY: ${SAFE_OFFICE_AI_CONCURRENCY:-4}
+networks:
+  model_outbound: {}

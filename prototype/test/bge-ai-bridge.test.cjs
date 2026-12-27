@@ -478,7 +478,7 @@ test('FastAPI 入参校验：少于 2 个或超过 512 个 token 返回 422', { 
   for (const ids of [[101], new Array(513).fill(101)]) {
     const { status, body } = await embed(ids);
     assert.equal(status, 422);
-    assert.equal(body.detail, 'Invalid token sequence');
+    assert.equal(body.detail, 'Invalid input');
   }
 });
 
@@ -486,7 +486,7 @@ test('FastAPI 入参校验：非整数 token 返回 422', { skip: skipService },
   for (const ids of [[101, '102'], [101, 102.5], [101, true], [101, null]]) {
     const { status, body } = await embed(ids);
     assert.equal(status, 422, JSON.stringify(ids));
-    assert.equal(body.detail, 'Invalid token sequence');
+    assert.equal(body.detail, 'Invalid input');
   }
 });
 
@@ -503,12 +503,12 @@ test('FastAPI 入参校验：缺少 ids 或非法 JSON 返回 422', { skip: skip
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
   });
   assert.equal(missing.status, 422);
-  assert.equal((await missing.json()).detail, 'Invalid token sequence');
+  assert.equal((await missing.json()).detail, 'Invalid input');
   const malformed = await fetch(serviceUrl + '/v1/embed', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad',
   });
   assert.equal(malformed.status, 422);
-  assert.equal((await malformed.json()).detail, 'Invalid token sequence');
+  assert.equal((await malformed.json()).detail, 'Invalid input');
 });
 
 test('FastAPI 并发：16 个并发推理请求全部成功', { skip: skipService }, async () => {

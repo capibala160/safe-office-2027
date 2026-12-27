@@ -213,6 +213,44 @@ const CHAT_SYSTEM_PROMPT = [
   '缺少要修改的原文时，请用户粘贴或先给出草稿。',
 ].join('\n');
 
+/** @param {Response} response @param {(chunk:string)=>void} emit */
+async function readCompletion(response, emit) {
+  if (!response.body) throw new Error('缺少模型响应');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  let reply = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      const lines = pending.split('\n');
+      pending = done ? '' : lines.pop() || '';
+      if (pending.length > 1048576) throw new Error('模型响应过长');
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        if (raw === '[DONE]') {
+          if (!reply.trim()) throw new Error('模型回复为空');
+          return reply;
+        }
+        const frame = JSON.parse(raw);
+        if (frame.error) throw new Error('模型返回错误');
+        const chunk = frame.choices?.[0]?.delta?.content;
+        if (typeof chunk !== 'string' || !chunk) continue;
+        const part = chunk.slice(0, 4000 - reply.length);
+        reply += part;
+        emit(part);
+        if (reply.length >= 4000) return reply;
+      }
+      if (done) throw new Error('模型回复中断');
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 class HttpLLM {
   deployment = 'cloud';
   /**
@@ -263,12 +301,13 @@ class HttpLLM {
     });
   }
 
-  /** @param {{role: string, content: string}[]} messages */
-  async chat(messages) {
+  /** @param {{role: string, content: string}[]} messages
+   * @param {{onDelta?:(chunk:string)=>void,signal?:AbortSignal}} [options] */
+  async chat(messages, options = {}) {
     return this._request([
       { role: 'system', content: CHAT_SYSTEM_PROMPT },
       ...messages,
-    ], { maxTokens: this.generateMaxTokens, reasoningEffort: this.generateReasoningEffort });
+    ], { ...options, maxTokens: this.generateMaxTokens, reasoningEffort: this.generateReasoningEffort });
   }
 
   /**
@@ -291,7 +330,7 @@ class HttpLLM {
 
   /**
    * @param {{role: string, content: string}[]} messages
-   * @param {{maxTokens?: number, reasoningEffort?: string | null}} budget
+   * @param {{maxTokens?: number, reasoningEffort?: string | null, onDelta?:(chunk:string)=>void, signal?:AbortSignal}} budget
    */
   async _request(messages, budget) {
     const maxTokens = Number(budget.maxTokens) || 0;
@@ -308,14 +347,19 @@ class HttpLLM {
     // 只在上限/档位显式配置时传：默认行为与旧版完全一致
     if (maxTokens > 0) payload.max_tokens = maxTokens;
     if (reasoningEffort) payload.reasoning_effort = reasoningEffort;
+    if (budget.onDelta) payload.stream = true;
+    const timeout = AbortSignal.timeout(this.timeoutMs);
     const resp = await fetch(`${this.endpoint.replace(/\/$/, '')}/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.apiKey}` },
       // 超时必配：模型挂起时不能把整条执行链悬住（fail-fast → 由上层兜底）
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: budget.signal ? AbortSignal.any([timeout, budget.signal]) : timeout,
       body: JSON.stringify(payload),
     });
     if (!resp.ok) throw new Error(`LLM 请求失败：HTTP ${resp.status}`);
+    if (budget.onDelta && resp.headers?.get('content-type')?.includes('text/event-stream')) {
+      return readCompletion(resp, budget.onDelta);
+    }
     const data = await resp.json();
     const text = data.choices?.[0]?.message?.content ?? '';
     if (!text.trim()) throw new Error('LLM 返回空内容');

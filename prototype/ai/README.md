@@ -1,10 +1,10 @@
-# 本地 FastAPI 向量服务
+# 本地 FastAPI 向量与模型服务
 
 从仓库根目录运行。服务与业务端使用同一份 BGE 模型。首次安装先执行 `node prototype/scripts/download-bge.cjs` 准备模型，已有模型可直接启动。
 
 ### 本机启动
 
-使用装有 FastAPI、Uvicorn 和 Pydantic 2 的 Python 3.11 或更高版本（本机实测 Python 3.14 + fastapi 0.136.3 / uvicorn 0.49.0）。第一窗口启动推理服务，复用项目的 Node ONNX 引擎。
+使用装有 FastAPI、Uvicorn、HTTPX 和 Pydantic 2 的 Python 3.11 或更高版本（本机实测 Python 3.14 + fastapi 0.136.3 / uvicorn 0.49.0）。第一窗口启动推理服务，复用项目的 Node ONNX 引擎。
 
 Git Bash：
 
@@ -63,4 +63,36 @@ node --test prototype/test/bge-ai-bridge.test.cjs
 
 ```bash
 SAFE_OFFICE_AI_TEST_URL=http://127.0.0.1:7814 node --test prototype/test/bge-ai-bridge.test.cjs
+```
+
+### 启用统一模型网关
+
+本地启动前，在 FastAPI 进程环境中设置以下变量。使用项目 requirements.txt 安装依赖，Node ONNX 模式也需要 httpx。
+
+| 变量 | 值 |
+| --- | --- |
+| SAFE_OFFICE_AI_TOKEN | 随机生成的内部令牌，单独保管 |
+| SAFE_OFFICE_AI_UPSTREAM_ENDPOINT | 供应商 OpenAI 兼容基础地址，通常以 /v1 结尾 |
+| SAFE_OFFICE_AI_UPSTREAM_KEY | 供应商密钥 |
+| SAFE_OFFICE_LLM_MODEL / SAFE_OFFICE_REVIEW_MODEL | 主模型、可选复核模型，两个进程名称一致 |
+| SAFE_OFFICE_AI_CONCURRENCY | 单进程连接上限，默认 4，最多 32，排队超过 5 秒返回 503 |
+| SAFE_OFFICE_LLM_TIMEOUT_MS | 模型请求超时毫秒数，默认 60000 |
+
+本机 Node 的 SAFE_OFFICE_LLM_ENDPOINT 设为 http://127.0.0.1:7814/v1，SAFE_OFFICE_LLM_KEY 设为上述内部令牌。规划、生成、审查和对话共用该入口。网关仅允许配置的模型名，连接失败时由现有业务层处理。向量地址仍使用不含 /v1 的 SAFE_OFFICE_BGE_URL。
+
+Docker 部署时，prototype/config.env 内保留原供应商 SAFE_OFFICE_LLM_ENDPOINT、SAFE_OFFICE_LLM_KEY 和模型名，另设 SAFE_OFFICE_AI_TOKEN。以下命令会将业务容器的端点和凭据替换为内部地址和令牌，给 AI 容器增加出站网络。宿主机无需发布推理端口。
+
+```powershell
+docker compose --env-file prototype/config.env -f docker-compose.yml -f docker-compose.ai.yml -f docker-compose.gateway.yml up -d --build
+```
+
+普通对话使用 POST /api/chat 并传入 stream: true。返回逐行 JSON，delta 为增量，done 为真时的 reply 为完整回复，error 或缺少结束帧表示失败。写作请求经过完整校验后返回 JSON。
+
+单个 Node 服务在启动时恢复 SQLite 中已确认的后台任务。SAFE_OFFICE_AGENT_WORKERS 默认 2，SAFE_OFFICE_AGENT_PARALLELISM 默认 3。暂停在当前批次完成后生效，失败步骤需要人工重试。双模型竞争计划中的讨论步骤将意见编号、角色、风险和核验状态发给两个模型复核。审批节点仍需人工处理。
+
+本机网关联调使用临时端口和模拟供应商，需已下载 BGE 模型。在仓库根目录运行：
+
+```powershell
+$env:SAFE_OFFICE_AI_TEST_PYTHON = (Get-Command python).Source
+node --test prototype/test/ai-gateway.test.cjs
 ```

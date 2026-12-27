@@ -753,3 +753,62 @@ test('持续学习闭环与质量评测：人工反馈→待审核建议→管�
   const adminEvents = s.ok(await s.agent({ action: 'audit-list' }, 'admin'), 'admin audit').items;
   assert.ok(adminEvents.some((e) => e.action === '发布学习经验'));
 });
+
+test('独立检查同阶段，讨论和报告依次执行', async () => {
+  const skills = ['legal.review', 'finance.check', 'discussion.run', 'draft.generate'];
+  const primary = { chat: async () => JSON.stringify({ skills }) };
+  const plan = await planning.selectPlan(null, '采购合同会审', OA.BUILTIN_AGENTS, false, { primary });
+  assert.deepEqual(plan.steps.map(step => step.stage), ['阶段 1', '阶段 1', '阶段 2', '阶段 3']);
+});
+
+test('重启恢复已确认队列，跳过完成步骤，并发唤醒不重复执行，审批停止', async t => {
+  const s = await setup(t);
+  const ids = [];
+  for (const user of ['alice', 'bob', 'alice']) {
+    const { run } = s.ok(await s.agent({ action: 'run-create', goal: '准备采购项目评审会议' }, user));
+    ids.push(run.id);
+    s.db.prepare("UPDATE agent_run_steps SET status='已执行' WHERE run_id=? AND seq=1").run(run.id);
+    s.db.prepare('INSERT INTO agent_background(run_id,queued) VALUES (?,?)').run(run.id, new Date().toISOString());
+  }
+  await s.server.close();
+  const restarted = await startServer({ port: 0, auth: s.auth, storeFile: path.join(s.dir, 'operations.db') });
+  try {
+    const db = restarted.service.store.db;
+    await agentCenter.drainTasks(restarted.service, s.auth);
+    for (let i = 0; i < 200 && db.prepare('SELECT 1 FROM agent_background').get(); i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(db.prepare('SELECT count(*) n FROM agent_background').get().n, 0);
+    for (const id of ids) {
+      assert.equal(db.prepare('SELECT status FROM agent_runs WHERE id=?').get(id).status, '等待审批');
+      const steps = db.prepare('SELECT calls FROM agent_run_steps WHERE run_id=? ORDER BY seq').all(id);
+      assert.deepEqual(steps.map(step => step.calls), [0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+    }
+  } finally {
+    await restarted.close();
+  }
+});
+
+test('后台双模型会审回写意见，暂停后需明确恢复', async t => {
+  const s = await setup(t);
+  const ask = async input => s.ok(await s.agent(input), input.action);
+  const { run } = await ask({ action: 'run-create', goal: '准备采购项目评审会议' });
+  const runId = run.id;
+  s.db.prepare('INSERT INTO agent_run_context VALUES (?,?,?)').run(runId, '', '{"winner":"primary"}');
+  const vote = { status: '双模型意见分歧，提交人工裁决', votes: [] };
+  const review = t.mock.method(planning, 'consult', async () => vote);
+  await ask({ action: 'run-pause', runId });
+  assert.equal((await s.agent({ action: 'run-background', runId })).status, 400);
+  assert.equal((await ask({ action: 'run-background', runId, resume: true })).run.background, true);
+  let current;
+  for (let i = 0; i < 100; i++) {
+    current = (await ask({ action: 'run-detail', runId })).run;
+    if (!current.background) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(current.status, '等待审批');
+  assert.equal(review.mock.callCount(), 1);
+  const discussion = current.steps.find(step => step.skill === 'discussion.run').result.discussion;
+  assert.deepEqual(discussion.consensus, vote);
+  assert.ok(discussion.opinions.every(item => item.id && item.role && item.verification.status));
+});

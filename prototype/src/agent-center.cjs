@@ -683,7 +683,7 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
       evidence: discussion.opinions.filter((o) => o.quote).slice(0, 5).map((o) => ({ tier: '模型推断', title: o.agentName, quote: String(o.quote).slice(0, 160), locator: o.line ? '第 ' + o.line + ' 行' : '', link: discussion.document ? discussion.document.link : '' })),
       policies: [], inferences: [], uncertainties: discussion.opinions.filter((o) => o.verification.status === '待核实').map((o) => `${o.agentName}意见待核实：${String(o.claim).slice(0, 60)}`),
       disputes: discussion.synthesis.disputes.map((d) => ({ dimension: d.role || d.agentName || '', risk: d.risk, status: d.verification && d.verification.status })),
-      discussion: { subject: discussion.subject, document: discussion.document, opinionCount: discussion.opinions.length, verification: discussion.verification, recommendation: discussion.synthesis.recommendation, confidence: discussion.synthesis.confidence, opinions: discussion.opinions.map((o) => ({ agentName: o.agentName, risk: o.risk, claim: o.claim, quote: o.quote, status: o.verification.status, mitigated: o.verification.mitigated })) },
+      discussion: { subject: discussion.subject, document: discussion.document, opinionCount: discussion.opinions.length, verification: discussion.verification, recommendation: discussion.synthesis.recommendation, confidence: discussion.synthesis.confidence, opinions: discussion.opinions.map((o) => ({ id: o.id, role: o.role, verification: { status: o.verification.status }, agentName: o.agentName, risk: o.risk, claim: o.claim, quote: o.quote, status: o.verification.status, mitigated: o.verification.mitigated })) },
       items: discussion.opinions.map((o) => ({ agent: o.agentName, risk: o.risk, claim: o.claim, status: o.verification.status })),
     };
   } else if (skill === 'evidence.verify') {
@@ -883,9 +883,11 @@ function describeRun(db, row, memories) {
     error: s.error || '', durationMs: Number(s.duration_ms || 0), tokens: Number(s.tokens || 0), calls: Number(s.calls || 0),
   }));
   const metrics = OA.summarizeRun(steps);
+  const queued = safeGet(db, 'SELECT queued FROM agent_background WHERE run_id=?', row.id);
   return {
     id: row.id, goal: row.goal, template: row.template, workflowId: row.workflow_id || '', source: row.source || 'manual',
-    background: !!safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', row.id),
+    background: !!queued,
+    queueStatus: queued ? (runningTasks.has(row.id) ? '后台执行中' : '排队中') : '',
     project: meta?.project || '', competition: parseJson(meta?.competition, null), deliveries,
     status: row.status, createdBy: row.created_by, created: row.created, updated: row.updated, finishedAt: row.finished_at || '',
     memories: memories.map(({ id, scope, scopeLabel, title }) => ({ id, scope, scopeLabel, title })),
@@ -1004,6 +1006,12 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
     }
     const ctx = intelCenter.buildContext(service, context, auth, { today });
     const result = await executeSkill(service, context, auth, step.skill, agent, run.goal, ctx, { memories, today, approvedBy: step.approved_by || '' });
+    if (step.skill === 'discussion.run' && result.discussion && hasModelCompetition(db, run.id)) {
+      const consensus = await planning.consult(service, result.discussion);
+      result.discussion.consensus = consensus;
+      result.text += '\n双模型复核：' + consensus.status;
+      result.uncertainties.unshift(consensus.status);
+    }
     if (!result.missingContract && ['draft.generate', 'decision.analyze', 'meeting.notice'].includes(step.skill)) {
       const prior = safeGet(db, `SELECT id,result FROM agent_run_steps WHERE run_id=? AND seq<? AND stage<>?
         AND skill='discussion.run' AND status='已执行' ORDER BY seq DESC LIMIT 1`, run.id, step.seq, step.stage);
@@ -1026,7 +1034,7 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
     const payload = JSON.stringify(result || {});
     const stored = payload.length <= 30000 ? payload : JSON.stringify({
       summary: result.summary, text: String(result.text || '').slice(0, 16000), truncated: true,
-      discussion: result.discussion && { recommendation: result.discussion.recommendation, opinionCount: result.discussion.opinionCount },
+      discussion: result.discussion && { recommendation: result.discussion.recommendation, opinionCount: result.discussion.opinionCount, consensus: result.discussion.consensus },
       uncertainties: result.uncertainties?.slice(0, 5), consultation: result.consultation,
     });
     const tokens = OA.estimateTokens(String(result && (result.text || result.summary) || ''));
@@ -1045,6 +1053,16 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
       .run(run.id, step.id, step.agent_id, step.skill, '失败', duration, 0, now);
     return { ok: false, status: '失败' };
   }
+}
+
+function hasModelCompetition(db, runId) {
+  const meta = safeGet(db, 'SELECT competition FROM agent_run_context WHERE run_id=?', runId);
+  return !!parseJson(meta?.competition, null);
+}
+
+function concurrency(value, fallback) {
+  const count = Number(value);
+  return Number.isInteger(count) && count > 0 ? Math.min(count, 8) : fallback;
 }
 
 const runningTasks = new Set();
@@ -1076,6 +1094,7 @@ async function executeStages(service, context, auth, db, runId) {
   for (const note of safeAll(db, 'SELECT id, content FROM agent_run_notes WHERE run_id=? ORDER BY id DESC LIMIT 3', runId)) {
     notes.push({ id: 'note-' + note.id, scope: '任务', title: '人工跟进记录（待核实）', content: note.content });
   }
+  const parallelism = concurrency(process.env.SAFE_OFFICE_AGENT_PARALLELISM, 3);
   let guard = 0;
   while (guard < 30) {
     guard += 1;
@@ -1109,7 +1128,7 @@ async function executeStages(service, context, auth, db, runId) {
       }
       // 同阶段可并行的后续待执行且无需审批步骤一起调度
       const batch = [step];
-      for (let j = i + 1; j < steps.length; j++) {
+      for (let j = i + 1; !needsApproval && j < steps.length && batch.length < parallelism; j++) {
         const next = steps[j];
         if (next.stage !== step.stage || next.status !== '待执行') break;
         const nextNeedsApproval = !!next.requires_approval || !!next.confirm_required || next.level_required === 'L4';
@@ -1140,31 +1159,43 @@ async function executeStages(service, context, auth, db, runId) {
 }
 
 // ---------- 自主任务调度 ----------
-const draining = new WeakSet();
+const workers = new WeakMap();
 
-// Each queued run represents an explicit confirmation. Resume only its unfinished stages.
+// SQLite retains confirmations until a worker reaches a durable stopping point.
+// One Node process owns the database. Claim before the first await, including
+// when new jobs arrive during a slow call.
 async function drainTasks(service, auth) {
   const db = service.store.db;
-  if (draining.has(db)) return;
-  draining.add(db);
-  try {
-    while (true) {
-      const job = safeGet(db, `SELECT q.run_id, r.created_by, r.status FROM agent_background q
-        JOIN agent_runs r ON r.id=q.run_id ORDER BY q.queued LIMIT 1`);
-      if (!job) break;
-      const user = directoryOf(auth).find(item => item.username === job.created_by);
-      let outcome = '账号不可用';
-      if (user && ['员工', '管理员', '审计员'].includes(user.role)) {
-        const context = { actor: user.username, role: user.role };
-        const result = await executeRun(service, context, auth, db, job.run_id);
-        outcome = result.failed ? '步骤失败' : result.status || result.message;
+  const limit = concurrency(process.env.SAFE_OFFICE_AGENT_WORKERS, 2);
+  if (!workers.has(db)) workers.set(db, new Set());
+  const active = workers.get(db);
+
+  async function worker() {
+    while (active.size < limit) {
+      const jobs = safeAll(db, `SELECT q.run_id, r.created_by FROM agent_background q
+        JOIN agent_runs r ON r.id=q.run_id
+        ORDER BY ROW_NUMBER() OVER (PARTITION BY r.created_by ORDER BY q.queued, q.rowid),
+          q.queued, q.rowid LIMIT ?`, limit);
+      const job = jobs.find(item => !active.has(item.run_id));
+      if (!job) return;
+      active.add(job.run_id);
+      try {
+        const user = directoryOf(auth).find(item => item.username === job.created_by);
+        let outcome = '账号不可用';
+        if (user && ['员工', '管理员', '审计员'].includes(user.role)) {
+          const context = { actor: user.username, role: user.role };
+          const result = await executeRun(service, context, auth, db, job.run_id);
+          outcome = result.failed ? '步骤失败' : result.status || result.message;
+        }
+        db.prepare('DELETE FROM agent_background WHERE run_id=?').run(job.run_id);
+        logEvent(db, job.created_by, '后台执行结束', job.run_id, { outcome }, new Date().toISOString());
+      } finally {
+        active.delete(job.run_id);
       }
-      db.prepare('DELETE FROM agent_background WHERE run_id=?').run(job.run_id);
-      logEvent(db, job.created_by, '后台执行结束', job.run_id, { outcome }, new Date().toISOString());
     }
-  } finally {
-    draining.delete(db);
   }
+
+  await Promise.all(Array.from({ length: limit - active.size }, worker));
 }
 
 /** @param {any} service @param {any} context @param {any} auth @param {any} db @param {any} sched @param {any} ErrorType @param {any} notifier @param {string} today */
@@ -1554,15 +1585,22 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const runId = text(input.runId, 80);
     const row = safeGet(db, 'SELECT * FROM agent_runs WHERE id=? AND created_by=?', runId, actorName);
     if (!row) forbid('仅任务创建人可提交后台执行');
-    if (!['待确认', '执行中'].includes(row.status)) fail('当前状态不可执行，请查看任务详情');
+    const resume = row.status === '已暂停' && input.resume === true;
+    if (!resume && !['待确认', '执行中'].includes(row.status)) fail('当前状态不可执行，请查看任务详情');
+    if (resume && runningTasks.has(runId)) fail('当前批次正在收尾，请稍后恢复');
     if (runningTasks.has(runId) || safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', runId)) {
       return { run: runDetail(db, row) };
     }
     if (safeGet(db, "SELECT 1 FROM agent_run_steps WHERE run_id=? AND status IN ('失败','待审批')", runId)) fail('请先处理失败或审批步骤');
-    db.prepare('INSERT INTO agent_background(run_id,queued) VALUES (?,?)').run(runId, now);
-    audit('确认后台执行', { runId }, runId);
+    service.store._transaction(() => {
+      if (resume) {
+        db.prepare("UPDATE agent_runs SET status='执行中', updated=? WHERE id=?").run(now, runId);
+      }
+      db.prepare('INSERT INTO agent_background(run_id,queued) VALUES (?,?)').run(runId, now);
+    });
+    audit(resume ? '恢复后台执行' : '确认后台执行', { runId }, runId);
     setImmediate(() => drainTasks(service, auth).catch(() => console.warn('后台智能任务等待调度重试')));
-    return { run: runDetail(db, row) };
+    return { run: runDetail(db, resume ? { ...row, status: '执行中', updated: now } : row) };
   }
 
   if (action === 'run-list') {
@@ -1629,6 +1667,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     if (access.row.created_by !== actorName && !admin) forbid('仅任务创建人或管理员可暂停任务');
     if (!['待确认', '执行中'].includes(access.row.status)) fail('当前任务状态不可暂停：' + access.row.status);
     db.prepare("UPDATE agent_runs SET status='已暂停', updated=? WHERE id=?").run(now, access.row.id);
+    db.prepare('DELETE FROM agent_background WHERE run_id=?').run(access.row.id);
     audit('暂停智能体任务', { runId: access.row.id }, access.row.id);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', access.row.id)) };
   }
@@ -1650,6 +1689,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     if (['已完成', '已取消'].includes(access.row.status)) fail('当前任务状态不可取消');
     db.prepare("UPDATE agent_runs SET status='已取消', updated=? WHERE id=?").run(now, access.row.id);
     db.prepare("UPDATE agent_run_steps SET status='已跳过', result=?, updated=? WHERE run_id=? AND status IN ('待执行','待审批','失败')").run(JSON.stringify({ summary: '任务已取消', text: '任务已取消' }), now, access.row.id);
+    db.prepare('DELETE FROM agent_background WHERE run_id=?').run(access.row.id);
     audit('取消智能体任务', { runId: access.row.id }, access.row.id);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', access.row.id)) };
   }
@@ -2005,6 +2045,6 @@ function workflowOut(db, row, usersMap) {
 }
 
 module.exports = {
-  prepare, handle, dispatch, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
+  prepare, handle, dispatch, drainTasks, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
   saveBrief, listMemories, recallMemories, computeSelfCheck, findMeetingConflicts, sourceTextOf, agentRow, usableAgent, agentOut,
 };

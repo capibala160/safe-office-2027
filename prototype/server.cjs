@@ -877,6 +877,30 @@ function createConsoleServer({
           if (review?.level === 'block') throw new ConsoleError('BAD_REQUEST', '建议稿语义检查未通过');
           return sendJson(res, 200, { ok: true, ...result, reply: checked.reply });
         }
+        if (body.stream === true) {
+          const controller = new AbortController();
+          res.once('close', () => controller.abort());
+          const writeFrame = (/** @type {any} */ frame) => {
+            if (res.destroyed) return;
+            if (!res.headersSent) res.writeHead(200, {
+              'Content-Type': 'application/x-ndjson; charset=utf-8',
+              'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
+            });
+            res.write(JSON.stringify(frame) + '\n');
+          };
+          try {
+            const result = await service.chat(body.messages, {
+              signal: controller.signal,
+              onDelta: (/** @type {string} */ delta) => writeFrame({ delta }),
+            });
+            writeFrame({ done: true, reply: result.reply });
+          } catch (err) {
+            if (res.destroyed) return;
+            if (!res.headersSent) throw err;
+            writeFrame({ error: '回复中断，请重新发送。' });
+          }
+          return res.end();
+        }
         return sendJson(res, 200, { ok: true, ...await service.chat(body?.messages) });
       }
       if (pathname === '/api/commands/preview' && method === 'POST') {
@@ -2589,6 +2613,7 @@ async function startServer({
         require('./src/agent-center.cjs').prepare(instance.store.db);
         require('./src/orchestration-center.cjs').prepare(instance.store.db);
         const agentCenterModule = require('./src/agent-center.cjs');
+        agentCenterModule.drainTasks(instance, auth).catch(() => console.warn('后台智能任务等待调度重试'));
         const agentTimer = setInterval(() => {
           try {
             agentCenterModule.dispatch(instance, auth, ConsoleError, commNotifierConfig).catch(() => console.warn('智能体自主任务调度暂时不可用'));

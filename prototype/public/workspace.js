@@ -252,7 +252,7 @@ window.Workspace = (() => {
           <strong>${esc(item.goal)}</strong><small>${esc(item.id === run?.id ? run.status : item.status)}</small></button>`).join('') || '<p>暂无协作任务</p>'}
         <a href="#/agents?tab=runs">全部协作任务</a></aside>
         ${run ? `<div class="team-plan">
-          <div class="spread"><h3>${esc(run.template)}</h3><span>${run.background ? '后台执行中' : esc(run.status)}</span></div>
+          <div class="spread"><h3>${esc(run.template)}</h3><span>${esc(run.queueStatus || run.status)}</span></div>
           <p>${esc(run.goal)}</p>
           ${run.project ? `<p class="sub-text">项目记忆 · ${esc(run.project)} · ${run.memories.length} 条</p>` : ''}
           ${projectTimeline(run.sources)}
@@ -260,6 +260,8 @@ window.Workspace = (() => {
           ${comparePlans(run.competition)}
           <progress max="100" value="${esc(run.metrics.progress)}" aria-label="完成进度"></progress>
           <div class="btn-row">
+            ${run.background ? '<button class="btn small ghost" data-team-pause>暂停任务</button>' : ''}
+            ${run.status === '已暂停' && !blocked ? '<button class="btn small" data-team-resume>恢复后台执行</button>' : ''}
             ${canStart ? '<button class="btn small" data-team-confirm>确认并后台执行</button>' : ''}
             <a href="#/agents?tab=runs&run=${encodeURIComponent(run.id)}">${run.status === '等待审批' ? '查看待审批步骤' : blocked ? '处理失败步骤' : '任务详情与跟进'}</a>
           </div>
@@ -342,6 +344,8 @@ window.Workspace = (() => {
         return context.navigate('approvals');
       }
       if (button.dataset.teamRun) return open('run-detail', { runId: button.dataset.teamRun });
+      if (button.hasAttribute('data-team-pause')) return open('run-pause', { runId: run.id });
+      if (button.hasAttribute('data-team-resume')) return open('run-background', { runId: run.id, resume: true });
       if (button.hasAttribute('data-team-confirm')) return open('run-background', { runId: run.id });
       if (button.dataset.teamStep) {
         showStep(run.steps.find(step => step.id === button.dataset.teamStep));
@@ -396,7 +400,7 @@ window.Workspace = (() => {
       root.querySelector('#team-options').hidden = !teamSelected();
       hint.textContent = scene.value === 'team'
         ? '本地匹配业务模板，确认后可关闭网页，遇到审批将暂停。'
-        : (scene.value === 'competition' ? '两款模型将分别接收目标并生成计划。' : '目标将发送至配置的模型。')
+        : (scene.value === 'competition' ? '两款模型将分别接收目标并生成计划。会审时仅发送意见编号、角色、风险与核验状态供复核。' : '目标将发送至配置的模型。')
           + '请仅输入可公开内容。项目记忆仅在本地检索。';
       const chatHint = root.querySelector('#dash-chat-hint');
       if (chatHint) chatHint.hidden = Boolean(scene.value);

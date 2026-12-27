@@ -669,6 +669,7 @@
     const log = root.querySelector('#dash-chat-log');
     if (!log) return;
     const messages = chat.pending ? [...chat.messages, { role: 'user', content: chat.pending }] : chat.messages;
+    if (chat.partial) messages.push({ role: 'assistant', content: chat.partial });
     log.hidden = !messages.length;
     root.querySelector('#dash-chat-empty').hidden = Boolean(messages.length);
     log.innerHTML = messages.map(({ role, content }, index) => {
@@ -688,7 +689,8 @@
     const status = root.querySelector('#dash-chat-status');
     status.textContent = chat.pending ? '正在回复…' : chat.error;
     status.classList.toggle('chat-error', Boolean(chat.error));
-    root.querySelector('#dash-send').disabled = Boolean(chat.pending) || !chatReady;
+    root.querySelector('#dash-send').disabled = !chatReady;
+    root.querySelector('#dash-send').textContent = chat.pending ? '停止生成' : '发送对话';
     root.querySelector('#dash-chat-clear').disabled = Boolean(chat.pending) || (!messages.length && !chat.error);
   }
 
@@ -951,21 +953,31 @@
       }
       updateChat();
       try {
-        const result = await API.post('/api/chat', { messages: [...chat.messages.slice(-14), message] });
+        chat.controller = new AbortController();
+        chat.partial = '';
+        const result = await API.chat([...chat.messages.slice(-14), message], chat.controller.signal, delta => {
+          chat.partial += delta;
+          updateChat();
+        });
         chat.messages = [...chat.messages, message, { role: 'assistant', content: result.reply }].slice(-40);
       } catch (err) {
-        chat.error = c.errorText(err);
+        chat.error = chat.controller.signal.aborted ? '已停止生成' : c.errorText(err);
         const activeInput = c.store.route === 'dashboard' && root.querySelector('#dash-command');
         if (typed && c.store.chat === chat && activeInput && !activeInput.value) {
           activeInput.value = content;
           c.store.pendingCommand = content;
         }
       } finally {
+        chat.partial = '';
+        chat.controller = null;
         chat.pending = null;
         updateChat();
       }
     }
-    root.querySelector('#dash-send').addEventListener('click', () => { void sendChat(); });
+    root.querySelector('#dash-send').addEventListener('click', () => {
+      if (chat.pending) chat.controller?.abort();
+      else void sendChat();
+    });
     root.querySelector('#dash-chat-log').addEventListener('click', (event) => {
       const button = event.target.closest('[data-chat-quick]');
       if (button) {

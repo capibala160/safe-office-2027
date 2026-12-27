@@ -1628,8 +1628,8 @@ class ConsoleService {
     };
   }
 
-  /** @param {unknown} input */
-  async chat(input) {
+  /** @param {unknown} input @param {{onDelta?:(chunk:string)=>void,signal?:AbortSignal}} [options] */
+  async chat(input, options = {}) {
     if (!Array.isArray(input) || input.length < 1 || input.length > 15 || input.length % 2 !== 1) {
       throw new ConsoleError('BAD_REQUEST', '对话需要以用户消息开始和结束，最多包含 15 条消息。');
     }
@@ -1645,7 +1645,7 @@ class ConsoleService {
       throw new ConsoleError('CHAT_UNAVAILABLE', '助手需要真实模型：请在 config.env 配置 SAFE_OFFICE_LLM_ENDPOINT 与 SAFE_OFFICE_LLM_KEY 后重启。', 503);
     }
     try {
-      const reply = (await llm.chat(messages)).trim();
+      const reply = (await llm.chat(messages, options)).trim();
       if (!reply) throw new Error('Empty chat reply');
       return { reply: reply.slice(0, 4000) };
     } catch {

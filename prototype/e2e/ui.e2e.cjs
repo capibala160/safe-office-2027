@@ -4360,3 +4360,43 @@ test('UI 智能编排权限与沙箱：管理员配置沙箱/引擎，受限策�
   await alice.waitForSelector('[data-orch-run-detail][data-run-status="已完成"]');
   assert.deepEqual(errors, [], '页面异常：' + errors.join('；'));
 });
+
+test('UI 流式对话：首段可见、停止传至模型、残缺回复不进历史', { timeout: 30000 }, async t => {
+  const { createServer } = require('node:http');
+  const { HttpLLM } = require('../src/llm.cjs');
+  const requests = [];
+  let closed = false;
+  const upstream = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const content = requests.length === 1 ? '第一段' : '完整回复';
+    const frame = Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\r\n\r\n');
+    const split = frame.indexOf(content) + 1;
+    res.write(frame.subarray(0, split));
+    setImmediate(() => res.write(frame.subarray(split)));
+    if (requests.length === 1) res.on('close', () => { closed = true; });
+    else setImmediate(() => res.end('data: [DONE]\n\n'));
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const llm = new HttpLLM({ endpoint: 'http://127.0.0.1:' + upstream.address().port, apiKey: 'test' });
+  const started = await startServer({ port: 0 });
+  started.service.planner.llm = llm;
+  t.after(() => started.close());
+  const browser = await launch(t);
+  const page = await browser.newPage();
+  await page.goto(started.url);
+  await page.fill('#dash-command', '请整理');
+  await page.click('#dash-send');
+  const log = page.locator('#dash-chat-log');
+  await log.getByText('第一段').waitFor({ timeout: 6000 });
+  await page.click('#dash-send');
+  await page.getByText('已停止生成').waitFor();
+  assert.equal(await page.inputValue('#dash-command'), '请整理');
+  await page.click('#dash-send');
+  await log.getByText('完整回复').waitFor();
+  assert.ok(closed);
+  assert.ok(requests.every(req => req.stream && req.messages.length === 2));
+});

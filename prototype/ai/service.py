@@ -1,4 +1,4 @@
-"""Private BGE inference. The Node worker owns tokenization and query chunking."""
+"""Private BGE inference and OpenAI-compatible model gateway."""
 import hashlib
 import hmac
 import httpx
@@ -157,6 +157,9 @@ async def complete(data: Completion, authorization: str = Header(default="")):
                 try:
                     async for chunk in upstream.aiter_bytes():
                         yield chunk
+                except httpx.HTTPError:
+                    # No completion marker: the client discards the interrupted answer.
+                    return
                 finally:
                     await upstream.aclose()
 

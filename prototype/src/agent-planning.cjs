@@ -115,7 +115,18 @@ async function selectPlan(service, goal, agents, compete, clients = models(servi
       reason = '比选未达成有效共识，按规则分排序';
     }
   }
-  const steps = winner.skills.map((key, index) => ({ ...tools.get(key), stage: '阶段 ' + (index + 1) }));
+  // These read-only checks use the same authorized source snapshot. Keep all
+  // other tools (especially discussion and drafting) as dependency barriers.
+  const independent = new Set(['legal.review', 'finance.check', 'contract.obligation',
+    'security.check', 'schedule.check', 'monitor.inspect', 'risk.quantify']);
+  let stage = 0;
+  let parallel = false;
+  const steps = winner.skills.map(key => {
+    const check = independent.has(key);
+    if (!check || !parallel) stage++;
+    parallel = check;
+    return { ...tools.get(key), stage: '阶段 ' + stage };
+  });
   return { steps, candidates, winner: winner.model, votes, reason };
 }
 

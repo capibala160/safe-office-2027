@@ -213,7 +213,7 @@
   }
 
   // ---------- 全局办公助手抽屉（只生成文字，不执行操作） ----------
-  const assistant = { messages: [], pending: false, error: '' };
+  const assistant = { messages: [], pending: false, error: '', partial: '', controller: null };
   let assistantVisible = false;
 
   function renderAssistant() {
@@ -221,7 +221,9 @@
     const status = document.getElementById('assistant-status');
     const send = document.getElementById('assistant-send');
     if (!log || !status || !send) return;
-    const rows = assistant.messages.map((message) => (
+    const messages = assistant.partial
+      ? [...assistant.messages, { role: 'assistant', content: assistant.partial }] : assistant.messages;
+    const rows = messages.map((message) => (
       `<div class="assistant-msg ${message.role}"><span class="assistant-role">${message.role === 'user' ? '你' : '助手'}</span><div>${esc(message.content)}</div></div>`
     )).join('');
     log.innerHTML = rows || '<div class="assistant-empty">问我怎么起草、精简、分条整理办公文字；任务执行请用「新建任务」。</div>';
@@ -235,7 +237,7 @@
       status.textContent = '';
       status.className = 'assistant-status';
     }
-    send.disabled = assistant.pending;
+    send.textContent = assistant.pending ? '停止生成' : '发送';
     log.scrollTop = log.scrollHeight;
   }
 
@@ -274,13 +276,19 @@
     input.value = '';
     renderAssistant();
     try {
-      const res = await API.post('/api/chat', {
-        messages: assistant.messages.slice(-20).map(({ role, content: text }) => ({ role, content: text })),
+      assistant.controller = new AbortController();
+      const res = await API.chat(assistant.messages.slice(-15), assistant.controller.signal, delta => {
+        assistant.partial += delta;
+        renderAssistant();
       });
       assistant.messages.push({ role: 'assistant', content: String(res.reply || '') });
     } catch (err) {
-      assistant.error = errorText(err);
+      assistant.messages.pop();
+      if (!input.value) input.value = content;
+      assistant.error = assistant.controller.signal.aborted ? '已停止生成' : errorText(err);
     } finally {
+      assistant.controller = null;
+      assistant.partial = '';
       assistant.pending = false;
       renderAssistant();
     }
@@ -810,7 +818,8 @@
     document.getElementById('assistant-backdrop')?.addEventListener('click', () => closeAssistant());
     document.getElementById('assistant-form')?.addEventListener('submit', (event) => {
       event.preventDefault();
-      sendAssistant();
+      if (assistant.pending) assistant.controller?.abort();
+      else sendAssistant();
     });
     document.getElementById('assistant-input')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey) {
