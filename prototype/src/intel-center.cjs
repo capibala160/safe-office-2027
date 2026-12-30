@@ -141,7 +141,7 @@ function feedbackRows(db, actor, admin, allForAdmin = true) {
 
 // ---------- 企业级业务上下文（按当前账号权限） ----------
 /**
- * @param {any} service @param {{actor:string, role:string}} context @param {any} auth @param {{today?:string}} [options]
+ * @param {any} service @param {{actor:string, role:string}} context @param {any} auth @param {{today?:string,documentId?:string}} [options]
  */
 function buildContext(service, context, auth, options = {}) {
   const db = service.store.db;
@@ -159,10 +159,15 @@ function buildContext(service, context, auth, options = {}) {
   const documents = [];
   /** @type {any[]} */
   const standards = [];
+  /** @type {any[]} */
   let listed = [];
   try { listed = service.listDocuments(context) || []; } catch { listed = []; }
   const stdByDoc = new Map(safeAll(db, 'SELECT * FROM office_standards').map((/** @type {any} */ row) => [row.doc, row]));
-  for (const item of listed.slice(0, 120)) {
+  const candidates = options.documentId
+    ? [...listed.filter(item => item?.id === options.documentId),
+      ...listed.filter(item => item && item.id !== options.documentId && stdByDoc.has(item.id))]
+    : listed;
+  for (const item of candidates.slice(0, 120)) {
     if (!item || item.deleted) continue;
     let doc = null;
     try { doc = service.getDocument(item.id, context); } catch { doc = null; }

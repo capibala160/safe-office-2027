@@ -912,3 +912,34 @@ test('同账号同项目串行调度，其他项目可并行', async t => {
     else process.env.SAFE_OFFICE_AGENT_WORKERS = previous;
   }
 });
+
+test('指定合同会审隔离同名材料，版本变更和权限撤销后停止使用旧结果', async t => {
+  const s = await setup(t);
+  const call = async body => s.ok(await s.agent(body), body.action);
+  const doc = s.docs.get('d-contract');
+  s.docs.set('other', { ...doc, id: 'other', body: '采购合同\n合同金额：987654元', documentHash: 'other' });
+  s.docs.set('minutes', { ...doc, id: 'minutes', title: '采购合同会议纪要' });
+  const { items } = await call({ action: 'contract-options' });
+  assert.deepEqual(items.map(item => item.doc), ['d-contract','other']);
+  const contract = items[0];
+  const request = { action: 'run-create', goal: '采购合同法务与财务交叉会审并生成风险报告', planning: 'experts', contract };
+  const { run } = await call(request);
+  const done = (await call({ action: 'run-execute', runId: run.id })).run;
+  assert.equal(done.status, '已完成');
+  assert.equal(done.steps.find(step => step.skill === 'discussion.run').result.discussion.document.id, doc.id);
+  assert.match(done.steps.at(-1).result.text, /500000/);
+  assert.doesNotMatch(JSON.stringify(done.steps), /987654/);
+  const pending = (await call(request)).run;
+  doc.body += '\n补充协议：调整付款方式。';
+  assert.equal((await s.agent(request)).status, 400);
+  await s.agent({ action: 'run-execute', runId: pending.id });
+  const stopped = (await call({ action: 'run-detail', runId: pending.id })).run;
+  assert.ok(stopped.steps.some(step => step.status === '失败'));
+  assert.ok(!stopped.steps.some(step => step.status === '已执行'));
+  doc.body = s.contractBody;
+  doc.level = '机密';
+  const hidden = (await call({ action: 'run-detail', runId: run.id })).run;
+  assert.equal(hidden.contract.unavailable, true);
+  assert.doesNotMatch(JSON.stringify(hidden), /500000/);
+  assert.equal((await s.agent({ action: 'run-stream', runId: run.id })).status, 403);
+});

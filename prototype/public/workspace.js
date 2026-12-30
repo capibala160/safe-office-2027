@@ -310,7 +310,7 @@ window.Workspace = (() => {
     function draw() {
       desk.hidden = false;
       const blocked = run?.steps.some(step => ['失败', '待审批'].includes(step.status));
-      const canStart = run && !run.background && !blocked && ['待确认', '执行中'].includes(run.status);
+      const canStart = run && !run.contract?.unavailable && !run.background && !blocked && ['待确认', '执行中'].includes(run.status);
       desk.innerHTML = `<aside><h3>最近任务</h3>
         ${items.map(item => `<button data-team-run="${esc(item.id)}" aria-pressed="${item.id === run?.id}">
           <strong>${esc(item.goal)}</strong><small>${esc(item.id === run?.id ? run.status : item.status)}</small></button>`).join('') || '<p>暂无协作任务</p>'}
@@ -319,6 +319,9 @@ window.Workspace = (() => {
         ${run ? `<div class="team-plan">
           <div class="spread"><h3>${esc(run.template)}</h3><span>${esc(run.queueStatus || run.status)}</span></div>
           <p>${esc(run.goal)}</p>
+          ${run.contract?.unavailable ? '<div class="notice warn">合同版本或权限发生变化，原结果已隐藏。<button type="button" data-reselect>重新选取合同</button></div>'
+            : run.contract ? `<div class="contract-bound">${icon('files')}<div><a href="${esc(run.contract.link)}">${esc(run.contract.title)}</a>
+              <small>指定原文 · 版本 ${esc(run.contract.digest.slice(0,10))}</small></div></div>` : ''}
           ${run.project ? `<p class="sub-text">项目记忆 · ${esc(run.project)} · ${run.memories.length} 条</p>` : ''}
           ${projectTimeline(run.sources)}
           ${run.memories.length ? `<details><summary>已召回记忆</summary>${run.memories.map(item => `<p>${esc(item.title)}</p>`).join('')}</details>` : ''}
@@ -326,7 +329,7 @@ window.Workspace = (() => {
           <progress max="100" value="${esc(run.metrics.progress)}" aria-label="完成进度"></progress>
           <div class="btn-row">
             ${run.background ? '<button class="btn small ghost" data-team-pause>暂停任务</button>' : ''}
-            ${run.status === '已暂停' && !blocked ? '<button class="btn small" data-team-resume>恢复后台执行</button>' : ''}
+            ${run.status === '已暂停' && !blocked && !run.contract?.unavailable ? '<button class="btn small" data-team-resume>恢复后台执行</button>' : ''}
             ${canStart ? '<button class="btn small" data-team-confirm>确认并后台执行</button>' : ''}
             <a href="#/agents?tab=runs&run=${encodeURIComponent(run.id)}">${run.status === '等待审批' ? '查看待审批步骤' : blocked ? '处理失败步骤' : '任务详情与跟进'}</a>
           </div>
@@ -365,7 +368,7 @@ window.Workspace = (() => {
           run = (await request(action, fields)).run;
         }
         if (!active()) return;
-        if (creating && input.value.trim() === fields.goal) {
+        if (creating && !fields.contract && input.value.trim() === fields.goal) {
           input.value = '';
           context.store.pendingCommand = null;
         }
@@ -409,9 +412,10 @@ window.Workspace = (() => {
     }
     desk.onsubmit = findSources;
     desk.onreset = findSources;
-    desk.onclick = event => {
+    desk.onclick = async event => {
       const button = event.target.closest('button');
       if (!button || busy) return;
+      if (button.hasAttribute('data-reselect')) return chooseContract();
       if (button.hasAttribute('data-case-operations')) {
         context.store.caseFilter = button.dataset.caseOperations || run.sources.id;
         return context.navigate('approvals');
@@ -434,12 +438,105 @@ window.Workspace = (() => {
         if (window.innerWidth < 760) desk.querySelector('article').scrollIntoView({ block: 'start' });
       }
       if (button.hasAttribute('data-team-transfer')) {
+        if (run.contract) {
+          const previous = run;
+          await open('run-detail', { runId: previous.id });
+          if (!active() || run === previous || run?.id !== previous.id || run.contract?.unavailable) return;
+        }
         const step = run.steps.find(item => item.id === selected);
         const route = step.skill === 'draft.generate' ? 'writing' : 'meetings';
         context.store.teamTransfer = { route, actor: context.store.bootstrap.authUser.username, step, goal: run.goal, caseId: run.sources?.id };
         context.navigate(route);
       }
     };
+    const picker = root.querySelector('.contract-picker');
+    const query = picker.querySelector('input');
+    const choices = picker.querySelector('[data-contract-list]');
+    const plan = picker.querySelector('[data-contract-plan]');
+    const status = picker.querySelector('[role=status]');
+    let contracts = [];
+    let pickerRevision = 0;
+
+    function filterContracts() {
+      const term = query.value.trim().toLowerCase();
+      const rows = contracts.filter(item => (item.title + ' ' + item.doc).toLowerCase().includes(term));
+      plan.disabled = true;
+      plan.textContent = '生成会审计划';
+      status.textContent = rows.length ? `共 ${rows.length} 份 · 选择一份原文，由法务、财务交叉复核后起草报告`
+        : contracts.length ? '没有匹配的合同' : '最近 120 份文件中没有可读取的采购合同，请先导入合同原文。';
+      choices.innerHTML = rows.map(item => `<label>
+        <input type="radio" name="contract" value="${esc(item.doc)}">
+        <span><strong>${esc(item.title)}</strong><small>${esc(item.doc)} · ${item.unread ? '待授权读取' : '版本 ' + esc(item.digest.slice(0,10))}</small></span>
+      </label>`).join('');
+    }
+
+    async function chooseContract() {
+      if (busy) return;
+      const revision = ++pickerRevision;
+      contracts = [];
+      choices.replaceChildren();
+      query.value = '';
+      plan.disabled = query.disabled = true;
+      status.textContent = '正在核对合同权限与版本…';
+      picker.showModal();
+      try {
+        const data = await request('contract-options');
+        if (!active() || !picker.open || revision !== pickerRevision) return;
+        contracts = data.items;
+        query.disabled = false;
+        filterContracts();
+        query.focus();
+      } catch (err) {
+        if (revision === pickerRevision) status.textContent = context.errorText(err);
+      }
+    }
+    query.oninput = filterContracts;
+    const selection = () => contracts.find(row => row.doc === choices.querySelector(':checked')?.value);
+    choices.onchange = () => {
+      const item = selection();
+      plan.disabled = !item;
+      plan.textContent = item?.unread ? '授权读取原文' : '生成会审计划';
+    };
+    picker.querySelector('a').onclick = () => picker.close();
+    plan.onclick = async () => {
+      const item = selection();
+      if (!item || busy) return;
+      if (item.unread) {
+        const revision = pickerRevision;
+        plan.disabled = query.disabled = true;
+        choices.querySelectorAll('input').forEach(field => { field.disabled = true; });
+        status.textContent = '正在本地读取并核对原文…';
+        try {
+          await context.runCommand({ command: '会审读取：' + item.doc, modelLocation: 'local',
+            tools: ['readDoc'], documentIds: [item.doc] });
+          const data = await request('contract-options');
+          if (!active() || !picker.open || revision !== pickerRevision) return;
+          contracts = data.items;
+          filterContracts();
+          const selected = Array.from(choices.querySelectorAll('input')).find(field => field.value === item.doc);
+          if (!selected || contracts.find(row => row.doc === item.doc)?.unread) {
+            status.textContent = '未能核对合同正文，请检查文件内容、读取权限和安全审计。';
+          } else {
+            selected.click();
+            status.textContent = '已读取原文，请核对名称与版本后生成计划。';
+          }
+        } catch (err) {
+          if (revision === pickerRevision) {
+            filterContracts();
+            status.textContent = context.errorText(err);
+          }
+        } finally {
+          if (revision === pickerRevision) query.disabled = false;
+        }
+        return;
+      }
+      picker.close();
+      return open('run-create', {
+        goal: '采购合同法务与财务交叉会审并生成风险报告 · ' + item.digest.slice(0,10), planning: 'experts',
+        contract: { doc: item.doc, digest: item.digest },
+      });
+    };
+    root.querySelector('[data-contract-open]').onclick = chooseContract;
     root.querySelector('[data-team-history]').onclick = () => open('history');
     root.querySelector('[data-team-example]').onclick = () => {
       if (busy) return;

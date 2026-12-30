@@ -1247,7 +1247,10 @@ function createConsoleServer({
           const access = require('./src/agent-center.cjs').requireRun(service.store.db, input.runId, context.actor, context.role);
           if (!access.ok) throw new ConsoleError('FORBIDDEN', access.message, access.code);
           const cursor = Number.isSafeInteger(input.after) && input.after >= 0 ? input.after : 0;
-          return require('./src/team-runtime.cjs').subscribe(service.store.db, access.row.id, cursor, res);
+          const pin = service.store.db.prepare('SELECT doc,digest FROM agent_run_contract WHERE run_id=?').get(access.row.id);
+          const check = pin ? () => Boolean(require('./src/agent-center.cjs').currentContract(service, context, pin)) : null;
+          if (check && !check()) throw new ConsoleError('FORBIDDEN', '合同版本或权限已变化', 403);
+          return require('./src/team-runtime.cjs').subscribe(service.store.db, access.row.id, cursor, res, check);
         }
         const result = await require('./src/agent-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
         return sendJson(res, 200, { ok: true, ...result });

@@ -5,6 +5,13 @@
 
 ## 版本记录
 
+- **v0.92.0 指定采购合同智能会审（2026-12-30）**。第一轮产品交付优化：打通「指定采购合同 → 多智能体会审 → 风险报告 → 写作草稿」闭环（详见 [docs/155](docs/155-指定采购合同智能会审-2026-12-30.md)）：
+  - **合同选择与原文授权**（`public/views.js`、`public/workspace.js`、`public/product.css`、`src/agent-center.cjs`、`src/planner.cjs`）：工作台「指定合同会审」入口与选择器（标题/编号搜索、待授权读取/版本标识、移动端适配）；`contract-options` 返回当前可见合同候选（排除纪要/录音/会议记录等非合同材料，最多 120 份文件）；「授权读取原文」走受限模板命令 `会审读取：IMP-…`（校验授权文档、注册 `readDoc` 并写审计），摘要为 `sha256([id,title,hash,body前20000字])`。
+  - **合同隔离与引用核验**：`run-create` 携带 `contract {doc,digest}` 时在同一事务写入 `agent_run_contract`；合同模式上下文以目标合同为首并仅补充授权制度，法务/财务/交叉复核复用同一上下文；起草报告过滤不在合同正文中的引用与重复事实，关闭长期记忆与已审核经验注入。
+  - **版本与权限复核**：`run-create`、每步完成后、`run-execute`、`run-detail`、`run-stream` 订阅均重新核对合同可见性、删除/污染/密级、摘要与是否变为制度文档；变化后返回「合同版本或访问权限已变化」，隐藏旧结果、断开消息流、禁用确认/恢复并提示重新选取；转交写作草稿前重新拉取详情确认结果有效；步骤补充 `agentName`。
+  - **演示材料与验收**：`prototype/demo/采购合同会审/` 三份虚构材料（星河 500000 元/预算 400000 元、云帆 260000 元、纪要 880000 元）与操作指南；实测正确识别超预算 100000 元（25%）并排除干扰金额。
+  - 测试与回归：智能体/安全/硬件专项 **76/76**；浏览器交互 **11/11**（含指定会审 E2E）；`npm run eval:agent` **9/9**；全量 `npm test` 957 项（944 通过 + 13 跳过）；`typecheck:strict` 通过；ESLint 0 error；版本号统一 0.92.0；线上两实例仍为 v0.91.0（待发布）。
+
 - **v0.91.0 前端升级与 React 迁移（2026-12-30）**。工作台前端升级并引入 React 19 构建链（详见 [docs/153](docs/153-前端升级与React迁移-2026-12-30.md)，部署见 [docs/154](docs/154-版本部署-v0.91.0-2026-12-30.md)）：
   - **React 构建链与部分迁移**（`prototype/frontend.tsx`、`tsconfig.ui.json`、`vite.config.mjs`、`public/product.css`、`Dockerfile`、`package.json`）：React 19 + lucide-react，Vite 输出 IIFE `public/ui-dist/office.js`（`window.OfficeUI`，`npm run build:ui`，`prepare` 自动构建，产物不入库）；`office-pulse` 工作概览条、快捷导航弹窗与移动底栏；`OfficeUI.metrics / team / dashboard / findings`；多业务页面统计组件优先走 React，旧实现保留回退；主题三态（浅色/深色/跟随系统）。
   - **数字员工协作团队**（`public/agent-center.js`、`public/workspace.js`）：任务详情按成员分组展示成员卡片（姓名、模型、累计耗时、阶段步骤与状态），点击步骤定位并聚焦步骤行；协作步骤补充责任人/阶段副标题。

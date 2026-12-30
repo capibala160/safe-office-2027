@@ -126,3 +126,29 @@ dialog.office-review { width: min(1280px,96vw); max-width: 96vw; max-height: 93d
   .risk-columns button { display: flex !important; }
   .daily-bars,.review-heat { overflow: visible; print-color-adjust: exact; }
 }
+
+.contract-picker {
+  width: min(560px,94vw); max-height: 85dvh; border: 0; padding: 22px;
+  color: var(--studio-text); background: var(--studio-surface); border-radius: 18px;
+}
+.contract-picker::backdrop { background: #11263866; }
+.contract-picker :is(header,footer) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.contract-picker header { margin-bottom: 16px; }
+.contract-picker h2 { margin: 0; font-size: 20px; }
+.contract-picker footer { border-top: 1px solid var(--studio-border); padding-top: 15px; }
+.contract-picker p,.contract-picker small { color: var(--studio-muted); font-size: 13px; }
+[data-contract-list] { max-height: 42dvh; overflow: auto; margin-bottom: 14px; }
+.contract-picker label,.contract-bound { display: flex; align-items: center; gap: 12px; padding: 14px; border-radius: 10px; overflow-wrap: anywhere; }
+.contract-picker label { cursor: pointer; }
+.contract-picker label:hover { background: var(--studio-bg); }
+.contract-picker label:has(:checked),.contract-bound { background: var(--studio-accent-soft); }
+.contract-picker input[type=radio] { width: 16px; accent-color: var(--studio-accent); flex-shrink: 0; }
+.contract-picker small,#team-desk .contract-bound small { display: block; margin: 5px 0 0; white-space: normal; }
+.contract-bound svg { width: 20px; flex-shrink: 0; color: var(--studio-accent); }
+.team-shortcuts [data-contract-open] svg { width: 16px; height: 16px; }
+
+@media (max-width:700px) {
+  .team-shortcuts:has([data-contract-open]) { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+  .team-shortcuts:has([data-contract-open]) > * { white-space: normal; justify-content: center; padding: 8px 4px; font-size: 12px; }
+  .contract-picker { padding: 16px; }
+}

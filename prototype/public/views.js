@@ -806,9 +806,16 @@
         </div>
         ${canRun ? `<div class="team-shortcuts">
           <button type="button" data-team-example>采购合同审查与评审会 ${icon('arrow')}</button>
+          <button type="button" data-contract-open>${icon('reviewdesk')} 指定合同会审</button>
           <button type="button" data-team-history>最近协作任务</button>
           <a href="#/orchestration?tab=studio">流程设计器 ${icon('arrow')}</a>
         </div>` : ''}
+        ${canRun ? `<dialog class="contract-picker" aria-labelledby="contract-heading">
+          <header><h2 id="contract-heading">选择采购合同</h2><form method="dialog"><button class="btn ghost small">关闭</button></form></header>
+          <input class="input" type="search" placeholder="按合同名称或编号搜索" aria-label="搜索采购合同">
+          <p role="status"></p><div data-contract-list></div>
+          <footer><a href="#/files">去文件管理</a><button type="button" class="btn" data-contract-plan disabled>生成会审计划</button></footer>
+        </dialog>` : ''}
         ${canRun ? '<div id="flow-result" hidden></div>' : ''}
       </section>
       ${canRun ? `<office-pulse approvals="${opsRes ? pending.length : '—'}"></office-pulse><section id="team-desk" aria-label="协作任务与成果" hidden></section>` : ''}

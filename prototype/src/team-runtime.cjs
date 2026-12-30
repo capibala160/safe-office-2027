@@ -43,11 +43,15 @@ function history(db, runId, after = 0) {
 }
 
 // A short-lived subscription is reopened through the normal authenticated route.
-/** @param {any} db @param {string} runId @param {number} after @param {import('node:http').ServerResponse} res */
-function subscribe(db, runId, after, res) {
+/** @param {any} db @param {string} runId @param {number} after @param {import('node:http').ServerResponse} res @param {(() => boolean) | null} [check] */
+function subscribe(db, runId, after, res, check) {
   const bus = channel(db);
-  const write = (/** @type {any} */ frame) => {
+  const send = (/** @type {any} */ frame) => {
     if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(frame) + '\n');
+  };
+  const write = (/** @type {any} */ frame) => {
+    if (check && !check()) return close();
+    send(frame);
   };
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8',
     'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -61,7 +65,7 @@ function subscribe(db, runId, after, res) {
   const timer = setTimeout(close, 15000);
   res.once('close', close);
   const rows = history(db, runId, after);
-  rows.forEach(write);
+  rows.forEach(send);
   if (rows.length === 500 || !db.prepare('SELECT 1 FROM agent_background WHERE run_id=?').get(runId)) return close();
   bus.on(runId, write);
   bus.once('end:' + runId, close);

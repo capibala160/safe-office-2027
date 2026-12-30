@@ -284,6 +284,18 @@ class GuardedPlanner {
     authorizedTools = null, authorizedDocs = null,
     authorizedAudios = null, authorizedImages = null,
   } = {}) {
+    if (command.startsWith('会审读取：')) {
+      const sourceId = /^会审读取：(IMP-[A-Za-z0-9_-]{1,100})$/.exec(command)?.[1];
+      if (!sourceId || !authorizedDocs?.includes(sourceId) || !docs.some(doc => doc.id === sourceId)) {
+        throw new Error('请选择有权读取的会审原文');
+      }
+      const outcome = validatePlan([{ action: 'readDoc', args: { id: sourceId } }], {
+        command, docs, registry: this.registry, authorizedTools, enforceToolAuthorization: true,
+      });
+      if (outcome.findings.length) throw new Error('会审需要读取资料权限');
+      this.audit.append('模板规划', { template: '会审读取', sourceId });
+      return { ...outcome, contextInfo: { modelLocation: 'local', sent: [], withheld: [] } };
+    }
     if (command.startsWith('纪要归档：')) {
       const sourceId = /^纪要归档：([A-Za-z0-9_-]{1,120})$/.exec(command)?.[1];
       if (!sourceId || !authorizedDocs?.includes(sourceId) || !docs.some((doc) => doc.id === sourceId)) {

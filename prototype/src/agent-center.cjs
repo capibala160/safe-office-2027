@@ -100,6 +100,10 @@ function prepare(db) {
       run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
       project TEXT NOT NULL, competition TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS agent_run_contract (
+      run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+      doc TEXT NOT NULL, digest TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS agent_deliveries (
       step_id TEXT NOT NULL, target TEXT NOT NULL, created TEXT NOT NULL,
       PRIMARY KEY(step_id,target)
@@ -464,6 +468,33 @@ function procurementSources(bundle, goal, documentId) {
   };
 }
 
+const changedContract = '合同版本或访问权限已变化，请重新选取合同并生成计划。';
+
+function contractVersion(doc) {
+  return crypto.createHash('sha256').update(JSON.stringify([doc.id, doc.title, doc.hash, doc.body])).digest('hex');
+}
+
+function currentContract(service, context, pin) {
+  try {
+    if (!service.listDocuments(context).some(item => item.id === pin.doc && !item.deleted)) return null;
+    const doc = service.getDocument(pin.doc, context);
+    if (!doc?.body || doc.deleted || doc.tainted || (doc.level === '机密' && context.role !== '管理员')) return null;
+    const digest = contractVersion({ id: pin.doc, title: doc.title || pin.doc, hash: doc.documentHash || '', body: doc.body.slice(0,20000) });
+    if (digest !== pin.digest || service.store.db.prepare('SELECT 1 FROM office_standards WHERE doc=?').get(pin.doc)) return null;
+    return { title: doc.title, doc: pin.doc, digest, link: '#/files?id=' + encodeURIComponent(pin.doc) };
+  } catch { return null; }
+}
+
+function contractContext(service, context, auth, today, pin) {
+  const ctx = intelCenter.buildContext(service, context, auth, { today, documentId: pin?.doc });
+  ctx.bundle = procurementSources(ctx.bundle, '采购合同', pin?.doc);
+  if (pin) {
+    const doc = ctx.bundle.documents[0];
+    if (!doc || contractVersion(doc) !== pin.digest) throw new Error(changedContract);
+  }
+  return ctx;
+}
+
 const missingContract = '未找到可读取的采购合同正文，请补充合同后重新审查。';
 
 /** @param {any} bundle @param {string} subject @param {string} [docId] */
@@ -499,7 +530,7 @@ function sourceTextOf(bundle) {
  */
 async function runDiscussion(service, context, auth, subject, options = {}) {
   const today = options.today || todayIso();
-  const ctx = intelCenter.buildContext(service, context, auth, { today });
+  const ctx = options.reviewContext || intelCenter.buildContext(service, context, auth, { today });
   const bundle = procurementSources(ctx.bundle, subject, options.documentId);
   const doc = pickPrimaryDoc(bundle, subject, options.documentId || '');
   /** @type {any[]} */
@@ -591,7 +622,7 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
   const today = options.today || todayIso();
   const prefs = bundle.preferences || {};
   const memories = options.memories || [];
-  const experiences = agentExperiences(db, agent.id);
+  const experiences = options.documentId ? [] : agentExperiences(db, agent.id);
   const q = String(goal || '').trim();
   const query = bundle === ctx.bundle ? q : '采购合同金额、预算、付款条件、履约风险与制度依据';
   const answer = () => OI.answerQuestion(query || '请汇总当前业务与风险情况', bundle, { preferences: prefs, withRelations: false });
@@ -615,6 +646,17 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
     result = { summary: ans.summary, text: `${ans.summary}\n${ans.facts.slice(0, 4).map((f) => `- [${f.tier}] ${f.title}${f.locator ? '（' + f.locator + '）' : ''}：${String(f.quote || f.text).slice(0, 100)}`).join('\n')}`, evidence: mapEvidence(ans.facts), policies: mapPolicies(ans.policies), inferences: ans.inferences, uncertainties: ans.toVerify.map((v) => v.text) };
   } else if (skill === 'draft.generate') {
     const ans = await answer();
+    if (options.documentId && doc) {
+      const seen = new Set();
+      ans.facts = ans.facts.filter(fact => {
+        const quote = String(fact.quote || fact.text || '').trim();
+        if (!quote || quote === doc.title || !doc.body.includes(quote)) return false;
+        const key = quote.replace(/[。；;]+$/, '');
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
     const memLines = memories.length ? `\n\n七、参考授权记忆\n${memories.map((m) => `- [${m.scopeLabel || m.scope}] ${m.title}：${String(m.content).slice(0, 120)}`).join('\n')}` : '';
     const expLines = experiences.length ? `\n\n八、已审核经验\n${experiences.map((e) => `- ${String(e.content).slice(0, 140)}`).join('\n')}` : '';
     const text = `【${q || '业务材料'} · 草稿】\n一、背景与目标\n${q || '未填写目标'}。\n\n二、关键事实\n${ans.facts.slice(0, 5).map((f) => `- ${f.title}${f.locator ? '（' + f.locator + '）' : ''}：${String(f.quote || f.text).slice(0, 120)}`).join('\n') || '- （暂无直接原文）'}\n\n三、制度依据\n${ans.policies.slice(0, 5).map((p) => `- 《${p.title}》v${p.revision || 1}${p.effective ? '（生效 ' + p.effective + '）' : ''}：${String(p.quote || '').slice(0, 100)}`).join('\n') || '- （未检索到可访问制度）'}\n\n四、风险与推断\n${ans.inferences.slice(0, 5).map((i) => `- ${i.text}`).join('\n') || '- 暂无规则推断'}\n\n五、待核实事项\n${ans.toVerify.slice(0, 4).map((v) => `- ${v.text}`).join('\n') || '- 暂无'}\n\n六、说明\n本内容为本地规则生成的草稿，需人工确认后方可使用；不调用外部模型，不自动正式发布。${memLines}${expLines}`;
@@ -678,7 +720,7 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
       result = { summary: `已对比 ${rows.length} 份报价材料，最低金额：${sorted[0].title}${sorted[0].amount !== null ? '（' + sorted[0].amount + ' 元）' : ''}`, text: sorted.map((r) => `- ${r.title}：${r.amount === null ? '未提取到金额' : r.amount + ' 元'}`).join('\n') + '\n请核对报价口径、税率与交付范围是否一致。', evidence: rows.filter((r) => r.quote).slice(0, 4).map((r) => ({ tier: '原文事实', title: r.title, quote: r.quote })), policies: [], inferences: [], uncertainties: rows.some((r) => r.amount === null) ? ['部分报价未提取到金额'] : [], items: rows };
     }
   } else if (skill === 'discussion.run') {
-    const discussion = await runDiscussion(service, context, auth, q || (doc && doc.title) || '业务风险讨论', { documentId: options.documentId || '', today });
+    const discussion = await runDiscussion(service, context, auth, q || (doc && doc.title) || '业务风险讨论', { documentId: options.documentId || '', today, reviewContext: ctx });
     result = {
       summary: `多智能体讨论完成：${discussion.opinions.length} 条意见（${discussion.redteam.summary}）；综合建议：${discussion.synthesis.recommendation}`,
       text: `${discussion.synthesis.summary}\n\n各智能体意见：\n${discussion.opinions.map((o) => `- [${o.agentName} · ${o.risk}] ${o.claim}${o.quote ? '（原文：' + String(o.quote).slice(0, 50) + '）' : ''} → 反向核验：${o.verification.status}${o.verification.mitigated ? '（存在缓解性材料）' : ''}`).join('\n')}\n\n控制条件：\n${discussion.synthesis.conditions.map((c) => `- ${c}`).join('\n') || '- 无'}\n（本地规则综合，需人工确认，不构成正式决定）`,
@@ -884,8 +926,9 @@ function describeRun(db, row, memories) {
   const meta = safeGet(db, 'SELECT * FROM agent_run_context WHERE run_id=?', row.id);
   const deliveries = safeAll(db, `SELECT s.id AS stepId,s.skill,d.target,d.created
     FROM agent_run_steps s JOIN agent_deliveries d ON d.step_id=s.id WHERE s.run_id=? ORDER BY d.created`, row.id);
-  const steps = safeAll(db, 'SELECT * FROM agent_run_steps WHERE run_id=? ORDER BY seq', row.id).map((/** @type {any} */ s) => ({
-    id: s.id, seq: s.seq, stage: s.stage, title: s.title, description: s.description, agentId: s.agent_id, skill: s.skill,
+  const steps = safeAll(db, `SELECT s.*,a.name AS agentName FROM agent_run_steps s
+    LEFT JOIN agent_definitions a ON a.id=s.agent_id WHERE s.run_id=? ORDER BY s.seq`, row.id).map((/** @type {any} */ s) => ({
+    id: s.id, seq: s.seq, stage: s.stage, title: s.title, description: s.description, agentId: s.agent_id, agentName: s.agentName, skill: s.skill,
     levelRequired: s.level_required, risk: s.risk, requiresApproval: !!s.requires_approval, confirmRequired: !!s.confirm_required,
     status: s.status, approvedBy: s.approved_by || '', approvedAt: s.approved_at || '', result: parseJson(s.result, {}),
     error: s.error || '', durationMs: Number(s.duration_ms || 0), tokens: Number(s.tokens || 0), calls: Number(s.calls || 0),
@@ -1012,9 +1055,11 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
     if (!arrayOf(agent.skills).includes(step.skill) || OA.LEVEL_RANK[step.level_required] > OA.LEVEL_RANK[agent.level]) {
       throw new Error('智能体技能或授权已变更，请重新核对工作流');
     }
-    const ctx = intelCenter.buildContext(service, context, auth, { today });
+    const pin = db.prepare('SELECT doc,digest FROM agent_run_contract WHERE run_id=?').get(run.id);
+    const ctx = pin ? contractContext(service, context, auth, today, pin)
+      : intelCenter.buildContext(service, context, auth, { today });
     team.publish(db, step, '组长', agent.name, '委派', step.title);
-    const result = await executeSkill(service, context, auth, step.skill, agent, run.goal, ctx, { memories, today, approvedBy: step.approved_by || '' });
+    const result = await executeSkill(service, context, auth, step.skill, agent, run.goal, ctx, { documentId: pin?.doc, memories, today, approvedBy: step.approved_by || '' });
     if (step.skill === 'discussion.run' && result.discussion) {
       const checks = safeAll(db, `SELECT s.id,s.title,s.result,a.name FROM agent_run_steps s
         JOIN agent_definitions a ON a.id=s.agent_id WHERE s.run_id=? AND s.seq<?
@@ -1067,6 +1112,7 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
       }
     }
     const duration = Date.now() - start;
+    if (pin && !currentContract(service, context, pin)) throw new Error(changedContract);
     const payload = JSON.stringify(result || {});
     const stored = payload.length <= 30000 ? payload : JSON.stringify({
       summary: result.summary, text: String(result.text || '').slice(0, 16000), truncated: true,
@@ -1364,6 +1410,16 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
   const me = usersMap.get(actorName) || { username: actorName, role, displayName: actorName, department: '' };
   const runDetail = (db, row, includeSources = true) => {
     const run = describeRun(db, row, resolveRunMemories(db, row, context, me.department));
+    const pin = db.prepare('SELECT doc,digest FROM agent_run_contract WHERE run_id=?').get(row.id);
+    if (pin) {
+      run.contract = currentContract(service, context, pin);
+      if (!run.contract) {
+        run.contract = { unavailable: true };
+        run.messages = [];
+        for (const step of run.steps) step.result = { summary: changedContract };
+        return run;
+      }
+    }
     if (includeSources) run.messages = team.history(db, row.id);
     if (includeSources && run.project) run.sources = caseMemory(service, context, run.project);
     return run;
@@ -1381,6 +1437,19 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     logEvent(db, actorName, kind, target, detail, now);
   };
   const nameOf = (/** @type {string} */ username) => displayNameOf(users, username);
+
+  if (action === 'contract-options') {
+    const { documents } = contractContext(service, context, auth, today).bundle;
+    const items = documents.map(doc => ({ doc: doc.id, title: doc.title, digest: contractVersion(doc) }));
+    const ready = new Set(items.map(item => item.doc));
+    for (const file of service.listDocuments(context).slice(0, 120)) {
+      if (!file.id.startsWith('IMP-') || file.deleted || file.owner !== actorName || ready.has(file.id)) continue;
+      if (file.level === '机密' && !admin) continue;
+      if (!/采购.{0,18}(合同|协议)/.test(file.title) || /纪要|录音|会议记录|评审会|通知|模板|管理办法|转写|审查报告/.test(file.title)) continue;
+      if (service.getDocument(file.id, context).status === 'not-read') items.push({ doc: file.id, title: file.title, unread: true });
+    }
+    return { items };
+  }
 
   if (action === 'workday') {
     const row = safeGet(db, 'SELECT * FROM agent_briefs WHERE actor=? AND date=? ORDER BY created DESC LIMIT 1', actorName, today);
@@ -1568,6 +1637,13 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
   if (action === 'run-create' || action === 'workflow-run') {
     let workflowId = text(input.workflowId, 80);
     let goalInput = text(input.goal, MAX_GOAL);
+    const pin = input.contract;
+    if (pin !== undefined) {
+      if (action !== 'run-create' || workflowId || input.planning !== 'experts' ||
+        typeof pin?.doc !== 'string' || !pin.doc || typeof pin.digest !== 'string' ||
+        !/采购[^，。；\n]{0,18}(?:合同|协议)/.test(goalInput)) fail('请选择采购合同并使用专家交叉会审');
+      if (!currentContract(service, context, pin)) fail(changedContract);
+    }
     if (action === 'workflow-run' && workflowId) {
       const wf = safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', workflowId);
       if (!wf) notFound('工作流不存在');
@@ -1575,7 +1651,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     }
     if (!goalInput && !workflowId) fail('请填写任务目标');
     let modelSteps;
-    let memories;
+    let memories = pin ? [] : undefined;
     let competition;
     const project = text(input.project, 64);
     if (project && !service.listCases(context).items.some(item => item.id === project)
@@ -1630,7 +1706,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
         fail('模型未返回可执行的工具序列，请重试或改选本地业务模板');
       }
     }
-    if (modelSteps || project) {
+    if (!pin && (modelSteps || project)) {
       const search = await searchMemory(db, context, me.department, goalInput, { project });
       retrieval = search.method;
       memories = search.items.slice(0, 3);
@@ -1640,6 +1716,10 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     try {
       runId = service.store._transaction(() => {
         const id = createRun(db, actorName, role, { goal: goalInput, workflowId, source, auth, modelSteps, memories });
+        if (pin) {
+          contractContext(service, context, auth, today, pin);
+          db.prepare('INSERT INTO agent_run_contract VALUES (?,?,?)').run(id, pin.doc, pin.digest);
+        }
         if (project || competition) {
           db.prepare('INSERT INTO agent_run_context VALUES (?,?,?)').run(id, project, JSON.stringify(competition || null));
         }
@@ -1680,6 +1760,8 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const runId = text(input.runId, 80);
     const row = safeGet(db, 'SELECT * FROM agent_runs WHERE id=? AND created_by=?', runId, actorName);
     if (!row) forbid('仅任务创建人可提交后台执行');
+    const pin = db.prepare('SELECT doc,digest FROM agent_run_contract WHERE run_id=?').get(runId);
+    if (pin && !currentContract(service, context, pin)) fail(changedContract);
     const resume = row.status === '已暂停' && input.resume === true;
     if (!resume && !['待确认', '执行中'].includes(row.status)) fail('当前状态不可执行，请查看任务详情');
     if (resume && runningTasks.has(runId)) fail('当前批次正在收尾，请稍后恢复');
@@ -2142,6 +2224,6 @@ function workflowOut(db, row, usersMap) {
 }
 
 module.exports = {
-  prepare, handle, dispatch, drainTasks, requireRun, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
+  prepare, handle, dispatch, drainTasks, requireRun, currentContract, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
   saveBrief, listMemories, recallMemories, computeSelfCheck, findMeetingConflicts, sourceTextOf, agentRow, usableAgent, agentOut,
 };
