@@ -88,6 +88,8 @@ window.Workspace = (() => {
     function draw(data) {
       const { brief, pending, runs } = data;
       schedule = data.schedule;
+      const pulse = panel.parentElement.querySelector('office-pulse');
+      if (pulse) pulse.setAttribute('snapshot', JSON.stringify({ pending, runs }));
       const sections = (brief?.sections || []).filter(section => section.count);
       const summary = brief ? `${esc(brief.date)} · ${brief.totalOpen} 项待关注` : '汇总履约、整改、审批、预算、会议和设备动态';
       panel.innerHTML = `<div class="spread"><div class="workday-title">${icon('assistant')}<h2>今日简报</h2><span class="sub-text">${summary}</span></div>
@@ -335,7 +337,7 @@ window.Workspace = (() => {
           </section>` : ''}
           ${run.steps.map(step => `<button data-team-step="${esc(step.id)}">
             <span class="team-dot" data-state="${esc(step.status)}"></span>
-            <strong>${esc(step.title)}</strong><small>${esc(step.status)}</small></button>`).join('')}
+            <strong>${esc(step.title)}<span class="step-owner">${esc(step.agentName || step.agentId || step.skill)} · ${esc(step.stage || step.skill)}</span></strong><small>${esc(step.status)}</small></button>`).join('')}
         </div><article data-team-output></article>` : ''}`;
       if (!run) return;
       const step = run.steps.find(item => item.id === selected)
@@ -599,6 +601,7 @@ window.Workspace = (() => {
   function metrics(container, entries) {
     const { esc } = window.UI;
     container.classList.add('center-metrics');
+    if (window.OfficeUI) return window.OfficeUI.metrics(container, entries);
     container.innerHTML = entries.map(([symbol, title, value, detail]) =>
       `<span class="metric"><i>${icon(symbol)}</i><span>${esc(title)} <strong>${esc(value)}</strong></span><small>${esc(detail)}</small></span>`
     ).join('');

@@ -122,7 +122,7 @@ window.agentCenter = async function agentCenter(root) {
       return `<article class="agent-card${a.enabled ? '' : ' disabled'}${selected ? ' selected' : ''}" data-agent-card data-agent-id="${esc(a.id)}" data-agent-builtin="${a.builtin ? 'true' : 'false'}" data-agent-enabled="${a.enabled ? 'true' : 'false'}" data-favorite="${Boolean(a.favorite)}" data-available="${Boolean(a.canUse && a.enabled)}">`
         + `<div class="agent-card-head"><div><span class="agent-emoji">${esc(a.emoji || '🤖')}</span><div><div class="agent-name">${esc(a.name)}</div><div class="sub-text">${esc([...new Set([a.role, a.category])].join(' · '))} · ${esc(a.priority)} · v${a.version}${a.builtin ? ' · 内置' : ' · 自定义'}</div></div></div>`
         + `<div class="collab-item-meta">${badge(a.level, levelTone(a.level))}${a.enabled ? badge('启用', 'pass') : badge('停用', 'muted')}</div></div>`
-        + `<p class="agent-duty">${esc(a.duty)}</p>`
+        + `<p class="agent-duty">${esc(a.duty)}</p><small class="agent-engine">${esc(a.model)} · ${a.enabled && a.canUse ? '可调用' : '当前不可调用'}</small>`
         + `<div class="agent-skills">${a.skillDetails.map((s) => `<span class="agent-chip" title="${esc(s.desc)}">${esc(s.name)} · ${esc(s.levelMin)}</span>`).join('')}</div>`
         + `<div class="collab-item-meta"><span class="sub-text">可用岗位：${esc(a.allowedRoles.join('、'))}</span>${a.favorite ? badge('★ 已收藏', 'warn') : ''}${a.canUse ? '' : badge('当前岗位不可用', 'muted')}</div>`
         + `<div class="btn-row"><button type="button" class="btn ghost small" data-agent-favorite="${esc(a.id)}">${a.favorite ? '★ 取消收藏' : '☆ 收藏'}</button>`
@@ -200,7 +200,7 @@ window.agentCenter = async function agentCenter(root) {
     actions.push('<button type="button" class="btn ghost small" data-run-selfcheck>运行自我检查</button>');
     const m = run.metrics || {};
     return `<section class="card collab-section" data-run-detail data-run-id="${esc(run.id)}" data-run-status="${esc(run.status)}"><div class="spread"><div><h3>${esc(run.goal)}</h3><p class="sub-text">模板：${esc(run.template)}${run.workflowId ? ' · 工作流任务' : ''} · 状态 ${badge(run.status, statusTone(run.status))} · 进度 ${m.done || 0}/${m.total || 0}（${m.progress || 0}%） · 调用 ${run.calls} 次 · 耗时 ${run.durationMs}ms · 约 ${run.tokens} tokens</p></div></div>`
-      + `<div class="btn-row" data-run-actions>${actions.join('')}</div>`
+      + `<div class="btn-row" data-run-actions>${actions.join('')}</div><div data-crew></div>`
       + (run.workflowId ? `<details class="run-journal" data-workflow-replay>
           <summary>工作流回放 · ${run.steps.length} 步</summary>
           <div class="wf-map">${run.steps.map((step, index) => `<div class="wf-stage">
@@ -438,6 +438,16 @@ window.agentCenter = async function agentCenter(root) {
     else if (state.tab === 'proactive') bodyEl.innerHTML = renderProactiveHtml();
     else if (state.tab === 'workflows') bodyEl.innerHTML = renderWorkflowsHtml();
     else if (state.tab === 'learning') bodyEl.innerHTML = renderLearningHtml();
+    const crew = bodyEl.querySelector('[data-crew]');
+    if (crew && state.run?.steps.length) {
+      window.OfficeUI?.team(crew, state.run.steps, agents(), id => {
+        const step = Array.from(bodyEl.querySelectorAll('[data-run-step]')).find(row => row.dataset.stepId === id);
+        if (!step) return;
+        step.tabIndex = -1;
+        step.focus({ preventScroll: true });
+        step.scrollIntoView({ block: 'center' });
+      });
+    }
     filterAgents(bodyEl.querySelector('[data-agent-grid]'));
   }
   function renderAll() { renderTabs(); renderStats(); renderBody(); }

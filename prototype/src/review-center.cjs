@@ -194,9 +194,9 @@ function buildTemporalEntries(service,db,visible,asOf,category) {
 async function retrieve(query,entries,db) {
   const bge = require('./bge.cjs');
   if (!entries.length) return {hits:[],engine:'empty'};
+  // 两种检索共用所选版本的条款及引用信息，包括按业务日期选出的历史快照。
+  const rows = entries.flatMap(entry => entry.rows);
   if (bge.available) {
-    const rows = [];
-    for (const entry of entries) for (const row of entry.rows) rows.push(row);
     try {
       const {scores,missing} = await require('./bge-index.cjs').score(db,query,rows);
       return {hits:rank(query,rows,undefined,scores),engine:'bge-small-zh-v1.5',missing};
@@ -204,7 +204,7 @@ async function retrieve(query,entries,db) {
       console.warn('BGE 检索暂不可用，已切换到本地词语检索');
     }
   }
-  return {hits:search(query,entries.map(entry=>({...entry.row,title:entry.title,body:entry.body}))),engine:'fallback'};
+  return {hits:rank(query,rows,loadVectors()),engine:'fallback'};
 }
 
 /** @param {any} service @param {any} context @param {any} auth @param {any} input @param {any} ErrorType */

@@ -262,7 +262,7 @@
       '<div class="w-actions"><label><input type="checkbox" data-dual disabled>第二模型交叉审查</label>' +
       '<label><input type="checkbox" data-auto checked>修改后自动复审</label>' +
       '<button class="btn ghost" data-record>登记复审结果</button></div>' +
-      '<div class="review-compare"><pre data-original></pre><div data-list></div></div><details><summary>处理记录</summary><div data-history></div></details>';
+      '<div class="review-compare"><section class="review-paper"><h3 data-paper-title></h3><pre data-original></pre></section><section class="review-findings"><div data-risk-tabs></div><div data-list></div></section></div><details><summary>处理记录</summary><div data-history></div></details>';
     const find = selector => dialog.querySelector(selector);
     const status = find('[role=status]');
     const list = find('[data-list]');
@@ -291,6 +291,7 @@
     const workspace = '/api/writing/workbench';
     const center = '/api/writing/center';
     const settings = window.API.get(workspace).catch(() => null);
+    const tabs = find('[data-risk-tabs]');
     const original = find('[data-original]');
     const recordButton = find('[data-record]');
     recordButton.disabled = true;
@@ -473,6 +474,12 @@
       paintDelta();
       paintCoverage();
       const filter = filterBox.value;
+      window.OfficeUI?.findings(tabs, results.map(item => item.risk), filter, risk => {
+        if (filterBox.disabled || !active()) return;
+        filterBox.value = risk;
+        paint();
+        list.scrollTop = 0;
+      });
       for (const item of results) {
         if (filter !== '全部' && filter !== item.risk) continue;
         const card = document.createElement('section');
@@ -493,6 +500,8 @@
           card.append(btn);
         };
         button('高亮对照', () => {
+          list.querySelector('[data-current]')?.removeAttribute('data-current');
+          card.dataset.current = 'true';
           const mark = document.createElement('mark');
           mark.textContent = item.quote;
           original.replaceChildren(snapshot.slice(0,item.start),mark,snapshot.slice(item.start + item.quote.length));
@@ -557,6 +566,8 @@
       supplemented.clear();
       find('[data-ai]').disabled = false;
       snapshot = body.value;
+      find('[data-paper-title]').textContent = title.value || '未命名文稿';
+      tabs.replaceChildren();
       original.textContent = snapshot;
       recordButton.disabled = true;
       results = [];

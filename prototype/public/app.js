@@ -295,10 +295,16 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.theme = theme === 'system'
+      ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      : theme;
+    document.documentElement.dataset.preference = theme;
     try { localStorage.setItem('safe-office.theme', theme); } catch { /* 隐私模式 */ }
     const button = document.getElementById('theme-toggle');
-    if (button) button.textContent = theme === 'dark' ? '☀' : '◐';
+    if (button) {
+      button.textContent = { dark: '深色', light: '浅色', system: '系统' }[theme];
+      button.title = '切换主题 · 浅色 / 深色 / 跟随系统';
+    }
   }
 
   function setConnection(ok) {
@@ -865,7 +871,7 @@
       }
     });
     document.getElementById('theme-toggle')?.addEventListener('click', () => {
-      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      const next = { dark: 'system', system: 'light', light: 'dark' }[document.documentElement.dataset.preference];
       applyTheme(next);
     });
   }
@@ -873,10 +879,13 @@
   async function boot() {
     try {
       const savedTheme = localStorage.getItem('safe-office.theme');
-      applyTheme(savedTheme === 'dark' ? 'dark' : 'light');
+      applyTheme(['dark', 'system'].includes(savedTheme) ? savedTheme : 'light');
     } catch {
       applyTheme('light');
     }
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (document.documentElement.dataset.preference === 'system') applyTheme('system');
+    });
     bindChrome();
     checkHealth();
     setInterval(checkHealth, 60 * 1000);

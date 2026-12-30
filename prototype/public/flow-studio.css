@@ -112,3 +112,40 @@
   .fs-bar .fs-name { flex-basis: 40%; }
   .flow-studio .fs-library { width: 40%; }
 }
+
+.flow-studio.fs-full {
+  position: fixed; inset: 0; z-index: 500; border-radius: 0; display: flex;
+  flex-direction: column; overflow: auto;
+}
+body:has(.fs-full) { overflow: hidden; }
+.fs-full .fs-grid { flex: 1; min-height: 320px; }
+.flow-studio .fs-search { width: 100%; }
+.fs-shelf button[hidden], .fs-no-side .fs-side, .fs-no-shelf .fs-shelf,
+.fs-view :is([data-action=shelf],[data-action=arrange]) { display: none; }
+.fs-bar :is([data-action=full],[data-action=shelf],[data-action=side]) {
+  border: none; color: var(--fs-teal); padding: 8px;
+}
+.fs-plane canvas.fs-map {
+  inset: auto 12px 72px auto; width: 130px; height: 76px; pointer-events: auto;
+  border-radius: 10px; background: var(--fs-paper); border: 1px solid var(--fs-line);
+  cursor: crosshair; opacity: .85;
+}
+.fs-plane { container-type: inline-size; }
+.fs-box { position: absolute; pointer-events: none; border: 1px solid #6366f1; background: #6366f11a; }
+.fs-side .fs-event { border-left: 2px solid var(--fs-teal); border-radius: 0; margin: 8px 0; padding-left: 10px; }
+@container (max-width: 640px) {
+  .fs-plane canvas.fs-map { display: none; }
+  .fs-hint { font-size: 11px; }
+  .fs-tools { gap: 0; padding: 4px; }
+  .fs-tools .fs-btn { padding: 5px; }
+}
+@media (min-width: 841px) {
+  .fs-no-shelf .fs-grid { grid-template-columns: minmax(0,1fr) 227px; }
+  .fs-no-side .fs-grid { grid-template-columns: 155px minmax(0,1fr); }
+  .fs-no-side:is(.fs-no-shelf,.fs-view) .fs-grid { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 840px) {
+  .fs-shelf .fs-search { flex: 0 0 110px; }
+  .fs-full .fs-grid { display: block; overflow: auto; }
+  .fs-full .fs-plane { height: 56dvh; }
+}

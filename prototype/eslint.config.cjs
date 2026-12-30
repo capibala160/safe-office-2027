@@ -10,6 +10,7 @@ module.exports = [
   {
     ignores: [
       'node_modules/**',
+      'public/ui-dist/**',
       'out/**',
       'data/**',
       'coverage/**',

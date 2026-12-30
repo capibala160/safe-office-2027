@@ -35,6 +35,8 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
   let x = 30;
   let y = 30;
   let drag;
+  let clipboard;
+  const group = new Set();
   let replay = null;
   let replayTimer;
   let inputs = { goal: '审查采购合同并生成风险报告', amount: '', items: '', risk: '' };
@@ -44,6 +46,7 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
 
   root.innerHTML = `
     <header class="fs-bar">
+      ${button('shelf','节点库')}${button('side','属性')}${button('full','全屏')}
       <input aria-label="流程名称" class="fs-name" maxlength="80">
       <span class="fs-ver"></span>
       <select aria-label="打开流程" class="fs-library"></select>
@@ -51,15 +54,17 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       ${button('test','调试')}${button('run','▶ 运行','primary')}
     </header>
     <div class="fs-grid">
-      <aside class="fs-shelf"><h3>节点库</h3>
+      <aside class="fs-shelf"><input type="search" class="fs-search" placeholder="搜索节点" aria-label="搜索节点">
         ${Object.entries(groups).map(([name, types]) => `<h4>${name}</h4>` + types.map(type =>
           `<button type="button" draggable="true" data-type="${type}"><b>${icons[type]}</b>${labels[type]}</button>`).join('')).join('')}
       </aside>
       <div class="fs-plane" tabindex="0" aria-label="流程画布">
-        <canvas></canvas><div class="fs-world"></div>
-        <div class="fs-tools">${button('undo','撤销')}${button('redo','重做')}${button('minus','−')}
+        <canvas></canvas><svg class="fs-stream" aria-hidden="true"><g></g></svg><div class="fs-world"></div>
+        <div class="fs-tools">${button('arrange','排列')}${button('undo','撤销')}${button('redo','重做')}${button('minus','−')}
           ${button('fit','适应')}${button('plus','＋')}<span class="fs-scale"></span></div>
         <div class="fs-hint"></div>
+        <canvas class="fs-map" width="300" height="176" title="点击定位"></canvas>
+        <div class="fs-box" hidden></div>
       </div>
       <aside class="fs-side"></aside>
     </div>
@@ -69,6 +74,14 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
   const plane = $('.fs-plane');
   const world = $('.fs-world');
   const canvas = $('canvas');
+  const map = $('.fs-map');
+  const box = $('.fs-box');
+  $('.fs-search').oninput = event => {
+    const query = event.target.value.trim().toLowerCase();
+    for (const item of root.querySelectorAll('.fs-shelf button')) {
+      item.hidden = !item.textContent.toLowerCase().includes(query) && !item.dataset.type.includes(query);
+    }
+  };
   const side = $('.fs-side');
   const dialog = $('dialog');
   const name = $('.fs-name');
@@ -153,6 +166,9 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     name.value = title;
     name.disabled = !!job;
     graph = structuredClone(data);
+    group.clear();
+    clipboard = null;
+    if (job) root.classList.remove('fs-no-side');
     root.classList.toggle('fs-view', !!job);
     selected = graph.nodes.find(n => n.type === 'condition')?.id || graph.nodes[0].id;
     dirty = false;
@@ -162,7 +178,14 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     layout();
     render();
   }
-  function layout() {
+  function layout(fitAll = false) {
+    const current = selectedNode();
+    if (!fitAll && current && plane.clientWidth < 500) {
+      zoom = 1;
+      x = plane.clientWidth / 2 - current.x - 85;
+      y = plane.clientHeight / 2 - current.y - 50;
+      return;
+    }
     const left = Math.min(...graph.nodes.map(n => n.x), graph.nodes[0]?.x ?? 0);
     const top = Math.min(...graph.nodes.map(n => n.y), graph.nodes[0]?.y ?? 0);
     const width = Math.max(...graph.nodes.map(n => n.x + 170), left + 170) - left;
@@ -171,9 +194,52 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     x = (plane.clientWidth - width * zoom) / 2 - left * zoom;
     y = (plane.clientHeight - height * zoom) / 2 - top * zoom;
   }
+  function overview(w, h) {
+    if (!map.clientWidth) return;
+    const left = Math.min(-x / zoom, ...graph.nodes.map(n => n.x));
+    const top = Math.min(-y / zoom, ...graph.nodes.map(n => n.y));
+    const right = Math.max((w-x)/zoom, ...graph.nodes.map(n => n.x+170));
+    const bottom = Math.max((h-y)/zoom, ...graph.nodes.map(n => n.y+115));
+    const k = Math.min(284 / (right-left), 160 / (bottom-top));
+    const ctx = map.getContext('2d');
+    ctx.resetTransform();
+    ctx.clearRect(0,0,map.width,map.height);
+    ctx.setTransform(k,0,0,k,8-left*k,8-top*k);
+    for (const n of graph.nodes) {
+      ctx.fillStyle = n.id === selected ? '#087f73' : '#92a6b9';
+      ctx.fillRect(n.x,n.y,170,84);
+    }
+    ctx.strokeStyle = '#6366f1';
+    ctx.lineWidth = 3/k;
+    ctx.strokeRect(-x/zoom,-y/zoom,w/zoom,h/zoom);
+    map.onclick = event => {
+      x = w/2 - (left + (event.offsetX*map.width/map.clientWidth-8)/k)*zoom;
+      y = h/2 - (top + (event.offsetY*map.height/map.clientHeight-8)/k)*zoom;
+      draw();
+    };
+  }
+  function arrange() {
+    const remaining = new Set(graph.nodes.map(n => n.id));
+    const columns = [];
+    while (remaining.size) {
+      const ready = graph.nodes.filter(n => remaining.has(n.id) &&
+        !graph.edges.some(e => e.to === n.id && remaining.has(e.from)));
+      if (!ready.length) throw new Error('请先移除循环连线');
+      columns.push(ready);
+      for (const n of ready) remaining.delete(n.id);
+    }
+    remember();
+    columns.forEach((column,i) => column.forEach((n,j) => {
+      n.x = i*244;
+      n.y = (j-(column.length-1)/2)*158;
+    }));
+    layout();
+    cards();
+  }
   function draw() {
     const w = plane.clientWidth;
     const h = plane.clientHeight;
+    overview(w,h);
     const ratio = window.devicePixelRatio || 1;
     canvas.width = w * ratio;
     canvas.height = h * ratio;
@@ -183,6 +249,10 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     plane.style.backgroundPosition = x + 'px ' + y + 'px';
     plane.style.backgroundSize = 22 * zoom + 'px ' + 22 * zoom + 'px';
     $('.fs-scale').textContent = Math.round(zoom * 100) + '%';
+    const stream = $('.fs-stream g');
+    stream.setAttribute('transform', `translate(${x} ${y}) scale(${zoom})`);
+    const states = new Map((job?.events || []).slice(0,replay ?? undefined).map(event => [event.id,event.state]));
+    const paths = [];
     for (const edge of graph.edges) {
       const a = find(edge.from);
       const b = find(edge.to);
@@ -192,7 +262,13 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       const by = b.y + 42;
       const bend = Math.max(28, Math.abs(bx - ax) / 2);
       const output = job?.results[a.id];
-      const active = output && !output.skipped && (output.branch || 'next') === edge.port && replay === null;
+      const active = output && !output.skipped && (output.branch || 'next') === edge.port &&
+        (replay === null || states.get(a.id) === '已完成');
+      if (active && (states.get(b.id) === '运行中' || replay !== null && !states.has(b.id))) {
+        const path = document.createElementNS('http://www.w3.org/2000/svg','path');
+        path.setAttribute('d', `M${ax} ${ay} C${ax+bend} ${ay} ${bx-bend} ${by} ${bx} ${by}`);
+        paths.push(path);
+      }
       ctx.strokeStyle = active ? '#0a9879' : selected === a.id ? '#487ceb' : '#95a9c1';
       ctx.lineWidth = 2 / zoom;
       ctx.beginPath();
@@ -205,6 +281,7 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       ctx.lineTo(bx - 11, by + 5);
       ctx.stroke();
     }
+    stream.replaceChildren(...paths);
   }
   function scale(factor, px = plane.clientWidth / 2, py = plane.clientHeight / 2) {
     const next = Math.min(2, Math.max(.2, zoom * factor));
@@ -225,7 +302,7 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     world.innerHTML = graph.nodes.map(n => {
       const state = states.get(n.id);
       const details = n.type === 'condition' ? [n.name, subtitle(n)].join(' · ') : n.name;
-      return `<div class="fs-node ${selected === n.id ? 'current' : ''}" data-id="${n.id}" data-state="${text(state)}"
+      return `<div class="fs-node ${selected === n.id || group.has(n.id) ? 'current' : ''}" data-id="${n.id}" data-state="${text(state)}"
         title="${text(details)}">
         <strong><b>${icons[n.type]}</b>${text(n.name)}</strong>
         <small>${n.breakpoint ? '● ' : ''}${text(state || subtitle(n))}</small>
@@ -310,13 +387,15 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
   function render() {
     cards();
     properties();
-    hint(job ? '点击节点查看输出' : linking ? '请选择目标节点 · Esc 取消' : '点出口再点目标连线 · 拖空白平移 · 滚轮缩放');
+    const help = plane.clientWidth < 500 ? '拖动画布浏览 · 点适应查看全图' : '点出口连线 · Shift 框选 · Ctrl C / V 复制粘贴';
+    hint(job ? '点击节点查看输出' : linking ? '请选择目标节点 · Esc 取消' : help);
   }
   function add(type, left, top) {
     if (!editable() || !Object.hasOwn(labels,type)) return;
     remember();
     let i = 1;
     while (find('n' + i)) i++;
+    group.clear();
     const n = node(type,i,left,top);
     graph.nodes.push(n);
     selected = n.id;
@@ -332,11 +411,13 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     scale(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - rect.left, e.clientY - rect.top);
   };
   plane.onpointerdown = e => {
-    if (e.target.closest('.fs-tools') || e.button !== 0) return;
+    if (e.target.closest('.fs-tools,.fs-map') || e.button !== 0) return;
+    plane.focus({ preventScroll: true });
     const card = e.target.closest('[data-id]');
     const port = e.target.closest('[data-port]');
     if (card) {
       const n = find(card.dataset.id);
+      if (!group.has(n.id) || port || linking) group.clear();
       selected = n.id;
       if (editable() && port) {
         linking = { from: n.id, port: port.dataset.port };
@@ -353,11 +434,14 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
         render();
         return;
       }
-      if (editable()) drag = { node: n, left: n.x, top: n.y };
+      if (editable()) drag = { node: n, positions: graph.nodes.filter(item => item === n || group.has(item.id))
+        .map(item => ({ item, left: item.x, top: item.y })) };
       render();
     } else {
       linking = null;
-      drag = { left: x, top: y };
+      group.clear();
+      cards();
+      drag = { left: x, top: y, box: editable() && e.shiftKey, origin: point(e) };
     }
     if (drag) {
       plane.setPointerCapture(e.pointerId);
@@ -368,11 +452,26 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
     if (!drag) return;
     const dx = e.clientX - drag.start[0];
     const dy = e.clientY - drag.start[1];
-    if (drag.node) {
+    if (drag.box) {
+      const [a,b] = drag.origin;
+      const [c,d] = point(e);
+      const left = Math.min(a,c);
+      const top = Math.min(b,d);
+      box.hidden = false;
+      Object.assign(box.style, { left: x+left*zoom+'px', top: y+top*zoom+'px', width: Math.abs(dx)+'px', height: Math.abs(dy)+'px' });
+      group.clear();
+      for (const n of graph.nodes) {
+        if (n.x+170 >= left && n.y+84 >= top && n.x <= Math.max(a,c) && n.y <= Math.max(b,d)) group.add(n.id);
+      }
+      selected = group.values().next().value;
+      render();
+    } else if (drag.node) {
       if (!drag.moved) remember();
       drag.moved = true;
-      drag.node.x = Math.round(drag.left + dx / zoom);
-      drag.node.y = Math.round(drag.top + dy / zoom);
+      for (const { item, left, top } of drag.positions) {
+        item.x = Math.round(left + dx / zoom);
+        item.y = Math.round(top + dy / zoom);
+      }
       cards();
     } else {
       x = drag.left + dx;
@@ -380,9 +479,47 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       draw();
     }
   };
-  plane.onlostpointercapture = plane.onpointercancel = plane.onpointerup = () => { drag = null; };
+  plane.onlostpointercapture = plane.onpointercancel = plane.onpointerup = () => { drag = null; box.hidden = true; };
   plane.onkeydown = event => {
-    if (event.key === 'Escape') { linking = null; render(); }
+    if (event.key === 'Escape') { group.clear(); linking = null; render(); }
+    if (!editable() || !(event.ctrlKey || event.metaKey)) return;
+    if (event.key.toLowerCase() === 'c') {
+      event.preventDefault();
+      const nodes = graph.nodes.filter(n => n.type !== 'start' && (group.has(n.id) || n.id === selected));
+      const ids = new Set(nodes.map(n => n.id));
+      clipboard = structuredClone({ nodes, edges: graph.edges.filter(e => ids.has(e.from) && ids.has(e.to)) });
+      hint(nodes.length ? '已复制 ' + nodes.length + ' 个节点及内部连线' : '请选择开始节点以外的节点');
+    }
+    if (event.key.toLowerCase() !== 'v' || !clipboard?.nodes.length) return;
+    event.preventDefault();
+    if (graph.nodes.length + clipboard.nodes.length > 40) return hint('最多 40 个节点');
+    remember();
+    group.clear();
+    const ids = new Map();
+    let index = 1;
+    for (const n of clipboard.nodes) {
+      while (find('n'+index)) index++;
+      ids.set(n.id, 'n'+index++);
+    }
+    const remap = path => path.replace(/^[^.]+(?=\.)/, key => ids.get(key) || key);
+    for (const n of clipboard.nodes) {
+      const copy = { ...n, id: ids.get(n.id), x: n.x+40, y: n.y+124 };
+      if (n.field) copy.field = remap(n.field);
+      if (n.text) copy.text = n.text.replace(/\{\{([^{}]+)\}\}/g, (_,path) => '{{'+remap(path)+'}}');
+      graph.nodes.push(copy);
+      group.add(copy.id);
+    }
+    for (const e of clipboard.edges) graph.edges.push({ ...e, from: ids.get(e.from), to: ids.get(e.to) });
+    selected = group.values().next().value;
+    linking = null;
+    layout();
+    render();
+  };
+  root.onkeydown = e => {
+    if (e.key === 'Escape' && !dialog.open && root.classList.contains('fs-full')) {
+      root.classList.remove('fs-full');
+      $('[data-action=full]').textContent = '全屏';
+    }
   };
   root.ondragstart = e => {
     const source = e.target.closest('[data-type]');
@@ -467,7 +604,16 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
   const discard = () => !dirty || window.confirm('放弃未保存的更改？');
   async function perform(action, el) {
     if (action === 'close') { dialog.close(); return; }
-    if (action === 'fit') { layout(); draw(); return; }
+    if (action === 'full') {
+      el.textContent = root.classList.toggle('fs-full') ? '退出全屏' : '全屏';
+      return;
+    }
+    if (action === 'shelf' || action === 'side') {
+      el.setAttribute('aria-pressed', String(!root.classList.toggle('fs-no-' + action)));
+      return;
+    }
+    if (action === 'arrange' && !job) return arrange();
+    if (action === 'fit') { layout(true); draw(); return; }
     if (action === 'plus' || action === 'minus') { scale(action === 'plus' ? 1.2 : 1/1.2); return; }
     if (action === 'history') {
       await refresh();
@@ -527,6 +673,8 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       if (!from.length) return;
       to.push(JSON.stringify(graph));
       graph = JSON.parse(from.pop());
+      group.clear();
+      if (!find(selected)) selected = graph.nodes[0]?.id;
       linking = null;
       mark();
       render();
@@ -581,6 +729,7 @@ window.flowStudio = async function flowStudio(root, api, esc, toast) {
       hint('等待确认方案');
     } else if (action === 'apply') {
       remember();
+      group.clear();
       graph = aiBackup;
       selected = graph.nodes[0].id;
       linking = null;

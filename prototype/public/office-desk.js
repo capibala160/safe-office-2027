@@ -44,12 +44,17 @@ window.officeDesk = async function officeDesk(root) {
       ['approvals', '已关联送审', history.filter(h => h.operation).length, '已说明忽略 ' + waived + ' 项'],
       ['decisions', '问题整改率', total ? (100 * resolved / total).toFixed(1) + '%' : '—', '复审未再检出 ' + resolved + '/' + total],
     ]);
-    for (const [label, target] of [['文稿复审',get('drafts').parentElement], ['最近审查',get('history').parentElement], ['制度与法规',get('standards').parentElement], ['审查管理',center]]) {
+    for (const [label, target] of [['文稿复审',get('drafts').parentElement], ['最近审查',get('history').parentElement], ['制度与法规',get('standards').parentElement], ['风险驾驶舱',center], ['审查管理',center]]) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'collab-tab';
       button.textContent = label;
       button.onclick = () => {
+        if (label === '风险驾驶舱' && center.firstElementChild) center.firstElementChild.open = true;
+        if (label === '审查管理' && center.children[1]) {
+          center.children[1].scrollIntoView({ block: 'start' });
+          return;
+        }
         target.tabIndex = -1;
         target.focus({ preventScroll: true });
         target.scrollIntoView({ block: 'start' });

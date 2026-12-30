@@ -5,6 +5,15 @@
 
 ## 版本记录
 
+- **v0.91.0 前端升级与 React 迁移（2026-12-30）**。工作台前端升级并引入 React 19 构建链（详见 [docs/153](docs/153-前端升级与React迁移-2026-12-30.md)，部署见 [docs/154](docs/154-版本部署-v0.91.0-2026-12-30.md)）：
+  - **React 构建链与部分迁移**（`prototype/frontend.tsx`、`tsconfig.ui.json`、`vite.config.mjs`、`public/product.css`、`Dockerfile`、`package.json`）：React 19 + lucide-react，Vite 输出 IIFE `public/ui-dist/office.js`（`window.OfficeUI`，`npm run build:ui`，`prepare` 自动构建，产物不入库）；`office-pulse` 工作概览条、快捷导航弹窗与移动底栏；`OfficeUI.metrics / team / dashboard / findings`；多业务页面统计组件优先走 React，旧实现保留回退；主题三态（浅色/深色/跟随系统）。
+  - **数字员工协作团队**（`public/agent-center.js`、`public/workspace.js`）：任务详情按成员分组展示成员卡片（姓名、模型、累计耗时、阶段步骤与状态），点击步骤定位并聚焦步骤行；协作步骤补充责任人/阶段副标题。
+  - **专业文档审查**（`public/office-review.js`、`public/office-desk.js`）：双栏对照（左原文高亮、右意见列表），风险筛选标签（全部/严重/高/中/低/提示 + 数量）联动筛选，高亮对照 `data-current`；审查工作台新增「风险驾驶舱」入口。
+  - **风险管理驾驶舱**（`public/review-center.js`）：部门筛选、汇总指标、部门对比、每日意见柱状图、部门 × 日期待处理热力图、整改趋势；日期筛选移至图表上方；导出 JSON / 打印 PDF 保留与基础回退。
+  - **流程设计器动态连线**（`public/flow-studio.js`、`flow-studio.css`）：SVG 流动高亮路径随运行中/回放状态联动；全屏、节点库搜索、缩略图、自动排列、Shift 框选、多选拖动、复制粘贴。
+  - **知识库检索修复**（`src/review-center.cjs`）：降级检索改用完整条款记录 `rows`，保留制度效力、生效日期等字段与历史快照引用；`console-service.cjs` 版本号改为读取 `package.json`。
+  - 测试与回归：全量后端 956 项（943 通过 + 13 跳过，其中 12 项已补充专项验收通过；真实 ClamAV 仍待验收）；浏览器 E2E 77/77；`typecheck` / `typecheck:strict` 通过；版本号统一 0.91.0。
+
 - **v0.90.0 专家团队协同与智能流程设计器（2026-12-30）**。第三阶段 openJiuwen 专家团队与协同调度升级，并在智能编排中心新增「流程设计器」（详见 [docs/151](docs/151-专家团队协同与智能流程设计器-2026-12-30.md)）：
   - **openJiuwen 接入**（`ai/team.py`、`ai/service.py`、`team-runtime.cjs`）：在可信 agent-core 0.1.19 源码中加载 `MessageEnvelope` 与 `SubscriptionManager`，提供 `/v1/team` 能力发现与证据核查 / 风险复核 / 反向质询规则函数；内部令牌鉴权，未配置 `SAFE_OFFICE_JIUWEN_ROOT` 时禁用。
   - **专家委派与消息总线**（`src/agent-center.cjs`、`src/team-runtime.cjs`、`public/workspace.js`、`server.cjs`）：专家模式按目标委派法务 / 财务 / 会审 / 起草步骤；成员意见、交叉复核、质询、交付写入 `agent_messages`，`run-stream` 逐行 JSON 推送并支持游标续读与账号隔离；同账号同项目串行、跨项目并行；消息归属与断线续读。

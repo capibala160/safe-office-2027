@@ -36,3 +36,5 @@ prototype/output/
 
 # 发布包
 dist/
+
+/prototype/public/ui-dist/

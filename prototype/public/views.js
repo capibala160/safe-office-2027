@@ -807,10 +807,11 @@
         ${canRun ? `<div class="team-shortcuts">
           <button type="button" data-team-example>采购合同审查与评审会 ${icon('arrow')}</button>
           <button type="button" data-team-history>最近协作任务</button>
+          <a href="#/orchestration?tab=studio">流程设计器 ${icon('arrow')}</a>
         </div>` : ''}
         ${canRun ? '<div id="flow-result" hidden></div>' : ''}
       </section>
-      ${canRun ? '<section id="team-desk" aria-label="协作任务与成果" hidden></section>' : ''}
+      ${canRun ? `<office-pulse approvals="${opsRes ? pending.length : '—'}"></office-pulse><section id="team-desk" aria-label="协作任务与成果" hidden></section>` : ''}
       ${canRun ? '<section class="card" id="workday" aria-label="今日简报与协同任务"></section><section class="card" id="flow-recent" hidden></section>' : ''}
       <section class="launchers" aria-label="常用功能">
         ${[['writing','智能写作','起草与润色'],['reviewdesk','文档审查','检查条款与风险'],['meetings','会议中心','会议与纪要'],['decisions','决策支持','比较备选方案']].map(([route,title,desc]) =>

@@ -40,6 +40,11 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
   let report=state;
   function draw(stats) {
     chart.replaceChildren();
+    if (window.OfficeUI) window.OfficeUI.dashboard(el(chart,'div'),report);
+    else drawBasic(stats);
+    addExports(stats);
+  }
+  function drawBasic(stats) {
     for(const item of stats){
       const line=el(chart,'p',item.name+' · '+item.count+' 次 · 待处理 '+item.pending+' / '+item.total+' ');
       const bar=el(line,'progress');
@@ -89,8 +94,10 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
       bar.max=Math.max(1,...report.closures.map(item=>Math.max(item.closed,item.assigned)));
       bar.value=point.closed;
     }
+  }
+  function addExports(stats) {
     click(chart,'打印或保存统计 PDF',()=>window.print());
-    click(chart,'导出统计报告',()=>{
+    click(chart,'导出统计报告（全部可见部门）',()=>{
       const link=document.createElement('a');
       link.download='审查统计.json';
       link.href=URL.createObjectURL(new Blob([JSON.stringify({stats,days:report.days,heat:report.heat,closures:report.closures},null,2)],{type:'application/json'}));
@@ -99,7 +106,8 @@ window.reviewCenter = async function reviewCenter(root,desk,space,reload) {
     });
   }
   draw(state.stats);
-  click(board,'筛选',async()=>{report=await api('list',{from:from.value,to:to.value});draw(report.stats);});
+  const applyDates=click(board,'筛选',async()=>{report=await api('list',{from:from.value,to:to.value});draw(report.stats);});
+  chart.before(applyDates);
   const knowledge=section('制度条款检索');
   if (state.admin) {
     const panel=section('知识库向量索引');
