@@ -96,3 +96,21 @@ docker compose --env-file prototype/config.env -f docker-compose.yml -f docker-c
 $env:SAFE_OFFICE_AI_TEST_PYTHON = (Get-Command python).Source
 node --test prototype/test/ai-gateway.test.cjs
 ```
+
+### openJiuwen 专家交叉会审
+
+在可信的 agent-core 0.1.19 源码目录中加载 MessageEnvelope 与 SubscriptionManager。FastAPI 使用独立的规则函数处理证据核查、风险复核和反向质询。每个节点都需要 BGE 模型。使用已配置 SAFE_OFFICE_AI_TOKEN 的 PowerShell 启动，业务进程与各个节点使用相同的内部令牌。
+
+```powershell
+$env:SAFE_OFFICE_JIUWEN_ROOT = "C:\Users\Lenovo\Desktop\openJiuwen\agent-core"
+$env:SAFE_OFFICE_AI_ENGINE = "node"
+python -B -m uvicorn service:app --app-dir prototype/ai --host 127.0.0.1 --port 7814 --no-access-log
+```
+
+另开窗口用不同端口运行第二个节点。业务端在 prototype/config.env 设置 SAFE_OFFICE_TEAM_NODES=http://127.0.0.1:7814,http://127.0.0.1:7815，重启后在工作台选择「协作 · 专家交叉会审」。管理员可在最近任务下检查节点。部署至容器时需把可信 agent-core 目录只读挂载到 AI 容器并配置对应的容器内路径。
+
+仅专家模式的会审步骤把任务编号、复核主题、意见编号、风险等级、核验状态与引用定位标记发送至配置节点。留空时使用本地会审。已配置时，节点失败会转交其他节点，全部失败则阻断该步骤。重试时校验意见摘要并复用已完成的复核。单个 Node 进程持有 SQLite，按账号和项目串行执行同一项目的任务。工作台通过 run-stream 按消息编号续读成员事件。
+
+管理员可在专家模式输入「鸿蒙设备巡检」。配对端请求 /api/phone/state 时刷新最近一次心跳，平台由 User-Agent 自报，60 秒后标为过期。SFC1 仍由原配对与设备确认流程处理。
+
+设置 SAFE_OFFICE_AI_TEST_PYTHON 为 Python 可执行文件绝对路径并设置 SAFE_OFFICE_JIUWEN_ROOT 后，执行 `node --test prototype/test/agent-center.test.cjs` 可启动两个临时节点进行专项验收。

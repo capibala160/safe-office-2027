@@ -14,6 +14,7 @@ const intelCenter = require('./intel-center.cjs');
 const commCenter = require('./comm-center.cjs');
 const monitorCenter = require('./monitor-center.cjs');
 const planning = require('./agent-planning.cjs');
+const team = require('./team-runtime.cjs');
 const projectMail = require('./project-mail.cjs');
 
 const MAX_GOAL = 300;
@@ -164,6 +165,7 @@ function prepare(db) {
       detail TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL
     );
   `);
+  team.prepare(db);
   seedBuiltins(db);
 }
 
@@ -683,7 +685,7 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
       evidence: discussion.opinions.filter((o) => o.quote).slice(0, 5).map((o) => ({ tier: '模型推断', title: o.agentName, quote: String(o.quote).slice(0, 160), locator: o.line ? '第 ' + o.line + ' 行' : '', link: discussion.document ? discussion.document.link : '' })),
       policies: [], inferences: [], uncertainties: discussion.opinions.filter((o) => o.verification.status === '待核实').map((o) => `${o.agentName}意见待核实：${String(o.claim).slice(0, 60)}`),
       disputes: discussion.synthesis.disputes.map((d) => ({ dimension: d.role || d.agentName || '', risk: d.risk, status: d.verification && d.verification.status })),
-      discussion: { subject: discussion.subject, document: discussion.document, opinionCount: discussion.opinions.length, verification: discussion.verification, recommendation: discussion.synthesis.recommendation, confidence: discussion.synthesis.confidence, opinions: discussion.opinions.map((o) => ({ id: o.id, role: o.role, verification: { status: o.verification.status }, agentName: o.agentName, risk: o.risk, claim: o.claim, quote: o.quote, status: o.verification.status, mitigated: o.verification.mitigated })) },
+      discussion: { subject: discussion.subject, document: discussion.document, opinionCount: discussion.opinions.length, verification: discussion.verification, recommendation: discussion.synthesis.recommendation, confidence: discussion.synthesis.confidence, opinions: discussion.opinions.map((o) => ({ id: o.id, role: o.role, verification: { status: o.verification.status, quoteExists: o.verification.quoteExists, counterQuestion: o.verification.counterQuestion }, agentName: o.agentName, risk: o.risk, claim: o.claim, quote: o.quote, status: o.verification.status, mitigated: o.verification.mitigated })) },
       items: discussion.opinions.map((o) => ({ agent: o.agentName, risk: o.risk, claim: o.claim, status: o.verification.status })),
     };
   } else if (skill === 'evidence.verify') {
@@ -805,6 +807,12 @@ async function executeSkill(service, context, auth, skill, agent, goal, ctx, opt
     } catch { offline = []; }
     const abnormal = (bundle.sensors || []).filter((s) => s.status && s.status !== '正常').map((s) => ({ name: s.name, status: s.status, value: s.value }));
     result = { summary: `设备巡检：离线/异常摄像头 ${offline.length} 台，异常传感器 ${abnormal.length} 个（传感器授权 ${(bundle.sensors || []).length} 个）`, text: [...offline.map((c) => `- 摄像头「${c.name}」${c.status}`), ...abnormal.map((s) => `- 传感器「${s.name}」${s.status}（${s.value ?? '-'}）`)].join('\n') || '授权区域内设备状态正常。', evidence: [], policies: [], inferences: [], uncertainties: [], items: [...offline, ...abnormal] };
+    if (context.role === '管理员') {
+      const seen = service.pairedDeviceSeen;
+      const state = !seen ? '未收到配对端心跳' : Date.now() - seen.at < 60000 ? '最近一分钟有心跳' : '心跳已过期';
+      result.text += '\nSFC1 配对端（' + (seen?.platform || '未知平台') + '）：' + state;
+      result.items.push({ name: 'SFC1', status: state });
+    }
   } else if (skill === 'ops.health') {
     const mem = process.memoryUsage();
     const running = safeGet(db, "SELECT COUNT(*) AS n FROM agent_runs WHERE status IN ('执行中','等待审批','已暂停')")?.n || 0;
@@ -929,7 +937,7 @@ function createRun(db, actorName, role, options) {
   let rawSteps = [];
   if (options.modelSteps) {
     rawSteps = options.modelSteps;
-    templateName = '模型动态规划';
+    templateName = options.source === 'experts' ? '专家交叉会审' : '模型动态规划';
   } else if (options.workflowId) {
     const wf = safeGet(db, 'SELECT * FROM agent_workflows WHERE id=?', String(options.workflowId));
     if (!wf) throw new Error('工作流不存在');
@@ -946,7 +954,7 @@ function createRun(db, actorName, role, options) {
     const agentId = String(step.agentId || step.agent_id || '');
     const check = usableAgent(db, agentId, role, actorName);
     if (!check.ok) throw new Error(check.message);
-    if (options.modelSteps && (!check.row.enabled || !check.row.builtin)) throw new Error('工具授权已变化，请重新规划');
+    if (options.modelSteps && (!check.row.enabled || (!check.row.builtin && options.source !== 'experts'))) throw new Error('工具授权已变化，请重新规划');
     if (!OA.skillOf(step.skill)) throw new Error('步骤技能无效：' + step.skill);
     if (!arrayOf(check.row.skills).includes(step.skill)) throw new Error('智能体「' + check.row.name + '」未绑定技能：' + step.skill);
     if (!OA.canUseAgent({ enabled: true, allowedRoles: arrayOf(check.row.allowed_roles) }, role)) throw new Error('当前岗位角色「' + role + '」无权使用智能体：' + check.row.name);
@@ -998,14 +1006,42 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
   const start = Date.now();
   const agent = agentRow(db, step.agent_id);
   try {
-    if (!agent) throw new Error('智能体不存在：' + step.agent_id);
+    if (!agent?.enabled) throw new Error('智能体不可用：' + step.agent_id);
     const access = usableAgent(db, step.agent_id, String(context.role || ''), String(context.actor || ''));
     if (!access.ok) throw new Error(access.message);
     if (!arrayOf(agent.skills).includes(step.skill) || OA.LEVEL_RANK[step.level_required] > OA.LEVEL_RANK[agent.level]) {
       throw new Error('智能体技能或授权已变更，请重新核对工作流');
     }
     const ctx = intelCenter.buildContext(service, context, auth, { today });
+    team.publish(db, step, '组长', agent.name, '委派', step.title);
     const result = await executeSkill(service, context, auth, step.skill, agent, run.goal, ctx, { memories, today, approvedBy: step.approved_by || '' });
+    if (step.skill === 'discussion.run' && result.discussion) {
+      const checks = safeAll(db, `SELECT s.id,s.title,s.result,a.name FROM agent_run_steps s
+        JOIN agent_definitions a ON a.id=s.agent_id WHERE s.run_id=? AND s.seq<?
+        AND s.stage<>? AND s.status='已执行' ORDER BY s.seq`, run.id, step.seq, step.stage);
+      const handoffs = checks.map(check => {
+        const prior = parseJson(check.result, {});
+        const citations = (prior.evidence || []).filter(item => item.quote).length;
+        const note = check.name + ' · ' + check.title + '：' + (prior.missingContract ? '缺少采购合同'
+          : citations ? '引用 ' + citations + ' 条，须逐条核对原文' : '缺少可核对引文，暂不采信');
+        team.publish(db, step, agent.name, check.name, '交叉复核', note);
+        return note;
+      });
+      if (handoffs.length) result.text += '\n\n前序核查\n' + handoffs.join('\n');
+      for (const opinion of result.discussion.opinions) {
+        const label = opinion.id + ' · ' + opinion.risk + '风险 · ' + opinion.status;
+        team.publish(db, step, opinion.agentName, '反向审查', '意见', label + '：' + opinion.claim);
+        if (!opinion.verification.quoteExists || opinion.mitigated || ['高', '严重'].includes(opinion.risk)) {
+          team.publish(db, step, '反向审查', opinion.agentName, '质询', opinion.id + ' · ' + opinion.verification.counterQuestion);
+        }
+      }
+      const reviews = run.source === 'experts' && await team.review(db, step, result.discussion);
+      if (reviews) {
+        result.discussion.reviews = reviews;
+        result.text += '\n\n专家复核\n' + reviews.join('\n');
+        result.uncertainties.unshift(...reviews.filter(line => line.includes('需人工复查')));
+      }
+    }
     if (step.skill === 'discussion.run' && result.discussion && hasModelCompetition(db, run.id)) {
       const consensus = await planning.consult(service, result.discussion);
       result.discussion.consensus = consensus;
@@ -1024,7 +1060,7 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
           + unresolved.map((/** @type {string} */ item) => '\n· ' + item).join('');
         if (step.skill === 'draft.generate' && review.discussion.opinions?.length) {
           const findings = review.discussion.opinions.slice(0, 8).map(opinion =>
-            `- ${opinion.agentName}（${opinion.risk}风险，${opinion.status}）：${opinion.claim}`
+            `- ${opinion.id ? opinion.id + ' · ' : ''}${opinion.agentName}（${opinion.risk}风险，${opinion.status}）：${opinion.claim}`
             + (opinion.quote ? '\n  引用：' + opinion.quote.slice(0, 180) : ''));
           result.text += '\n\n会审意见摘录\n' + findings.join('\n');
         }
@@ -1034,18 +1070,20 @@ async function runSingleStep(service, context, auth, db, run, step, memories, to
     const payload = JSON.stringify(result || {});
     const stored = payload.length <= 30000 ? payload : JSON.stringify({
       summary: result.summary, text: String(result.text || '').slice(0, 16000), truncated: true,
-      discussion: result.discussion && { recommendation: result.discussion.recommendation, opinionCount: result.discussion.opinionCount, consensus: result.discussion.consensus },
+      discussion: result.discussion && { recommendation: result.discussion.recommendation, opinionCount: result.discussion.opinionCount, reviews: result.discussion.reviews, consensus: result.discussion.consensus },
       uncertainties: result.uncertainties?.slice(0, 5), consultation: result.consultation,
     });
     const tokens = OA.estimateTokens(String(result && (result.text || result.summary) || ''));
     const saved = db.prepare("UPDATE agent_run_steps SET status='已执行', result=?, error='', duration_ms=?, tokens=?, calls=1, updated=? WHERE id=? AND status='待执行'")
       .run(stored, duration, tokens, now, step.id);
     if (!saved.changes) return { ok: false, status: '已跳过' };
+    team.publish(db, step, agent.name, '组长', '交付', result.summary || step.title);
     db.prepare('INSERT INTO agent_calls(run_id,step_id,agent_id,skill,status,duration_ms,tokens,created) VALUES (?,?,?,?,?,?,?,?)')
       .run(run.id, step.id, step.agent_id, step.skill, '成功', duration, tokens, now);
     return { ok: true, status: '已执行' };
   } catch (error) {
     const duration = Date.now() - start;
+    team.publish(db, step, agent?.name || step.agent_id, '组长', '失败', step.title);
     const message = (error && /** @type {any} */ (error).message) || String(error);
     db.prepare("UPDATE agent_run_steps SET status='失败', error=?, result=?, duration_ms=?, tokens=0, calls=1, updated=? WHERE id=? AND status='待执行'")
       .run(message.slice(0, 300), JSON.stringify({ summary: '执行失败：' + message, text: '执行失败：' + message }).slice(0, 2000), duration, now, step.id);
@@ -1066,14 +1104,33 @@ function concurrency(value, fallback) {
 }
 
 const runningTasks = new Set();
+const sessions = new WeakMap();
+
+function sessionKey(row, runId) {
+  return row?.project ? JSON.stringify([row.created_by, row.project]) : runId;
+}
 
 async function executeRun(service, context, auth, db, runId) {
   if (runningTasks.has(runId)) return { ok: false, code: 409, message: '任务正在执行，请稍后刷新' };
+  if (!sessions.has(db)) sessions.set(db, new Map());
+  const lanes = sessions.get(db);
+  const row = safeGet(db, `SELECT r.created_by,c.project FROM agent_runs r
+    LEFT JOIN agent_run_context c ON c.run_id=r.id WHERE r.id=?`, runId);
+  const key = sessionKey(row, runId);
+  if (lanes.has(key)) return { ok: false, code: 409, message: '当前项目正在执行其他任务' };
+  lanes.set(key, runId);
   runningTasks.add(runId);
   try {
     return await executeStages(service, context, auth, db, runId);
   } finally {
+    lanes.delete(key);
     runningTasks.delete(runId);
+    if (!safeGet(db, 'SELECT 1 FROM agent_background WHERE run_id=?', runId)) {
+      team.finish(db, runId);
+      if (safeGet(db, 'SELECT 1 FROM agent_background LIMIT 1')) {
+        setImmediate(() => drainTasks(service, auth).catch(() => console.warn('项目任务等待调度重试')));
+      }
+    }
   }
 }
 
@@ -1113,6 +1170,7 @@ async function executeStages(service, context, auth, db, runId) {
       if (step.status !== '待执行') continue;
       const needsApproval = !!step.requires_approval || !!step.confirm_required || step.level_required === 'L4';
       if (needsApproval && !step.approved_by) {
+        team.publish(db, step, '组长', '审批人', '待审批', step.title);
         db.prepare("UPDATE agent_run_steps SET status='待审批', updated=? WHERE id=?").run(new Date().toISOString(), step.id);
         break;
       }
@@ -1172,11 +1230,13 @@ async function drainTasks(service, auth) {
 
   async function worker() {
     while (active.size < limit) {
-      const jobs = safeAll(db, `SELECT q.run_id, r.created_by FROM agent_background q
+      const jobs = safeAll(db, `SELECT q.run_id, r.created_by, c.project FROM agent_background q
         JOIN agent_runs r ON r.id=q.run_id
+        LEFT JOIN agent_run_context c ON c.run_id=q.run_id
         ORDER BY ROW_NUMBER() OVER (PARTITION BY r.created_by ORDER BY q.queued, q.rowid),
-          q.queued, q.rowid LIMIT ?`, limit);
-      const job = jobs.find(item => !active.has(item.run_id));
+          q.queued, q.rowid`);
+      const job = jobs.find(item => !active.has(item.run_id)
+        && !sessions.get(db)?.has(sessionKey(item, item.run_id)));
       if (!job) return;
       active.add(job.run_id);
       try {
@@ -1188,6 +1248,7 @@ async function drainTasks(service, auth) {
           outcome = result.failed ? '步骤失败' : result.status || result.message;
         }
         db.prepare('DELETE FROM agent_background WHERE run_id=?').run(job.run_id);
+        team.finish(db, job.run_id);
         logEvent(db, job.created_by, '后台执行结束', job.run_id, { outcome }, new Date().toISOString());
       } finally {
         active.delete(job.run_id);
@@ -1303,6 +1364,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
   const me = usersMap.get(actorName) || { username: actorName, role, displayName: actorName, department: '' };
   const runDetail = (db, row, includeSources = true) => {
     const run = describeRun(db, row, resolveRunMemories(db, row, context, me.department));
+    if (includeSources) run.messages = team.history(db, row.id);
     if (includeSources && run.project) run.sources = caseMemory(service, context, run.project);
     return run;
   };
@@ -1521,6 +1583,34 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
       .some(item => item.scopeKey === project)) fail('该项目没有可用的授权记忆');
     let retrieval = '';
     const compete = input.planning === 'competition';
+    if (input.planning === 'experts' && action === 'run-create' && !workflowId) {
+      const registry = safeAll(db, `SELECT * FROM agent_definitions WHERE enabled=1
+        ORDER BY priority, builtin DESC, id`).map(agentSnapshot)
+        .filter(row => OA.canUseAgent({ ...row, enabled: true }, role));
+      const assigned = new Map();
+      const tools = [
+        [/合同|协议|法务/, 'legal.review'], [/采购|预算|财务|付款|报销/, 'finance.check'],
+        [/合规|敏感|安全/, 'security.check'], [/设备|鸿蒙|巡检|WS63/i, 'device.patrol'],
+        [/制度|政策/, 'knowledge.search'], [/会议|日程/, 'schedule.check'],
+      ];
+      const checks = tools.filter(([pattern]) => pattern.test(goalInput)).map(([, skill]) => skill);
+      if (!checks.length) checks.push('evidence.verify');
+      const skills = [...checks];
+      if (checks.length > 1 || checks[0] !== 'device.patrol') skills.push('discussion.run');
+      if (/报告|起草|草稿/.test(goalInput)) skills.push('draft.generate');
+      if (/会议通知|安排.*会议/.test(goalInput)) skills.push('meeting.notice');
+      modelSteps = skills.map(key => {
+        const skill = OA.skillOf(key);
+        const candidates = registry.filter(row => arrayOf(row.skills).includes(key)
+          && OA.LEVEL_RANK[row.level] >= OA.LEVEL_RANK[skill.levelMin]);
+        candidates.sort((a, b) => (assigned.get(a.id) || 0) - (assigned.get(b.id) || 0));
+        const member = candidates[0];
+        if (!member) fail('缺少可用专家：' + skill.name);
+        assigned.set(member.id, (assigned.get(member.id) || 0) + 1);
+        return { agentId: member.id, skill: key, title: skill.name, description: skill.desc,
+          stage: checks.includes(key) ? '独立核查' : skill.name };
+      });
+    }
     if (input.planning === 'model' || compete) {
       if (workflowId || action !== 'run-create') fail('模型规划与指定工作流不能同时启用');
       if (String(input.goal).length > MAX_GOAL) fail('任务目标最多 300 字');
@@ -1546,7 +1636,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
       memories = search.items.slice(0, 3);
     }
     let runId;
-    const source = modelSteps ? 'model' : action === 'workflow-run' ? 'workflow' : 'manual';
+    const source = modelSteps ? (input.planning === 'experts' ? 'experts' : 'model') : action === 'workflow-run' ? 'workflow' : 'manual';
     try {
       runId = service.store._transaction(() => {
         const id = createRun(db, actorName, role, { goal: goalInput, workflowId, source, auth, modelSteps, memories });
@@ -1558,7 +1648,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     } catch (error) {
       fail(error.message || String(error));
     }
-    if (modelSteps) audit('模型规划已校验', { runId, skills: modelSteps.map(step => step.skill), retrieval, winner: competition?.winner }, runId);
+    if (modelSteps) audit(source === 'experts' ? '专家任务已委派' : '模型规划已校验', { runId, skills: modelSteps.map(step => step.skill), retrieval, winner: competition?.winner }, runId);
     audit('创建智能体任务', { runId, goal: goalInput.slice(0, 80), workflowId, template: (safeGet(db, 'SELECT template FROM agent_runs WHERE id=?', runId) || {}).template }, runId);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', runId)) };
   }
@@ -1571,6 +1661,11 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     return { sources };
   }
 
+  if (action === 'team-nodes') {
+    if (!admin) forbid('仅管理员可查看节点');
+    return { nodes: await team.discover() };
+  }
+
   if (action === 'my-tasks') {
     const items = safeAll(db, `SELECT id, goal, status, template FROM agent_runs
       WHERE created_by=? ORDER BY updated DESC LIMIT 12`, actorName);
@@ -1578,7 +1673,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     const projects = listMemories(db, actorName, role, me.department, today, { scope: 'project' })
       .map(item => item.scopeKey).filter(Boolean);
     const cases = service.listCases(context).items.map(({ id, title }) => ({ id, title }));
-    return { items, projects: [...new Set(projects)], cases, model: !!clients.primary, dual: !!clients.primary && !!clients.secondary };
+    return { items, admin, projects: [...new Set(projects)], cases, model: !!clients.primary, dual: !!clients.primary && !!clients.secondary };
   }
 
   if (action === 'run-background') {
@@ -1668,6 +1763,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     if (!['待确认', '执行中'].includes(access.row.status)) fail('当前任务状态不可暂停：' + access.row.status);
     db.prepare("UPDATE agent_runs SET status='已暂停', updated=? WHERE id=?").run(now, access.row.id);
     db.prepare('DELETE FROM agent_background WHERE run_id=?').run(access.row.id);
+    team.finish(db, access.row.id);
     audit('暂停智能体任务', { runId: access.row.id }, access.row.id);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', access.row.id)) };
   }
@@ -1690,6 +1786,7 @@ async function handle(service, context, auth, input, ErrorType, notifier = null)
     db.prepare("UPDATE agent_runs SET status='已取消', updated=? WHERE id=?").run(now, access.row.id);
     db.prepare("UPDATE agent_run_steps SET status='已跳过', result=?, updated=? WHERE run_id=? AND status IN ('待执行','待审批','失败')").run(JSON.stringify({ summary: '任务已取消', text: '任务已取消' }), now, access.row.id);
     db.prepare('DELETE FROM agent_background WHERE run_id=?').run(access.row.id);
+    team.finish(db, access.row.id);
     audit('取消智能体任务', { runId: access.row.id }, access.row.id);
     return { run: runDetail(db, safeGet(db, 'SELECT * FROM agent_runs WHERE id=?', access.row.id)) };
   }
@@ -2045,6 +2142,6 @@ function workflowOut(db, row, usersMap) {
 }
 
 module.exports = {
-  prepare, handle, dispatch, drainTasks, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
+  prepare, handle, dispatch, drainTasks, requireRun, executeSkill, executeRun, createRun, runDiscussion, buildDailyBriefData, recordDelivery,
   saveBrief, listMemories, recallMemories, computeSelfCheck, findMeetingConflicts, sourceTextOf, agentRow, usableAgent, agentOut,
 };

@@ -1241,6 +1241,14 @@ function createConsoleServer({
       if (pathname === '/api/agent' && method === 'POST') {
         requireRole(req, ROLE_STAFF, '智能体中心');
         const input = await readJson(req, 2 * 1024 * 1024);
+        if (input?.action === 'run-stream') {
+          const context = userContext(req);
+          if (!context.actor) throw new ConsoleError('AUTH_REQUIRED', '请先登录', 401);
+          const access = require('./src/agent-center.cjs').requireRun(service.store.db, input.runId, context.actor, context.role);
+          if (!access.ok) throw new ConsoleError('FORBIDDEN', access.message, access.code);
+          const cursor = Number.isSafeInteger(input.after) && input.after >= 0 ? input.after : 0;
+          return require('./src/team-runtime.cjs').subscribe(service.store.db, access.row.id, cursor, res);
+        }
         const result = await require('./src/agent-center.cjs').handle(service, userContext(req), auth, input, ConsoleError, commNotifier || {});
         return sendJson(res, 200, { ok: true, ...result });
       }
@@ -2167,6 +2175,10 @@ function createConsoleServer({
       }
       if (pathname === '/api/phone/state' && method === 'GET') {
         requirePhoneSession(req);
+        if (service.pairingCode) {
+          const platform = /HarmonyOS|OpenHarmony/i.test(req.headers['user-agent'] || '') ? '鸿蒙（终端自报）' : '移动端';
+          service.pairedDeviceSeen = { platform, at: Date.now() };
+        }
         return sendJson(res, 200, { ok: true, ...service.getPhoneState() });
       }
       if (pathname === '/api/phone/decision' && method === 'POST') {
@@ -2612,6 +2624,7 @@ async function startServer({
         require('./src/intel-center.cjs').prepare(instance.store.db);
         require('./src/agent-center.cjs').prepare(instance.store.db);
         require('./src/orchestration-center.cjs').prepare(instance.store.db);
+        require('./src/flow-studio.cjs').wake(instance, auth, ConsoleError);
         const agentCenterModule = require('./src/agent-center.cjs');
         agentCenterModule.drainTasks(instance, auth).catch(() => console.warn('后台智能任务等待调度重试'));
         const agentTimer = setInterval(() => {

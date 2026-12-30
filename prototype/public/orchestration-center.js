@@ -9,7 +9,7 @@ window.orchestrationCenter = async function orchestrationCenter(root) {
   const { esc, toast } = window.UI;
   const OO = window.OfficeOrchestration;
   const params = new URLSearchParams(String(location.hash || '').split('?')[1] || '');
-  const TABS = [['runs', '实时运行中心'], ['a2a', 'A2A 通信总线'], ['models', '模型管理中心'], ['templates', '场景与编排'], ['knowledge', '项目知识库'], ['governance', 'IM 与沙箱']];
+  const TABS = [['runs', '实时运行中心'], ['studio', '流程设计器'], ['a2a', 'A2A 通信总线'], ['models', '模型管理中心'], ['templates', '场景与编排'], ['knowledge', '项目知识库'], ['governance', 'IM 与沙箱']];
   const state = {
     overview: null, tab: TABS.some(([key]) => key === params.get('tab')) ? params.get('tab') : 'runs', busy: false,
     runs: null, run: null, selectedScene: 'doc-loop',
@@ -264,7 +264,11 @@ window.orchestrationCenter = async function orchestrationCenter(root) {
   }
 
   function renderBody() {
-    if (state.tab === 'runs') bodyEl.innerHTML = renderRunsHtml();
+    page.classList.toggle('studio-open', state.tab === 'studio');
+    if (state.tab === 'studio') {
+      bodyEl.innerHTML = '<div class="flow-studio"></div>';
+      void window.flowStudio(bodyEl.firstChild, api, esc, toast);
+    } else if (state.tab === 'runs') bodyEl.innerHTML = renderRunsHtml();
     else if (state.tab === 'a2a') bodyEl.innerHTML = renderA2aHtml();
     else if (state.tab === 'models') bodyEl.innerHTML = renderModelsHtml();
     else if (state.tab === 'templates') bodyEl.innerHTML = renderTemplatesHtml();

@@ -121,6 +121,7 @@ function prepare(db) {
       detail TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL
     );
   `);
+  require('./flow-studio.cjs').prepare(db);
   seed(db);
 }
 
@@ -794,6 +795,9 @@ async function handle(service, context, auth, input, ErrorType, notifier = null,
     return row;
   };
 
+  if (action.startsWith('flow-')) {
+    return require('./flow-studio.cjs').handle(service, context, auth, input, ErrorType, audit);
+  }
   if (action === 'overview') {
     const engines = engineHealthList(db);
     const runRows = admin || auditor ? safeAll(db, 'SELECT * FROM orch_runs ORDER BY created DESC LIMIT 500') : safeAll(db, 'SELECT * FROM orch_runs WHERE created_by=? ORDER BY created DESC LIMIT 500', actorName);

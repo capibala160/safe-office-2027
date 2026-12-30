@@ -1,0 +1,114 @@
+.studio-open .collab-head > :not(.collab-tabs) { display: none; }
+.studio-open .collab-head { padding: 8px 14px; }
+.studio-open .collab-tabs { margin: 0; }
+.flow-studio {
+  --fs-line: var(--studio-border,#dae3e9);
+  --fs-paper: var(--studio-surface,#fff);
+  --fs-teal: var(--studio-accent,#087d70);
+  color: var(--studio-text);
+  font-size: 13px;
+  border: 1px solid var(--fs-line);
+  background: var(--fs-paper);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.flow-studio :is(button,input,textarea,select) { font: inherit; color: inherit; }
+.flow-studio :is(input:not([type=checkbox]),textarea,select) {
+  box-sizing: border-box; min-width: 0; max-width: 100%; padding: 8px 10px;
+  background: var(--fs-paper); border: 1px solid var(--fs-line); border-radius: 8px;
+}
+.flow-studio textarea { min-height: 84px; resize: vertical; }
+.fs-bar,.fs-ai,.fs-tools,.fs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.fs-bar,.fs-ai { padding: 12px; }
+.fs-bar { border-bottom: 1px solid var(--fs-line); }
+.flow-studio .fs-name { flex: 1 1 130px; font-weight: 650; font-size: 15px; border-color: transparent; }
+.flow-studio .fs-library { width: 150px; }
+.fs-ai { border-top: 1px solid var(--fs-line); }
+.fs-ai input { flex: 1 1 200px; }
+.fs-ver,.flow-studio small,.fs-hint,.fs-scale { color: var(--studio-muted); font-size: 12px; }
+.fs-ver { margin-right: auto; }
+.flow-studio button { cursor: pointer; border: 0; color: inherit; background: transparent; }
+.flow-studio .fs-btn {
+  border: 1px solid var(--fs-line); border-radius: 8px; padding: 8px 12px; font-weight: 550;
+}
+.flow-studio .primary { background: var(--fs-teal); border-color: var(--fs-teal); color: white; }
+.flow-studio button:hover:not(.fs-port,.fs-in) { background: var(--studio-accent-soft); color: var(--fs-teal); }
+.fs-grid { display: grid; grid-template-columns: 155px minmax(0,1fr) 227px; height: clamp(490px,64vh,800px); }
+.fs-grid aside { padding: 14px; overflow: auto; min-width: 0; }
+.flow-studio h3 { font-size: 14px; margin: 0 0 8px; }
+.flow-studio h4 { font-size: 12px; color: var(--studio-muted); margin: 17px 0 6px; }
+.fs-shelf button,.fs-event { display: flex; width: 100%; border-radius: 7px; align-items: center; gap: 7px; text-align: left; padding: 6px 3px; }
+.fs-shelf button { cursor: grab; }
+.flow-studio b {
+  color: var(--ink); background: color-mix(in srgb,var(--ink) 11%,transparent);
+  display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: 7px; font-size: 16px;
+}
+.fs-plane {
+  position: relative; overflow: hidden; user-select: none; touch-action: none; cursor: grab;
+  background-color: var(--studio-bg); border-inline: 1px solid var(--fs-line);
+  background-image: radial-gradient(circle,#8497a64d 1px,transparent 1.3px);
+}
+.fs-plane:active { cursor: grabbing; }
+.fs-plane canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.fs-world { position: absolute; transform-origin: 0 0; }
+.fs-node {
+  position: absolute; box-sizing: border-box; width: 170px; height: 84px;
+  background: var(--fs-paper); border: 1px solid var(--fs-line); border-radius: 12px;
+  box-shadow: 0 4px 14px #18334b0c; padding: 13px; cursor: move;
+}
+.fs-node:has([data-port=yes]) { height: 113px; }
+.fs-node:has([data-port=yes]) small { max-width: 108px; white-space: normal; }
+.fs-node.current { outline: 2px solid var(--fs-teal); outline-offset: 2px; }
+.fs-node strong,.fs-node small { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.fs-node strong { font-size: 14px; }
+.fs-node b { margin-right: 7px; vertical-align: middle; }
+.fs-node small { margin-top: 8px; }
+.fs-node[data-state=已完成] { border-color: #1a9d72; box-shadow: inset 0 -3px #1a9d72; }
+.fs-node[data-state=运行中] { outline: 2px solid #477bed; }
+.fs-node[data-state^=等待],.fs-node[data-state=断点暂停] { border-color: #d58422; box-shadow: inset 0 -3px #d58422; }
+.fs-node[data-state=已跳过] { opacity: .55; border-style: dashed; }
+.fs-node[data-state=失败] { border-color: #c43b38; }
+.flow-studio .fs-in,.flow-studio .fs-port { position: absolute; top: 42px; transform: translateY(-50%); padding: 0; font-size: 11px; color: var(--ink); cursor: crosshair; }
+.fs-port { right: -7px; }
+.fs-port::after,.fs-in::before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink); background: var(--fs-paper); margin-left: 4px; vertical-align: middle; }
+.fs-port:hover::after,.fs-in:hover::before { background: var(--ink); }
+.fs-in { left: -11px; }
+.fs-port[data-port=no] { top: 68px; }
+.fs-port[data-port=missing] { top: 93px; }
+.fs-tools,.fs-hint { position: absolute; left: 50%; transform: translateX(-50%); width: max-content; max-width: 95%; }
+.fs-tools { bottom: 14px; padding: 5px 10px; background: var(--fs-paper); box-shadow: 0 2px 8px #23334412; border-radius: 12px; }
+.fs-tools .fs-btn { padding: 5px 8px; border: 0; }
+.fs-hint { top: 14px; pointer-events: none; }
+.flow-studio label:not(.fs-check) { display: grid; gap: 6px; margin: 13px 0; }
+.fs-check { display: flex; gap: 7px; align-items: center; margin: 14px 0; }
+.fs-row { margin: 12px 0; }
+.fs-dialog { width: min(440px,90vw); border: 1px solid var(--fs-line); border-radius: 14px; padding: 20px; background: var(--fs-paper); color: inherit; }
+.fs-dialog::backdrop { background: #102a3e59; }
+.fs-dialog h3 { margin: 0 auto 0 0; }
+.fs-event { flex-direction: column; align-items: flex-start; overflow-wrap: anywhere; }
+.flow-studio pre { background: var(--studio-bg); padding: 10px; max-height: 250px; overflow: auto; white-space: pre-wrap; font: inherit; }
+.fs-side,.fs-dialog { overflow-wrap: anywhere; }
+.fs-error { color: #c43b38; }
+.fs-view :is(.fs-ai,.fs-shelf,[data-action=save],[data-action=test],[data-action=run],[data-action=undo],[data-action=redo]) { display: none; }
+.fs-view .fs-grid { grid-template-columns: minmax(0,1fr) 280px; }
+@media (max-width: 1100px) {
+  .fs-grid { grid-template-columns: 130px minmax(0,1fr) 190px; }
+  .fs-grid aside { padding: 10px; }
+}
+@media (max-width: 840px) {
+  .flow-studio .fs-grid { height: auto; grid-template-columns: minmax(0,1fr); }
+  .fs-plane { height: 420px; }
+  .fs-shelf { display: flex; gap: 8px; }
+  .fs-shelf :is(h3,h4) { display: none; }
+  .fs-shelf button { flex: none; width: auto; }
+  .fs-side { max-height: 350px; }
+}
+
+@media (max-width: 600px) {
+  .studio-open .collab-tabs { flex-wrap: nowrap; overflow-x: auto; }
+  .studio-open .collab-tabs button { flex-shrink: 0; }
+  .fs-bar { gap: 5px; }
+  .fs-bar .fs-btn { padding: 8px; }
+  .fs-bar .fs-name { flex-basis: 40%; }
+  .flow-studio .fs-library { width: 40%; }
+}

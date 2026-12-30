@@ -443,7 +443,7 @@
   // 按需加载较大页面脚本（避免低带宽首屏加载全部功能模块）
   const LAZY_ROUTE_SCRIPTS = {
     agents: ['/office-agent.js', '/agent-center.js'],
-    orchestration: ['/office-orchestration.js', '/orchestration-center.js'],
+    orchestration: ['/office-orchestration.js', '/flow-studio.js', '/orchestration-center.js'],
   };
   function loadScriptOnce(src) {
     return new Promise((resolve, reject) => {

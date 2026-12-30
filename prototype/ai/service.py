@@ -87,6 +87,9 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, openapi_url=None)
+if os.getenv("SAFE_OFFICE_JIUWEN_ROOT"):
+    from team import router
+    app.include_router(router)
 
 
 @app.exception_handler(RequestValidationError)

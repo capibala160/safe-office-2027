@@ -565,9 +565,10 @@ test('手机确认端：配对会话保护 state/decision，错误配对有限�
   assert.ok(paired.data.token);
 
   const authed = await fetch(`${started.url}/api/phone/state`, {
-    headers: { 'X-Phone-Session': paired.data.token },
+    headers: { 'X-Phone-Session': paired.data.token, 'User-Agent': 'OpenHarmony' },
   });
   assert.equal(authed.status, 200);
+  assert.equal(started.service.pairedDeviceSeen.platform, '鸿蒙（终端自报）');
 
   const decisionNoAuth = await fetch(`${started.url}/api/phone/decision`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',

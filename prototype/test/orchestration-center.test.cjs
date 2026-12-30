@@ -445,3 +445,177 @@ test('质量评测、审计与权限：eval:orch 9/9、历史记录隔离、沙�
   const bobList = s.ok(await s.orch({ action: 'run-list' }, 'bob'), 'bob run list').items;
   assert.equal(bobList.length, 0);
 });
+
+function flowGraph(nodes, edges) {
+  return {
+    nodes: nodes.map(([id,type,params], i) => ({ id,type,name:id,x: i * 200,y:0,...params })),
+    edges: edges.map(([from,to,port = 'next']) => ({ from,to,port })),
+  };
+}
+
+async function waitFlow(s, runId, user = 'alice') {
+  for (let i = 0; i < 200; i++) {
+    const { job } = s.ok(await s.orch({ action: 'flow-detail', runId }, user));
+    if (job.status !== '运行中') return job;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.fail('流程未结束');
+}
+
+test('图形流程按实际连线分支、缺值、并行合并、映射、断点、共享与版本冲突', async t => {
+  const s = await setup(t);
+  const graph = flowGraph([
+    ['start','start'], ['check','condition',{field:'amount',op:'gt',value:'500000'}],
+    ['split','fork'], ['a','map',{text:'金额 {{amount}}'}], ['b','map',{text:'目标 {{goal}}'}],
+    ['c','map',{text:'常规'}], ['d','map',{text:'缺失'}], ['merge','join'], ['end','end',{breakpoint:true}],
+  ], [['start','check'], ['check','split','yes'], ['split','a'], ['split','b'], ['check','c','no'],
+    ['check','d','missing'], ['a','merge'], ['b','merge'], ['c','merge'], ['d','merge'], ['merge','end']]);
+  const save = { action:'flow-save', name:'分级审查', graph, shared:true };
+  const { id, version } = s.ok(await s.orch(save));
+  assert.equal(s.ok(await s.orch({action:'flow-load',id},'bob')).mine, false);
+  assert.equal((await s.orch({...save,id,version},'bob')).status,403);
+  for (const [amount,expected] of [['500001','金额 500001\n目标 采购'],['500000','常规'],['','缺失'],['abc','缺失']]) {
+    const { job } = s.ok(await s.orch({action:'flow-run',id,version,inputs:{goal:'采购',amount}}));
+    const runId = job.id;
+    const paused = await waitFlow(s,runId);
+    assert.equal(paused.status,'断点暂停',paused.error);
+    assert.equal(paused.results.merge.text,expected);
+    assert.equal((await s.orch({action:'flow-detail',runId},'bob')).status,403);
+    s.ok(await s.orch({action:'flow-continue',runId}));
+    assert.equal((await waitFlow(s,runId)).results.end.text,expected);
+  }
+  s.ok(await s.orch({...save,id,version,shared:false}));
+  assert.equal((await s.orch({...save,id,version})).status,400);
+  assert.equal((await s.orch({action:'flow-load',id},'bob')).status,403);
+  assert.equal(s.ok(await s.orch({action:'flow-load',id,version})).selected,1);
+  graph.edges.push({from:'a',to:'check',port:'next'});
+  assert.equal((await s.orch(save)).status,400);
+});
+
+test('图形流程模型生成、逐行工具、知识库、审批和单步执行', async t => {
+  const s = await setup(t);
+  const graph = flowGraph([['start','start'], ['loop','loop',{skill:'legal',limit:2,field:'items'}],
+    ['search','knowledge',{field:'goal'}],['approve','approval',{reviewer:'bob'}],['end','end']],
+  [['start','loop'],['loop','search'],['search','approve'],['approve','end']]);
+  s.server.service.planner.llm = { chat: async () => JSON.stringify(graph) };
+  assert.equal((await s.orch({action:'flow-ai',instruction:'生成采购审批流程'})).status,400);
+  const generated = s.ok(await s.orch({action:'flow-ai',instruction:'保留审批并加入逐行核对',graph}));
+  assert.deepEqual(generated.graph,graph);
+  const basic = flowGraph([['start','start'],['end','end']],[['start','end']]);
+  s.server.service.planner.llm = { chat: async () => JSON.stringify(basic) };
+  assert.deepEqual(s.ok(await s.orch({action:'flow-ai',instruction:'生成简单流程'})).graph,basic);
+  const { id,version } = s.ok(await s.orch({action:'flow-save',name:'审核',graph}));
+  const run = async items => s.ok(await s.orch({action:'flow-run',id,version,inputs:{goal:'采购付款',items},debug:true})).job.id;
+  const runId = await run('合同一\n合同二');
+  assert.equal((await waitFlow(s,runId)).status,'单步暂停');
+  s.ok(await s.orch({action:'flow-continue',runId}));
+  const paused = await waitFlow(s,runId);
+  assert.equal(paused.status,'等待审批',paused.error);
+  assert.equal(paused.results.loop.count,2);
+  assert.ok(paused.results.search.summary);
+  const restricted = s.ok(await s.orch({action:'flow-detail',runId},'bob')).job;
+  assert.deepEqual(restricted.results,{});
+  assert.equal(restricted.inputs.items,undefined);
+  const decision = {action:'flow-decide',runId,confirm:true,approved:true};
+  assert.equal((await s.orch(decision)).status,403);
+  s.ok(await s.orch(decision,'bob'));
+  assert.equal((await s.orch(decision,'bob')).status,403);
+  assert.equal((await waitFlow(s,runId)).status,'已完成');
+  const tooMany = await run('1\n2\n3');
+  await waitFlow(s,tooMany);
+  s.ok(await s.orch({action:'flow-continue',runId:tooMany}));
+  assert.equal((await waitFlow(s,tooMany)).status,'失败');
+});
+
+test('图形流程管理员明确确认后签署真实审查记录', async t => {
+  const s = await setup(t);
+  const crypto = require('node:crypto');
+  const old = process.env.SAFE_OFFICE_REPORT_SIGN_KEY;
+  t.after(() => {
+    if (old === undefined) delete process.env.SAFE_OFFICE_REPORT_SIGN_KEY;
+    else process.env.SAFE_OFFICE_REPORT_SIGN_KEY = old;
+  });
+  const pair = crypto.generateKeyPairSync('ed25519');
+  process.env.SAFE_OFFICE_REPORT_SIGN_KEY = pair.privateKey.export({type:'pkcs8',format:'pem'});
+  const check = await require('../src/office-workbench.cjs').record(s.db,'admin',
+    {title:'验收',body:'待付款。',roles:['财务'],sources:[]},Error);
+  const graph = flowGraph([['start','start'],['sign','seal'],['end','end']],[['start','sign'],['sign','end']]);
+  const admin = async body => s.ok(await s.orch(body,'admin'));
+  const { id,version } = await admin({action:'flow-save',name:'签章',graph});
+  const { job } = await admin({action:'flow-run',id,version,inputs:{goal:'签章',checkId:check.id}});
+  assert.equal((await waitFlow(s,job.id,'admin')).status,'等待签章');
+  await admin({action:'flow-decide',runId:job.id,confirm:true});
+  const signed = (await waitFlow(s,job.id,'admin')).results.sign.signed;
+  assert.ok(crypto.verify(null,Buffer.from(JSON.stringify(signed.report)),pair.publicKey,Buffer.from(signed.signature,'base64')));
+});
+
+test('图形流程设备节点核验匹配的 SFC1 回执，虚拟批准无法通过硬件节点', async t => {
+  const { VirtualDevice, createLoopbackTransport } = require('../src/nearfield-confirm.cjs');
+  const { ConsoleService } = require('../src/console-service.cjs');
+  const key = Buffer.alloc(32,0x42);
+  const device = new VirtualDevice({key,deviceId:'ws63-A',decide:()=>'approve'});
+  const service = new ConsoleService({ nearfieldKey:key, deviceId:'ws63-A' });
+  const auth = new AuthService({ users:[{username:'admin',role:'管理员',...hashPassword('password123')}] });
+  const server = await startServer({port:0,auth,service});
+  t.after(() => server.close());
+  const ctx = {actor:'admin',role:'管理员'};
+  const call = body => require('../src/orchestration-center.cjs').handle(service,ctx,auth,body,Error);
+  for (const channel of ['virtual','phone','ws63']) {
+    const phone = channel === 'phone';
+    service.pairingCode = phone ? 'local-test' : null;
+    const graph = flowGraph([['start','start'],['device',phone ? 'phone' : 'ws63'],['end','end']],[['start','device'],['device','end']]);
+    const { id,version } = await call({action:'flow-save',name:'设备回执',graph});
+    if (channel === 'ws63') service.nearfieldTransportFactory = async () => createLoopbackTransport(device);
+    const sample = service.getDemoSamples().find(item => item.id === 'external-confirm');
+    const op = (await service.runCommand({...sample,role:sample.role})).operations[0];
+    const { job } = await call({action:'flow-run',id,version,inputs:{goal:'核对回执',operationId:op.operationId}});
+    const runId = job.id;
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i=0;i<100 && (await call({action:'flow-detail',runId})).job.status==='运行中';i++) {
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+    assert.equal((await call({action:'flow-detail',runId})).job.status,'等待设备');
+    const confirm = () => call({action:'flow-decide',runId,confirm:true});
+    await assert.rejects(confirm);
+    const challenge = service.beginChallenge(op.operationId);
+    const result = phone
+      ? await service.submitPhoneDecision(challenge.challengeId,
+        (await device.receive(Buffer.from(service.getPhoneState().pending.frame,'base64'))).toString('base64'))
+      : await service.decideChallenge(challenge.challengeId,'approve');
+    assert.ok(result.ok);
+    if (channel !== 'virtual') assert.ok((await confirm()).job.results.device);
+    else await assert.rejects(confirm);
+  }
+});
+
+test('图形流程重启后沿用已完成节点快照，并按保存的图继续', async t => {
+  const s = await setup(t);
+  const graph = flowGraph([['start','start'],['message','map',{text:'{{goal}} 完成'}],['end','end']],
+    [['start','message'],['message','end']]);
+  const call = async body => s.ok(await s.orch(body,'alice'));
+  const { id,version } = await call({action:'flow-save',name:'恢复测试',graph});
+  const { job } = await call({action:'flow-run',id,version,debug:true,inputs:{goal:'原版流程'}});
+  const paused = await waitFlow(s,job.id);
+  assert.equal(paused.status,'单步暂停');
+  graph.nodes[1].text = '新版流程';
+  await call({action:'flow-save',name:'恢复测试',graph,id,version});
+  paused.status = '运行中';
+  paused.debug = false;
+  s.db.prepare("UPDATE flow_jobs SET status='运行中',data=? WHERE id=?").run(JSON.stringify(paused),job.id);
+  const file = s.db.prepare('PRAGMA database_list').get().file;
+  await s.server.close();
+  const restarted = await startServer({port:0,auth:s.auth,storeFile:file});
+  try {
+    const db = restarted.service.store.db;
+    const query = db.prepare('SELECT data FROM flow_jobs WHERE id=?');
+    for (let i=0;i<100 && JSON.parse(query.get(job.id).data).status==='运行中';i++) {
+      await new Promise(resolve=>setTimeout(resolve,15));
+    }
+    const done = JSON.parse(query.get(job.id).data);
+    assert.equal(done.status,'已完成');
+    assert.equal(done.results.end.text,'原版流程 完成');
+    assert.equal(done.events.filter(event=>event.id==='start' && event.state==='已完成').length,1);
+  } finally {
+    await restarted.close();
+  }
+});

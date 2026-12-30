@@ -149,11 +149,14 @@ window.Workspace = (() => {
     let selected;
     let busy = false;
     let poll;
+    let stream;
+    let admin = false;
     const active = () => desk.isConnected && context.store.route === 'dashboard';
 
     async function history() {
       const data = await request('my-tasks');
       items = data.items;
+      admin = data.admin;
       const model = scene.querySelector('[value="model"]');
       model.disabled = !data.model;
       model.textContent = data.model ? '自主 · 模型规划' : '自主 · 模型未配置';
@@ -213,8 +216,67 @@ window.Workspace = (() => {
       </details>`;
     }
 
+    function activity(message) {
+      return `<li data-feed-step="${esc(message.step)}"><small>${esc(message.sender)} → ${esc(message.recipient)} · ${esc(message.kind)}</small>
+        <div>${esc(message.content)}</div></li>`;
+    }
+
+    async function follow(task) {
+      const controller = new AbortController();
+      stream = controller;
+      try {
+        const response = await fetch('/api/agent', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'run-stream', runId: task.id, after: task.messages.at(-1)?.id || 0 }),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('读取协作动态失败');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        while (active() && run === task && !controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, { stream: true });
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          for (const line of lines) {
+            if (!line || run !== task || controller.signal.aborted) continue;
+            const message = JSON.parse(line);
+            task.messages.push(message);
+            const list = desk.querySelector('[data-team-feed]');
+            list.insertAdjacentHTML('beforeend', activity(message));
+            if (desk.querySelector('[data-team-filter]')?.checked) filterFeed();
+            list.scrollTop = list.scrollHeight;
+            const row = [...desk.querySelectorAll('[data-team-step]')].find(item => item.dataset.teamStep === message.step);
+            if (row && ['委派', '交付', '失败'].includes(message.kind)) {
+              row.querySelector('small').textContent = message.kind === '委派' ? '执行中' : message.kind;
+            }
+          }
+        }
+      } catch {
+        // Reconcile with the durable run snapshot after a disconnect.
+      } finally {
+        if (!controller.signal.aborted && run === task && active()) {
+          poll = setTimeout(() => {
+            if (active()) void open('run-detail', { runId: task.id });
+          }, 450);
+        }
+        controller.abort();
+      }
+    }
+
+    function filterFeed() {
+      const filter = desk.querySelector('[data-team-filter]');
+      for (const item of desk.querySelectorAll('[data-feed-step]')) {
+        item.hidden = !!filter?.checked && item.dataset.feedStep !== selected;
+      }
+    }
+
     function showStep(step) {
       selected = step.id;
+      const filter = desk.querySelector('[data-team-filter]');
+      if (filter?.checked) filterFeed();
       const panel = desk.querySelector('[data-team-output]');
       const result = step.result || {};
       const evidence = [...(result.evidence || []), ...(result.policies || [])];
@@ -250,7 +312,8 @@ window.Workspace = (() => {
       desk.innerHTML = `<aside><h3>最近任务</h3>
         ${items.map(item => `<button data-team-run="${esc(item.id)}" aria-pressed="${item.id === run?.id}">
           <strong>${esc(item.goal)}</strong><small>${esc(item.id === run?.id ? run.status : item.status)}</small></button>`).join('') || '<p>暂无协作任务</p>'}
-        <a href="#/agents?tab=runs">全部协作任务</a></aside>
+        <a href="#/agents?tab=runs">全部协作任务</a>
+        ${admin ? '<button data-team-health>检查会审节点</button><div data-team-nodes role="status"></div>' : ''}</aside>
         ${run ? `<div class="team-plan">
           <div class="spread"><h3>${esc(run.template)}</h3><span>${esc(run.queueStatus || run.status)}</span></div>
           <p>${esc(run.goal)}</p>
@@ -265,6 +328,11 @@ window.Workspace = (() => {
             ${canStart ? '<button class="btn small" data-team-confirm>确认并后台执行</button>' : ''}
             <a href="#/agents?tab=runs&run=${encodeURIComponent(run.id)}">${run.status === '等待审批' ? '查看待审批步骤' : blocked ? '处理失败步骤' : '任务详情与跟进'}</a>
           </div>
+          ${run.background || run.messages?.length ? `<section class="team-activity">
+            <div class="spread"><strong>协作动态</strong>
+              <label><input type="checkbox" data-team-filter> 仅看当前步骤</label>
+            </div><ol data-team-feed aria-live="polite">${(run.messages || []).map(activity).join('')}</ol>
+          </section>` : ''}
           ${run.steps.map(step => `<button data-team-step="${esc(step.id)}">
             <span class="team-dot" data-state="${esc(step.status)}"></span>
             <strong>${esc(step.title)}</strong><small>${esc(step.status)}</small></button>`).join('')}
@@ -273,6 +341,7 @@ window.Workspace = (() => {
       const step = run.steps.find(item => item.id === selected)
         || run.steps.find(item => item.skill === 'draft.generate' && item.status === '已执行')
         || run.steps.find(item => item.status === '失败') || run.steps[0];
+      desk.querySelector('[data-team-filter]')?.addEventListener('change', filterFeed);
       if (step) showStep(step);
     }
 
@@ -280,6 +349,7 @@ window.Workspace = (() => {
       if (busy) return;
       busy = true;
       clearTimeout(poll);
+      stream?.abort();
       submit.disabled = scene.disabled = project.disabled = true;
       desk.hidden = false;
       const creating = action === 'run-create';
@@ -300,15 +370,16 @@ window.Workspace = (() => {
         if (run && (creating || !run.background)) {
           items = [run, ...items.filter(item => item.id !== run.id)].slice(0, 12);
         }
-        if (previous?.id !== run?.id || previous?.background) selected = null;
+        if (previous?.id !== run?.id) selected = null;
         draw();
         if (creating || action === 'history') desk.scrollIntoView({ block: 'nearest' });
-        if (run?.background) poll = setTimeout(() => {
-          if (active()) void open('run-detail', { runId: run.id });
-        }, 900);
+        if (run?.background) void follow(run);
+        const list = desk.querySelector('[data-team-feed]');
+        if (list) list.scrollTop = list.scrollHeight;
       } catch (err) {
         if (!active()) return;
         draw();
+        if (run?.background && action !== 'run-detail') void follow(run);
         window.UI.toast(context.errorText(err), 'error');
       } finally {
         busy = false;
@@ -342,6 +413,15 @@ window.Workspace = (() => {
       if (button.hasAttribute('data-case-operations')) {
         context.store.caseFilter = button.dataset.caseOperations || run.sources.id;
         return context.navigate('approvals');
+      }
+      if (button.hasAttribute('data-team-health')) {
+        const panel = desk.querySelector('[data-team-nodes]');
+        panel.textContent = '正在检测…';
+        request('team-nodes').then(({ nodes }) => {
+          panel.textContent = nodes.map(node => node.name + ' · ' + (node.online
+            ? '在线 ' + node.latency + ' ms · ' + node.skills.length + ' 项能力' : '离线')).join(' / ') || '未配置远程节点';
+        }).catch(err => { panel.textContent = context.errorText(err); });
+        return;
       }
       if (button.dataset.teamRun) return open('run-detail', { runId: button.dataset.teamRun });
       if (button.hasAttribute('data-team-pause')) return open('run-pause', { runId: run.id });
@@ -381,7 +461,7 @@ window.Workspace = (() => {
     const recent = root.querySelector('#flow-recent');
     const normalHint = input.placeholder;
     const createTeam = teamDesk(root, context, esc, scene, input, submit);
-    const teamSelected = () => ['team', 'model', 'competition'].includes(scene.value);
+    const teamSelected = () => ['team', 'experts', 'model', 'competition'].includes(scene.value);
     const prompts = {
       'doc-loop': '例如：起草下周采购项目评审会议通知',
       'decision-loop': '例如：比较自建与采购两种实施方案',
@@ -398,7 +478,9 @@ window.Workspace = (() => {
       input.placeholder = prompts[scene.value] || normalHint;
       const hint = root.querySelector('#team-hint');
       root.querySelector('#team-options').hidden = !teamSelected();
-      hint.textContent = scene.value === 'team'
+      hint.textContent = scene.value === 'experts'
+        ? '按目标匹配可用专家，独立检查后交叉复核。已配置的会审节点仅接收意见编号、风险、核验状态及有无引文。'
+        : scene.value === 'team'
         ? '本地匹配业务模板，确认后可关闭网页，遇到审批将暂停。'
         : (scene.value === 'competition' ? '两款模型将分别接收目标并生成计划。会审时仅发送意见编号、角色、风险与核验状态供复核。' : '目标将发送至配置的模型。')
           + '请仅输入可公开内容。项目记忆仅在本地检索。';

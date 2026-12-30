@@ -51,7 +51,7 @@ const {
   loadPolicies, resolvePolicy, policyHash, envFallbackPolicy,
 } = require('./approval-policy.cjs');
 
-const VERSION = '0.89.0';
+const VERSION = '0.90.0';
 const DEFERRED_ACTIONS = new Set([
   'sendInternalEmail', 'sendExternalEmail', 'deleteDoc', 'printDoc', 'deviceControl',
 ]);
@@ -4765,7 +4765,7 @@ class ConsoleService {
       };
     }
 
-    return this._completeChallenge(challenge, reply);
+    return this._completeChallenge(challenge, reply, this.nearfieldTransportFactory ? 'ws63' : '');
   }
 
   // 回帧后的统一收尾：虚拟设备与手机确认端走同一条校验链路
@@ -4773,7 +4773,7 @@ class ConsoleService {
    * @param {any} challenge
    * @param {any} reply
    */
-  async _completeChallenge(challenge, reply) {
+  async _completeChallenge(challenge, reply, transport = '') {
     const operation = this.store.getOperation(challenge.operationId);
     if (!operation) throw new ConsoleError('NOT_FOUND', '操作不存在', 404);
     this._assertLegacyMailPathAllowed(operation);
@@ -4860,6 +4860,14 @@ class ConsoleService {
       }
       challenge.state = 'approved';
       challenge.result = { code: 'OK', confirmationId: approval.confirmationId, sent: sent.state };
+      if (transport) {
+        try {
+          this.store.db.prepare('INSERT OR IGNORE INTO flow_receipts(operation,hash,transport,confirmation,created) VALUES (?,?,?,?,?)')
+            .run(operation.operationId, operation.operationHash, transport, approval.confirmationId, new Date().toISOString());
+        } catch {
+          console.warn('设备确认已完成，工作流回执记录失败');
+        }
+      }
       this._pushHistory(challenge, { code: 'OK', outcome: 'approved' });
       return {
         ok: true, outcome: 'approved', code: 'OK', message: '设备已批准并执行',
@@ -5010,7 +5018,7 @@ class ConsoleService {
     if (frame.subarray(0, 4).toString('latin1') !== 'SFC1') {
       throw new ConsoleError('BAD_REQUEST', '不是 SFC1 帧');
     }
-    const result = await this._completeChallenge(challenge, frame);
+    const result = await this._completeChallenge(challenge, frame, this.pairingCode ? 'phone' : '');
     this.lastPhoneResult = {
       challengeId,
       at: this._iso(),

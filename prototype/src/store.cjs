@@ -180,6 +180,10 @@ class OperationStore {
       CREATE TABLE IF NOT EXISTS writing_spaces (
         owner TEXT PRIMARY KEY, version INTEGER NOT NULL, data TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS flow_receipts (
+        operation TEXT PRIMARY KEY, hash TEXT NOT NULL, transport TEXT NOT NULL,
+        confirmation TEXT NOT NULL, created TEXT NOT NULL, used_by TEXT
+      );
       CREATE TABLE IF NOT EXISTS operations (
         operation_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,

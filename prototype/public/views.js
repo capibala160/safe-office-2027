@@ -787,6 +787,7 @@
               ${canRun ? `<select aria-label="任务场景" id="dash-scene">
                 <option value="">对话与常规任务</option>
                 <option value="team">协作 · 本地规划</option>
+                <option value="experts">协作 · 专家交叉会审</option>
                 <option value="model" disabled>自主 · 模型规划</option>
                 <option value="competition" disabled>自主 · 双模型竞争</option>
                 <option value="doc-loop">公文起草与复核</option>

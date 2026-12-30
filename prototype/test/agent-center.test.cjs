@@ -812,3 +812,103 @@ test('后台双模型会审回写意见，暂停后需明确恢复', async t => 
   assert.deepEqual(discussion.consensus, vote);
   assert.ok(discussion.opinions.every(item => item.id && item.role && item.verification.status));
 });
+
+test('专家委派、消息归属、断线续读和账号隔离', async t => {
+  const s = await setup(t);
+  const ask = async body => s.ok(await s.agent(body), body.action);
+  const { run } = await ask({ action: 'run-create', planning: 'experts', goal: '采购合同财务会审并起草报告' });
+  const runId = run.id;
+  assert.deepEqual(run.steps.map(step => step.skill), ['legal.review', 'finance.check', 'discussion.run', 'draft.generate']);
+  assert.equal((await s.agent({ action: 'team-nodes' })).status, 403);
+  assert.equal((await s.agent({ action: 'run-stream', runId }, 'bob')).status, 403);
+  const finished = (await ask({ action: 'run-execute', runId })).run;
+  assert.equal(finished.status, '已完成');
+  assert.equal(finished.messages.filter(item => item.kind === '交付').length, 4);
+  assert.ok(finished.messages.some(item => item.kind === '交叉复核'));
+  const response = await fetch(s.server.url + '/api/agent', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: s.tokens.alice },
+    body: JSON.stringify({ action: 'run-stream', runId, after: finished.messages[2].id }),
+  });
+  const frames = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(frames, finished.messages.slice(3));
+});
+
+test('openJiuwen 多节点会审、故障转移与意见断点恢复', {
+  skip: !process.env.SAFE_OFFICE_AI_TEST_PYTHON || !process.env.SAFE_OFFICE_JIUWEN_ROOT,
+  timeout: 45000,
+}, async t => {
+  const { spawn } = require('node:child_process');
+  const s = await setup(t);
+  const saved = { SAFE_OFFICE_TEAM_NODES: process.env.SAFE_OFFICE_TEAM_NODES, SAFE_OFFICE_AI_TOKEN: process.env.SAFE_OFFICE_AI_TOKEN };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.SAFE_OFFICE_AI_TOKEN = 'local-test';
+  async function start() {
+    const child = spawn(process.env.SAFE_OFFICE_AI_TEST_PYTHON,
+      ['-B', '-m', 'uvicorn', 'service:app', '--port', '0', '--host', '127.0.0.1', '--no-access-log'],
+      { cwd: path.join(__dirname, '../ai'), env: { ...process.env, SAFE_OFFICE_AI_ENGINE: 'node' } });
+    t.after(() => child.kill());
+    return new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', code => reject(new Error('节点启动失败 ' + code)));
+      child.stderr.on('data', data => {
+        const match = String(data).match(/http:\/\/127\.0\.0\.1:\d+/);
+        if (match) resolve(match[0]);
+      });
+    });
+  }
+  const nodes = await Promise.all([start(), start()]);
+  process.env.SAFE_OFFICE_TEAM_NODES = nodes.join(',');
+  const team = require('../src/team-runtime.cjs');
+  assert.equal((await fetch(nodes[0] + '/v1/team')).status, 401);
+  const status = await team.discover();
+  assert.ok(status.every(item => item.online && item.skills.length === 3));
+  const ask = async body => s.ok(await s.agent(body), body.action);
+  const { run } = await ask({ action: 'run-create', planning: 'experts', goal: '采购合同会审' });
+  const result = (await ask({ action: 'run-execute', runId: run.id })).run;
+  const step = result.steps.find(item => item.skill === 'discussion.run');
+  assert.equal(step.status, '已执行', step.error);
+  assert.equal(step.result.discussion.reviews.length, 3);
+  assert.ok(result.messages.some(item => item.kind === '节点 1'));
+  assert.ok(result.messages.some(item => item.kind === '节点 2'));
+  process.env.SAFE_OFFICE_TEAM_NODES = 'http://127.0.0.1:1,' + nodes[1];
+  s.db.prepare("DELETE FROM agent_review_checkpoint WHERE step=? AND topic='evidence'").run(step.id);
+  await team.review(s.db, { id: step.id, run_id: run.id }, step.result.discussion);
+  const messages = team.history(s.db, run.id, result.messages.at(-1).id);
+  assert.equal(messages.filter(item => item.kind === '恢复').length, 2);
+  assert.equal(messages.at(-1).kind, '节点 2');
+});
+
+test('同账号同项目串行调度，其他项目可并行', async t => {
+  const s = await setup(t);
+  const service = s.server.service;
+  const ask = async input => s.ok(await s.agent(input), input.action);
+  const ids = [];
+  for (const project of ['采购甲', '采购乙']) {
+    await ask({ action: 'memory-save', scope: 'project', scopeKey: project, title: project,
+      category: '项目历史', content: '核对设备验收条款' });
+  }
+  for (const project of ['采购甲', '采购甲', '采购乙']) {
+    const { run } = await ask({ action: 'run-create', project, planning: 'experts', goal: '采购合同审查' });
+    ids.push(run.id);
+    s.db.prepare('INSERT INTO agent_background VALUES (?,?)').run(run.id, new Date().toISOString());
+  }
+  const previous = process.env.SAFE_OFFICE_AGENT_WORKERS;
+  process.env.SAFE_OFFICE_AGENT_WORKERS = '2';
+  try {
+    const drain = agentCenter.drainTasks(service, s.auth);
+    const status = () => ids.map(id => s.db.prepare('SELECT status FROM agent_runs WHERE id=?').get(id).status);
+    assert.deepEqual(status(), ['执行中', '待确认', '执行中']);
+    await drain;
+    assert.deepEqual(status(), ['已完成', '已完成', '已完成']);
+    const range = id => s.db.prepare('SELECT min(id) first,max(id) last FROM agent_messages WHERE run_id=?').get(id);
+    assert.ok(range(ids[0]).last < range(ids[1]).first);
+  } finally {
+    if (previous === undefined) delete process.env.SAFE_OFFICE_AGENT_WORKERS;
+    else process.env.SAFE_OFFICE_AGENT_WORKERS = previous;
+  }
+});

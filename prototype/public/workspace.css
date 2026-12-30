@@ -500,3 +500,15 @@
   .launchers small { font-size: 11px; }
   .flow-row span:first-child { display: none; }
 }
+
+.team-activity {
+  border-left: 3px solid var(--studio-accent);
+  background: var(--studio-bg);
+  padding: 10px 14px;
+  border-radius: 0 10px 10px 0;
+  margin: 12px 0;
+}
+.team-activity ol { list-style: none; margin: 0; padding: 0; max-height: 185px; overflow: auto; }
+.team-activity li { padding: 6px 0; font-size: 13px; }
+.team-activity li + li { border-top: 1px solid var(--studio-border); }
+#team-desk .team-activity small { white-space: normal; }
